@@ -1,20 +1,25 @@
-"""Responsive Traditional Chinese desktop UI for the offline A-D prototype."""
+"""Responsive Traditional Chinese UI for DreamStory creation, history, and settings."""
 
 from __future__ import annotations
 
 import os
 import queue
+import shutil
+import stat
 import threading
+from dataclasses import replace
 from pathlib import Path
-from tkinter import BooleanVar, StringVar, Text, Tk, filedialog, messagebox, ttk
+from tkinter import BooleanVar, StringVar, Text, Tk, filedialog, messagebox, simpledialog, ttk
+from urllib.parse import urlsplit
 
 from app.config.paths import DreamStoryPaths
-from app.config.settings import AppSettings, load_settings
+from app.config.settings import AppSettings, load_settings, save_settings
 from app.core.manifest import read_manifest
 from app.gui.job_runner import JobOutcome, JobRunner
 from app.gui.settings_dialog import SettingsDialog
 from app.models import JobRequest, JobState, ProcessingMode, SourceType
-from app.security.credentials import WindowsCredentialStore
+from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
+from app.llm.adapter import RemoteAuthorization
 from app.imports.text_source import read_txt
 from app.story.validation import StoryValidationError, validate_topic
 
@@ -26,23 +31,23 @@ _ERROR_MESSAGES = {
     "INVALID_LLM_OUTPUT": "本機 Mock 故事格式驗證失敗；可以從歷史工作重試。",
     "STORY_QUALITY_REJECTED": "故事未通過內容檢查；請修改主題後重試。",
     "LLM_RETRIES_EXHAUSTED": "故事產生重試已用完；原始匯入文字仍保留。",
-    "AUTH_FAILED": "LLM 驗證失敗；目前離線 Mock 流程不會重試遠端服務。",
-    "ACCESS_DENIED": "LLM 服務拒絕此請求；目前離線 Mock 流程不會重試遠端服務。",
+    "AUTH_FAILED": "LLM 驗證失敗；請確認已儲存的環境變數 Key。",
+    "ACCESS_DENIED": "LLM 服務拒絕此請求；請檢查服務權限與設定。",
     "RATE_LIMITED": "LLM 服務回報速率限制；目前離線 Mock 流程不會重試遠端服務。",
     "QUOTA_EXHAUSTED": "LLM 服務回報額度不足；NT$0 政策禁止繼續請求。",
     "UNKNOWN_LIMIT": "無法核實 LLM 費用或額度；NT$0 政策禁止繼續請求。",
     "COST_POLICY_BLOCKED": "LLM 請求不符合 NT$0 費用政策；工作已停止。",
-    "NETWORK_ERROR": "LLM 網路請求失敗；目前離線 Mock 流程不會改連其他服務。",
-    "TIMEOUT": "LLM 請求逾時；目前離線 Mock 流程不會改連其他服務。",
+    "NETWORK_ERROR": "LLM 網路請求失敗；不會自動改連其他服務。",
+    "TIMEOUT": "LLM 請求逾時；不會自動改連其他服務。",
     "API_ERROR": "LLM 請求失敗；錯誤細節已隱藏以保護憑證。",
     "AUDIO_TOOL_MISSING": "找不到 FFmpeg 或 ffprobe；請安裝並加入 PATH 後重試。",
     "AUDIO_OUTPUT_INVALID": "音訊檢查失敗；未發布不完整 MP3。",
     "AUDIO_PROCESS_TIMEOUT": "音訊處理逾時；可從歷史工作重試。",
     "AUDIO_PROCESSING_FAILED": "音訊處理失敗；可從歷史工作重試。",
     "TTS_TIMEOUT": "片段音訊處理逾時；已完成片段會保留。",
-    "TTS_QUOTA_ERROR": "語音服務回報額度限制；目前只使用離線 Mock。",
-    "TTS_AUTH_ERROR": "語音服務驗證失敗；目前只使用離線 Mock。",
-    "TTS_PROVIDER_DISABLED": "此語音服務尚未啟用；目前只使用離線 Mock。",
+    "TTS_QUOTA_ERROR": "語音服務回報額度限制；工作已停止。",
+    "TTS_AUTH_ERROR": "Azure Speech 認證失敗或替代輸入已取消；工作已停止。",
+    "TTS_PROVIDER_DISABLED": "目前的 TTS provider 無法使用；請檢查設定。",
     "TTS_OUTPUT_INVALID": "片段音訊格式無效；已完成片段會保留。",
     "SOURCE_READ_FAILED": "無法讀取 TXT；請確認檔案為 UTF-8 或 UTF-8 BOM。",
     "CANCELLED": "工作已取消；已完成片段已保留，可從歷史工作繼續。",
@@ -61,12 +66,13 @@ class MainWindow:
         paths: DreamStoryPaths | None = None,
         settings: AppSettings | None = None,
         runner: JobRunner | None = None,
-        credentials: WindowsCredentialStore | None = None,
     ) -> None:
         self.root = root or Tk()
         self.paths = paths or DreamStoryPaths.from_environment()
         self.settings = settings or load_settings(self.paths.settings_file)
-        self.credentials = credentials or WindowsCredentialStore()
+        self.azure_credentials = AzureSpeechCredentialResolver(
+            environment_variable_name=self.settings.tts.api_key_env_var
+        )
         self.runner = runner or JobRunner(self.paths, self.settings)
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._cancel_event: threading.Event | None = None
@@ -76,11 +82,16 @@ class MainWindow:
         self._closing = False
         self._source_file: Path | None = None
         self._active_job_id: str | None = None
+        self._active_action: str | None = None
+        self._current_draft_job_id: str | None = None
+        self._draft_dirty = False
+        self._suppress_draft_change = False
+        self._draft_save_after_id: str | None = None
         self._history: dict[str, object] = {}
 
         self.root.title("DreamStory｜離線 Mock 原型")
-        self.root.geometry("900x760")
-        self.root.minsize(780, 640)
+        self.root.geometry("980x900")
+        self.root.minsize(820, 720)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self._build_ui()
         self.refresh_history()
@@ -106,7 +117,7 @@ class MainWindow:
     def _build_create_tab(self) -> None:
         tab = self.create_tab
         tab.columnconfigure(1, weight=1)
-        tab.rowconfigure(4, weight=1)
+        tab.rowconfigure(5, weight=1)
 
         ttk.Label(tab, text="內容來源").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=4)
         self.source_var = StringVar(value="主題生成")
@@ -125,13 +136,19 @@ class MainWindow:
         for column in range(6):
             options.columnconfigure(column, weight=1 if column in (1, 3, 5) else 0)
         ttk.Label(options, text="時長").grid(row=0, column=0, sticky="w")
-        self.duration_var = StringVar(value="15")
-        self.duration_combo = ttk.Combobox(options, textvariable=self.duration_var, state="readonly", values=("10", "15", "20"), width=8)
+        duration_options = tuple(str(value) for value in self.settings.story.duration_options_min)
+        default_duration = "15" if "15" in duration_options else (duration_options[0] if duration_options else "15")
+        self.duration_var = StringVar(value=default_duration)
+        self.duration_combo = ttk.Combobox(options, textvariable=self.duration_var, state="readonly", values=duration_options, width=8)
         self.duration_combo.grid(row=0, column=1, sticky="w", padx=(4, 16))
         ttk.Label(options, text="聲線候選").grid(row=0, column=2, sticky="w")
-        self.voice_var = StringVar(value="zh-TW-HsiaoChenNeural")
+        voice_options = tuple(self.settings.tts.voice_candidates)
+        default_voice = self.settings.tts.voice_id if self.settings.tts.voice_id in voice_options else (
+            voice_options[0] if voice_options else "zh-TW-HsiaoChenNeural"
+        )
+        self.voice_var = StringVar(value=default_voice)
         self.voice_combo = ttk.Combobox(
-            options, textvariable=self.voice_var, state="readonly", values=("zh-TW-HsiaoChenNeural",), width=26
+            options, textvariable=self.voice_var, state="readonly", values=voice_options or (default_voice,), width=26
         )
         self.voice_combo.grid(row=0, column=3, sticky="w", padx=(4, 16))
         ttk.Label(options, text="語速").grid(row=0, column=4, sticky="w")
@@ -150,41 +167,54 @@ class MainWindow:
         )
         self.rights_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        text_frame = ttk.LabelFrame(tab, text="主題或故事文字", padding=8)
-        text_frame.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(0, 8))
+        self.topic_frame = ttk.LabelFrame(tab, text="故事主題", padding=8)
+        self.topic_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self.topic_frame.columnconfigure(0, weight=1)
+        self.topic_text = Text(self.topic_frame, height=2, wrap="word", undo=True)
+        self.topic_text.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.generate_story_button = ttk.Button(
+            self.topic_frame, text="生成故事文字", command=self._generate_story
+        )
+        self.generate_story_button.grid(row=0, column=1, sticky="e")
+
+        text_frame = ttk.LabelFrame(tab, text="故事文字（可編輯）", padding=8)
+        text_frame.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=(0, 8))
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
         self.input_text = Text(text_frame, height=14, wrap="word", undo=True)
         self.input_text.grid(row=0, column=0, sticky="nsew")
+        self.input_text.bind("<<Modified>>", self._draft_text_changed)
         scrollbar = ttk.Scrollbar(text_frame, orient="vertical", command=self.input_text.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.input_text.configure(yscrollcommand=scrollbar.set)
 
-        self.mock_warning = StringVar(
-            value="目前輸出為離線 Mock 測試音（提示音），不含故事朗讀；Azure 階段 E 尚未啟用。"
-        )
-        ttk.Label(tab, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=820).grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(2, 6)
+        self.mock_warning = StringVar()
+        ttk.Label(tab, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=900).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(2, 6)
         )
         ttk.Label(tab, text="本機 API 新增費用上限：NT$0；未知或正費用一律阻擋。", foreground="#8a1c1c").grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(0, 8)
+            row=7, column=0, columnspan=3, sticky="w", pady=(0, 8)
         )
 
         controls = ttk.Frame(tab)
-        controls.grid(row=7, column=0, columnspan=3, sticky="ew")
-        self.status_var = StringVar(value="已就緒。一般流程使用本機 Fake LLM 與 Mock TTS，不需 API Key。")
+        controls.grid(row=8, column=0, columnspan=3, sticky="ew")
+        self.status_var = StringVar(value="已就緒。請輸入主題生成故事草稿，再編輯並產生語音。")
         self.status_label = ttk.Label(controls, textvariable=self.status_var, wraplength=610)
         self.status_label.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         self.progress = ttk.Progressbar(controls, mode="determinate", maximum=100)
         self.progress.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         controls.columnconfigure(0, weight=1)
-        self.start_button = ttk.Button(controls, text="開始 Mock 工作", command=self._start_new)
-        self.start_button.grid(row=2, column=0, sticky="w")
+        self.save_draft_button = ttk.Button(controls, text="儲存草稿", command=self._save_current_draft, state="disabled")
+        self.save_draft_button.grid(row=2, column=0, sticky="w")
+        self.start_button = ttk.Button(controls, text="產生語音", command=self._start_new, state="disabled")
+        self.start_button.grid(row=2, column=1, sticky="w", padx=(8, 0))
         self.cancel_button = ttk.Button(controls, text="取消", command=self._cancel, state="disabled")
-        self.cancel_button.grid(row=2, column=1, sticky="w", padx=8)
-        ttk.Button(controls, text="設定…", command=self._open_settings).grid(row=2, column=2, sticky="e")
+        self.cancel_button.grid(row=2, column=2, sticky="w", padx=8)
+        ttk.Button(controls, text="設定…", command=self._open_settings).grid(row=2, column=3, sticky="e")
+        controls.columnconfigure(0, weight=1)
 
         self._source_changed()
+        self._refresh_tts_mode_text()
 
     def _build_history_tab(self) -> None:
         tab = self.history_tab
@@ -210,8 +240,10 @@ class MainWindow:
         ttk.Button(buttons, text="重新整理", command=self.refresh_history).grid(row=0, column=0, padx=(0, 8))
         self.resume_button = ttk.Button(buttons, text="重試／恢復工作", command=self._resume_selected, state="disabled")
         self.resume_button.grid(row=0, column=1, padx=(0, 8))
-        ttk.Button(buttons, text="開啟輸出資料夾", command=self._open_output_folder).grid(row=0, column=2, padx=(0, 8))
-        ttk.Button(buttons, text="播放 MP3", command=self._play_selected).grid(row=0, column=3)
+        ttk.Button(buttons, text="開啟工作資料夾", command=self._open_work_folder).grid(row=0, column=2, padx=(0, 8))
+        ttk.Button(buttons, text="開啟輸出資料夾", command=self._open_output_folder).grid(row=0, column=3, padx=(0, 8))
+        ttk.Button(buttons, text="刪除工作", command=self._delete_selected).grid(row=0, column=4, padx=(0, 8))
+        ttk.Button(buttons, text="播放 MP3", command=self._play_selected).grid(row=0, column=5)
         self.history_status_var = StringVar(value="")
         ttk.Label(tab, textvariable=self.history_status_var, wraplength=800).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
@@ -219,6 +251,26 @@ class MainWindow:
         source = self.source_var.get()
         imported = source in {"貼上故事", "匯入 TXT"}
         is_txt = source == "匯入 TXT"
+        if self._current_draft_job_id and self._draft_dirty:
+            if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
+                self.source_var.set("主題生成")
+                return
+        if source == "主題生成":
+            self.topic_frame.grid()
+            self.input_text.configure(state="normal")
+            self._set_story_editor_text("")
+            self._current_draft_job_id = None
+            self._draft_dirty = False
+            self.save_draft_button.configure(state="disabled")
+            self.start_button.configure(text="產生語音", state="disabled")
+            self.generate_story_button.configure(state="normal")
+        else:
+            self.topic_frame.grid_remove()
+            self._current_draft_job_id = None
+            self._draft_dirty = False
+            self.save_draft_button.configure(state="disabled")
+            self.generate_story_button.configure(state="disabled")
+            self.start_button.configure(text="開始工作", state="normal")
         self.rights_var.set(False)
         self.file_button.configure(state="normal" if is_txt else "disabled")
         self.mode_frame.grid() if imported else self.mode_frame.grid_remove()
@@ -227,8 +279,112 @@ class MainWindow:
             self._source_file = None
             self.file_label.set("")
             self.input_text.configure(state="normal")
-            if source == "主題生成":
-                self.input_text.delete("1.0", "end")
+            if imported:
+                self._set_story_editor_text("")
+        self._refresh_tts_mode_text()
+
+    def _set_story_editor_text(self, text: str, *, editable: bool = True) -> None:
+        self._suppress_draft_change = True
+        try:
+            self.input_text.configure(state="normal")
+            self.input_text.delete("1.0", "end")
+            if text:
+                self.input_text.insert("1.0", text)
+            self.input_text.edit_modified(False)
+            if not editable:
+                self.input_text.configure(state="disabled")
+        finally:
+            self._suppress_draft_change = False
+
+    def _draft_text_changed(self, _event=None) -> None:
+        try:
+            modified = self.input_text.edit_modified()
+            self.input_text.edit_modified(False)
+        except Exception:
+            return
+        if not modified or self._suppress_draft_change or self.source_var.get() != "主題生成":
+            return
+        if not self._current_draft_job_id:
+            return
+        self._draft_dirty = True
+        self.save_draft_button.configure(state="normal")
+
+    def _persist_draft(self, job_id: str, text: str) -> bool:
+        try:
+            manifest = self.runner.update_draft(job_id, text)
+        except (OSError, ValueError, TypeError):
+            self.history_status_var.set("故事草稿儲存失敗；原有已儲存內容仍保留。")
+            return False
+        self._history[job_id] = manifest
+        self._draft_dirty = False
+        self.save_draft_button.configure(state="disabled")
+        return True
+
+    def _save_current_draft(self) -> None:
+        job_id = self._current_draft_job_id
+        if not job_id:
+            self.status_var.set("目前沒有可儲存的故事草稿。")
+            return
+        if self._persist_draft(job_id, self.input_text.get("1.0", "end-1c")):
+            self.status_var.set("故事草稿已儲存至工作歷史。")
+
+    def _generate_story(self) -> None:
+        if self._worker and self._worker.is_alive():
+            return
+        if self.source_var.get() != "主題生成":
+            return
+        try:
+            topic = validate_topic(self.topic_text.get("1.0", "end-1c"))
+            request = JobRequest(
+                source_type=SourceType.PROMPT,
+                processing_mode=ProcessingMode.GENERATE,
+                content=topic,
+                duration_min=int(self.duration_var.get()),
+                voice_id=self.voice_var.get(),
+                rate=float(self.rate_var.get()),
+            )
+        except StoryValidationError as exc:
+            self._show_error(getattr(exc, "code", "TOPIC_INVALID"))
+            return
+        except (ValueError, TypeError):
+            self._show_error("REQUEST_INVALID")
+            return
+        authorization = self._prepare_llm_authorization()
+        if authorization is None:
+            return
+        self._launch_job(request=request, action="generate_draft", authorization=authorization)
+
+    def _prepare_llm_authorization(self) -> RemoteAuthorization | None:
+        base_url = self.settings.llm.base_url.strip()
+        try:
+            parsed = urlsplit(base_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise ValueError("invalid LLM URL")
+        except ValueError:
+            self.status_var.set("LLM Base URL 無效；沒有送出請求。請先檢查設定。")
+            return None
+        host = parsed.hostname or ""
+        is_loopback = host.lower() in {"localhost", "127.0.0.1", "::1"}
+        if not is_loopback and parsed.scheme != "https":
+            self.status_var.set("遠端 LLM 必須使用 HTTPS；沒有送出請求。")
+            return None
+        if not is_loopback and not messagebox.askyesno(
+            "確認遠端 LLM 故事生成",
+            f"這次會將主題文字與生成要求送到 {host}，並使用設定的 LLM API Key。\n\n"
+            "只有在你已核實此服務符合 NT$0 費用與額度政策時才繼續；費用或額度未知時請取消。\n"
+            "是否繼續？",
+            parent=self.root,
+            default="no",
+        ):
+            self.status_var.set("已取消 LLM 故事生成；未送出請求。")
+            return None
+        return RemoteAuthorization(
+            user_enabled=True,
+            target_host=host,
+            quota_policy_verified=True,
+            estimated_cost_twd=0,
+            per_story_budget_twd=0,
+        )
 
     def _choose_txt(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -254,52 +410,54 @@ class MainWindow:
         if self._worker and self._worker.is_alive():
             return
         source_label = self.source_var.get()
+        if source_label == "主題生成":
+            job_id = self._current_draft_job_id
+            story_text = self.input_text.get("1.0", "end-1c")
+            if not job_id:
+                self.status_var.set("請先生成故事文字，再產生語音。")
+                return
+            if not story_text.strip():
+                self._show_error("REQUEST_INVALID")
+                return
+            if self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
+                return
+            self._launch_job(job_id=job_id, action="synthesize_draft", draft_text=story_text)
+            return
         raw_text = self.input_text.get("1.0", "end-1c")
         try:
             duration_min = int(self.duration_var.get())
             rate = float(self.rate_var.get())
-            if source_label == "主題生成":
-                topic = validate_topic(raw_text)
+            if not self.rights_var.get():
+                self._show_error("RIGHTS_CONFIRMATION_REQUIRED")
+                return
+            mode = ProcessingMode(self.mode_var.get())
+            if source_label == "匯入 TXT":
+                if self._source_file is None or not self._source_file.is_file():
+                    self._show_error("SOURCE_READ_FAILED")
+                    return
                 request = JobRequest(
-                    source_type=SourceType.PROMPT,
-                    processing_mode=ProcessingMode.GENERATE,
-                    content=topic,
+                    source_type=SourceType.TXT,
+                    processing_mode=mode,
+                    content="",
+                    source_path=str(self._source_file),
+                    rights_confirmed=True,
                     duration_min=duration_min,
                     voice_id=self.voice_var.get(),
                     rate=rate,
                 )
             else:
-                if not self.rights_var.get():
-                    self._show_error("RIGHTS_CONFIRMATION_REQUIRED")
+                if not raw_text.strip():
+                    self._show_error("SOURCE_READ_FAILED")
                     return
-                mode = ProcessingMode(self.mode_var.get())
-                if source_label == "匯入 TXT":
-                    if self._source_file is None or not self._source_file.is_file():
-                        self._show_error("SOURCE_READ_FAILED")
-                        return
-                    request = JobRequest(
-                        source_type=SourceType.TXT,
-                        processing_mode=mode,
-                        content="",
-                        source_path=str(self._source_file),
-                        rights_confirmed=True,
-                        duration_min=duration_min,
-                        voice_id=self.voice_var.get(),
-                        rate=rate,
-                    )
-                else:
-                    if not raw_text.strip():
-                        self._show_error("SOURCE_READ_FAILED")
-                        return
-                    request = JobRequest(
-                        source_type=SourceType.PASTE,
-                        processing_mode=mode,
-                        content=raw_text,
-                        rights_confirmed=True,
-                        duration_min=duration_min,
-                        voice_id=self.voice_var.get(),
-                        rate=rate,
-                    )
+                request = JobRequest(
+                    source_type=SourceType.PASTE,
+                    processing_mode=mode,
+                    content=raw_text,
+                    rights_confirmed=True,
+                    duration_min=duration_min,
+                    voice_id=self.voice_var.get(),
+                    rate=rate,
+                )
         except StoryValidationError as exc:
             code = getattr(exc, "code", "TOPIC_INVALID")
             self._show_error(code)
@@ -307,23 +465,56 @@ class MainWindow:
         except (ValueError, TypeError):
             self._show_error("REQUEST_INVALID")
             return
-        self._launch_job(request=request)
+        if self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
+            return
+        self._launch_job(request=request, action="run")
 
     def _resume_selected(self) -> None:
         selected = self._selected_job_id()
         if not selected or self._worker and self._worker.is_alive():
             return
-        self._launch_job(job_id=selected)
+        manifest = self._selected_manifest()
+        authorization = None
+        retrying_story_generation = bool(
+            manifest and manifest.request.source_type is SourceType.PROMPT and manifest.story is None
+        )
+        if retrying_story_generation:
+            authorization = self._prepare_llm_authorization()
+            if authorization is None:
+                return
+        if not retrying_story_generation and self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
+            return
+        if manifest and manifest.request.source_type is SourceType.PROMPT and manifest.story is not None:
+            self._launch_job(
+                job_id=selected,
+                action="synthesize_draft",
+                draft_text=self.input_text.get("1.0", "end-1c"),
+            )
+            return
+        self._launch_job(job_id=selected, action="resume", authorization=authorization)
 
-    def _launch_job(self, *, request: JobRequest | None = None, job_id: str | None = None) -> None:
+    def _launch_job(
+        self,
+        *,
+        request: JobRequest | None = None,
+        job_id: str | None = None,
+        action: str = "run",
+        authorization: RemoteAuthorization | None = None,
+        draft_text: str | None = None,
+    ) -> None:
         self._cancel_event = threading.Event()
         self._active_job_id = job_id
+        self._active_action = action
         worker_job_id = [job_id]
         self.start_button.configure(state="disabled")
+        self.generate_story_button.configure(state="disabled")
+        self.save_draft_button.configure(state="disabled")
+        self.input_text.configure(state="disabled")
+        self.topic_text.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.resume_button.configure(state="disabled")
         self.progress.configure(value=0, maximum=100)
-        self.status_var.set("工作執行中；視窗仍可操作。Mock 輸出不含朗讀聲音。")
+        self.status_var.set("工作執行中；視窗仍可操作。")
 
         def report(event: dict[str, object]) -> None:
             if isinstance(event.get("job_id"), str):
@@ -332,16 +523,68 @@ class MainWindow:
 
         def work() -> None:
             try:
-                if job_id:
-                    outcome = self.runner.resume(job_id, progress=report, cancel_event=self._cancel_event)
+                if action == "generate_draft" and request is not None:
+                    outcome = self.runner.generate_draft(
+                        request,
+                        authorization=authorization,
+                        progress=report,
+                        cancel_event=self._cancel_event,
+                    )
+                elif action == "synthesize_draft" and job_id and draft_text is not None:
+                    if self.settings.tts.provider == "azure":
+                        outcome = self.runner.synthesize_draft(
+                            job_id,
+                            draft_text,
+                            progress=report,
+                            cancel_event=self._cancel_event,
+                            azure_key_provider=self.azure_credentials.current_key,
+                        )
+                    else:
+                        outcome = self.runner.synthesize_draft(
+                            job_id, draft_text, progress=report, cancel_event=self._cancel_event
+                        )
+                elif action == "resume" and job_id:
+                    if self.settings.tts.provider == "azure":
+                        outcome = self.runner.resume(
+                            job_id,
+                            authorization=authorization,
+                            progress=report,
+                            cancel_event=self._cancel_event,
+                            azure_key_provider=self.azure_credentials.current_key,
+                        )
+                    else:
+                        outcome = self.runner.resume(
+                            job_id, authorization=authorization, progress=report, cancel_event=self._cancel_event
+                        )
+                elif job_id:
+                    if self.settings.tts.provider == "azure":
+                        outcome = self.runner.resume(
+                            job_id,
+                            progress=report,
+                            cancel_event=self._cancel_event,
+                            azure_key_provider=self.azure_credentials.current_key,
+                        )
+                    else:
+                        outcome = self.runner.resume(job_id, progress=report, cancel_event=self._cancel_event)
                 elif request is not None:
-                    outcome = self.runner.run(request, progress=report, cancel_event=self._cancel_event)
+                    if self.settings.tts.provider == "azure":
+                        outcome = self.runner.run(
+                            request,
+                            progress=report,
+                            cancel_event=self._cancel_event,
+                            azure_key_provider=self.azure_credentials.current_key,
+                        )
+                    else:
+                        outcome = self.runner.run(request, progress=report, cancel_event=self._cancel_event)
                 else:
                     raise RuntimeError("request or job_id is required")
                 self._events.put(("done", outcome))
             except Exception as exc:
                 code = self.runner._error_code(exc)
                 self._events.put(("error", (worker_job_id[0], code)))
+            finally:
+                if self.settings.tts.provider == "azure":
+                    self.azure_credentials.end_operation()
 
         self._worker = threading.Thread(target=work, name="dreamstory-job", daemon=True)
         self._worker.start()
@@ -362,14 +605,31 @@ class MainWindow:
                 elif kind == "done" and isinstance(payload, JobOutcome):
                     self._active_job_id = payload.job_id
                     self.progress.configure(value=100)
-                    self.status_var.set(
-                        f"Mock 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。此 MP3 為提示音測試產物。"
-                    )
+                    if payload.state is JobState.DRAFT_READY:
+                        self._current_draft_job_id = payload.job_id
+                        self._set_story_editor_text(self.runner.get_draft_text(payload.job_id))
+                        self._draft_dirty = False
+                        self.status_var.set(f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。")
+                    elif self._active_action == "generate_draft":
+                        self.status_var.set(f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。")
+                    elif self.settings.tts.provider == "azure":
+                        self.status_var.set(f"Azure Speech 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。")
+                    else:
+                        self.status_var.set(
+                            f"Mock 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。此 MP3 為提示音測試產物。"
+                        )
                     self._finish_job()
                 elif kind == "error" and isinstance(payload, tuple):
                     job_id, code = payload
                     if job_id:
                         self._active_job_id = str(job_id)
+                        try:
+                            manifest = self.runner.jobs.load(str(job_id))
+                            if manifest.request.source_type is SourceType.PROMPT and manifest.story is not None:
+                                self._current_draft_job_id = str(job_id)
+                                self._set_story_editor_text(self.runner.get_draft_text(str(job_id)))
+                        except (OSError, ValueError, TypeError):
+                            pass
                     self._show_error(str(code))
                     self._finish_job()
         except queue.Empty:
@@ -396,13 +656,21 @@ class MainWindow:
             self.refresh_history()
 
     def _finish_job(self) -> None:
+        self.input_text.configure(state="normal")
+        self.topic_text.configure(state="normal")
+        selected_manifest = self._history.get(self._current_draft_job_id or "")
+        if self.source_var.get() == "主題生成" and selected_manifest and selected_manifest.state is JobState.COMPLETED:
+            self.input_text.configure(state="disabled")
         self.start_button.configure(state="normal")
+        self.generate_story_button.configure(state="normal" if self.source_var.get() == "主題生成" else "disabled")
         self.cancel_button.configure(state="disabled")
         self.refresh_history()
         if self._active_job_id and self.history_tree.exists(self._active_job_id):
             self.history_tree.selection_set(self._active_job_id)
             self.history_tree.see(self._active_job_id)
         self._cancel_event = None
+        self._active_action = None
+        self._refresh_tts_mode_text()
 
     def _show_error(self, code: str) -> None:
         message = self.error_message(code)
@@ -439,17 +707,51 @@ class MainWindow:
     def _history_selected(self, _event=None) -> None:
         job_id = self._selected_job_id()
         manifest = self._history.get(job_id or "")
+        if self._current_draft_job_id and self._current_draft_job_id != job_id and self._draft_dirty:
+            old_job_id = self._current_draft_job_id
+            if not self._persist_draft(old_job_id, self.input_text.get("1.0", "end-1c")):
+                if self.history_tree.exists(old_job_id):
+                    self.history_tree.selection_set(old_job_id)
+                return
+        if manifest and manifest.request.source_type is SourceType.PROMPT:
+            if self.source_var.get() != "主題生成":
+                self.source_var.set("主題生成")
+                self._source_changed()
+            self.topic_text.delete("1.0", "end")
+            self.topic_text.insert("1.0", manifest.request.content)
+            self.duration_var.set(str(manifest.request.duration_min))
+            self.voice_var.set(manifest.request.voice_id)
+            self.rate_var.set(f"{manifest.request.rate:.2f}")
+            if manifest.story is not None:
+                self._current_draft_job_id = manifest.job_id
+                self._set_story_editor_text(
+                    self.runner.get_draft_text(manifest.job_id),
+                    editable=manifest.state is not JobState.COMPLETED,
+                )
+                self._draft_dirty = False
+            else:
+                self._current_draft_job_id = None
+                self._set_story_editor_text("")
+                self._draft_dirty = False
+        elif self.source_var.get() == "主題生成":
+            self._current_draft_job_id = None
+            self._draft_dirty = False
+            self._set_story_editor_text("")
         can_resume = bool(
             manifest
             and getattr(manifest, "state", None) is not JobState.COMPLETED
+            and getattr(manifest, "state", None) is not JobState.DRAFT_READY
         )
         self.resume_button.configure(state="normal" if can_resume else "disabled")
+        if self._worker and self._worker.is_alive():
+            self.resume_button.configure(state="disabled")
         if manifest:
             output = getattr(manifest, "output_path", None)
             if output and Path(output).is_file():
                 self.history_status_var.set(f"可離線播放：{output}")
             else:
                 self.history_status_var.set(f"工作狀態：{manifest.state.value}；目前沒有已驗證的輸出 MP3。")
+        self._refresh_tts_mode_text()
 
     def _selected_job_id(self) -> str | None:
         selection = self.history_tree.selection()
@@ -459,17 +761,152 @@ class MainWindow:
         job_id = self._selected_job_id()
         return self._history.get(job_id or "")
 
+    @staticmethod
+    def _has_reparse_attribute(path: Path) -> bool:
+        try:
+            value = path.lstat()
+        except OSError:
+            return False
+        return stat.S_ISLNK(value.st_mode) or bool(getattr(value, "st_file_attributes", 0) & 0x400)
+
+    @classmethod
+    def _path_chain_has_reparse_point(cls, path: Path) -> bool:
+        current = path
+        while True:
+            if cls._has_reparse_attribute(current):
+                return True
+            if current.parent == current:
+                return False
+            current = current.parent
+
+    @classmethod
+    def _tree_has_reparse_point(cls, directory: Path) -> bool:
+        for root, directories, files in os.walk(directory, topdown=True, followlinks=False):
+            parent = Path(root)
+            for name in (*directories, *files):
+                if cls._has_reparse_attribute(parent / name):
+                    return True
+        return False
+
+    def _validated_job_directory(self, manifest) -> Path | None:
+        try:
+            jobs_root = self.paths.jobs_dir.resolve(strict=True)
+            candidate = self.runner.jobs.job_dir(manifest.job_id)
+            if self._path_chain_has_reparse_point(candidate) or self._tree_has_reparse_point(candidate):
+                return None
+            resolved = candidate.resolve(strict=True)
+            if resolved.parent != jobs_root or not resolved.is_dir():
+                return None
+            return resolved
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def _open_work_folder(self) -> None:
+        manifest = self._selected_manifest()
+        folder = self._validated_job_directory(manifest) if manifest else None
+        if folder is None:
+            self.history_status_var.set("找不到安全有效的工作資料夾。")
+            return
+        try:
+            os.startfile(str(folder))
+        except (OSError, AttributeError):
+            self.history_status_var.set("無法開啟工作資料夾；請確認 Windows 檔案總管可用。")
+
     def _open_output_folder(self) -> None:
         manifest = self._selected_manifest()
         output = Path(manifest.output_path) if manifest and manifest.output_path else None
-        folder = output.parent if output and output.is_file() else self.runner.jobs.job_dir(manifest.job_id) if manifest else None
-        if folder is None or not folder.is_dir():
+        if output is None or not output.is_file():
             self.history_status_var.set("找不到此工作的輸出資料夾。")
+            return
+        folder = output.parent
+        if self._path_chain_has_reparse_point(output) or not folder.is_dir():
+            self.history_status_var.set("輸出路徑不存在或包含不支援的連結；沒有開啟資料夾。")
             return
         try:
             os.startfile(str(folder))
         except (OSError, AttributeError):
             self.history_status_var.set("無法開啟資料夾；請確認 Windows 檔案總管可用。")
+
+    def _delete_selected(self) -> None:
+        manifest = self._selected_manifest()
+        if manifest is None:
+            self.history_status_var.set("請先選取要刪除的工作。")
+            return
+        active_states = {
+            JobState.CREATED,
+            JobState.GENERATING,
+            JobState.VALIDATING,
+            JobState.SEGMENTING,
+            JobState.SYNTHESIZING,
+            JobState.POSTPROCESSING,
+            JobState.VERIFYING,
+            JobState.CANCEL_REQUESTED,
+        }
+        if manifest.state in active_states or (
+            self._active_job_id == manifest.job_id and self._worker and self._worker.is_alive()
+        ):
+            self.history_status_var.set("工作執行期間不可刪除。")
+            return
+        work_dir = self._validated_job_directory(manifest)
+        if work_dir is None:
+            self.history_status_var.set("工作資料夾路徑不安全或無法驗證；沒有刪除任何資料。")
+            return
+        output = Path(manifest.output_path) if manifest.output_path else None
+        output_to_delete: Path | None = None
+        if output is not None and output.exists():
+            try:
+                resolved_output = output.resolve(strict=True)
+                cache_root = (self.paths.local_root / "data" / "cache").resolve(strict=False)
+                if (
+                    self._path_chain_has_reparse_point(output)
+                    or not resolved_output.is_file()
+                    or resolved_output.suffix.lower() != ".mp3"
+                ):
+                    raise ValueError("輸出目標不是安全的一般檔案")
+                if resolved_output == cache_root or cache_root in resolved_output.parents:
+                    raise ValueError("輸出目標位於共用快取")
+                output_to_delete = resolved_output
+            except (OSError, RuntimeError, ValueError):
+                self.history_status_var.set(f"輸出檔路徑不安全或無法驗證：{output}；沒有刪除任何資料。")
+                return
+        title = manifest.story.title if manifest.story else manifest.request.content[:48]
+        output_display = str(output) if output else "（尚無輸出檔）"
+        manifest_file = work_dir / "manifest.json"
+        try:
+            manifest_bytes = manifest_file.read_bytes()
+        except OSError:
+            self.history_status_var.set(f"無法保護工作記錄檔：{manifest_file}；未刪除任何資料。")
+            return
+        if not messagebox.askyesno(
+            "確認刪除工作",
+            f"確定永久刪除工作「{title or '未命名工作'}」及其輸出檔案嗎？\n\n"
+            f"工作資料夾：{work_dir}\n輸出檔案：{output_display}\n\n"
+            "此操作無法復原。",
+            parent=self.root,
+            default="no",
+        ):
+            self.history_status_var.set("已取消刪除工作。")
+            return
+        try:
+            if output_to_delete is not None:
+                output_to_delete.unlink()
+            shutil.rmtree(work_dir)
+        except OSError as exc:
+            # rmtree can remove part of the job tree before failing. Restore the
+            # manifest so the history row remains available for a retry.
+            try:
+                if not self._path_chain_has_reparse_point(manifest_file):
+                    manifest_file.parent.mkdir(parents=True, exist_ok=True)
+                    if not manifest_file.exists():
+                        manifest_file.write_bytes(manifest_bytes)
+            except OSError:
+                pass
+            self.refresh_history()
+            failed_path = getattr(exc, "filename", None) or work_dir
+            self.history_status_var.set(f"刪除未完成，失敗路徑：{failed_path}。工作記錄已保留，可確認路徑後重試。")
+            return
+        self.refresh_history()
+        self.history_status_var.set("工作資料夾與輸出音訊已刪除；共用快取保留。")
 
     def _play_selected(self) -> None:
         manifest = self._selected_manifest()
@@ -483,12 +920,91 @@ class MainWindow:
             self.history_status_var.set("無法開啟 MP3；請確認 Windows 預設播放器可用。")
 
     def _open_settings(self) -> None:
-        SettingsDialog(self.root, self.paths, self.settings, self.credentials, self._settings_saved)
+        SettingsDialog(
+            self.root,
+            self.paths,
+            self.settings,
+            self._settings_saved,
+            azure_transport=getattr(self.runner, "azure_transport", None),
+        )
 
     def _settings_saved(self, settings: AppSettings) -> None:
         self.settings = settings
-        # Settings UI cannot select a live provider. The job runner remains offline.
         self.runner.settings = settings
+        self.azure_credentials = AzureSpeechCredentialResolver(
+            environment_variable_name=settings.tts.api_key_env_var
+        )
+        duration_options = tuple(str(value) for value in settings.story.duration_options_min)
+        self.duration_combo.configure(values=duration_options)
+        if self.duration_var.get() not in duration_options:
+            self.duration_var.set("15" if "15" in duration_options else duration_options[0])
+        voice_options = tuple(settings.tts.voice_candidates)
+        self.voice_combo.configure(values=voice_options)
+        if self.voice_var.get() not in voice_options and voice_options:
+            self.voice_var.set(voice_options[0])
+        self._refresh_tts_mode_text()
+
+    def _refresh_tts_mode_text(self) -> None:
+        if self.source_var.get() == "主題生成":
+            self.start_button.configure(text="產生語音")
+            self.mock_warning.set("主題故事使用設定的 LLM；遠端服務每次生成前都會確認 NT$0 費用與額度政策。")
+            manifest = self._history.get(self._current_draft_job_id or "")
+            can_synthesize = bool(
+                self._current_draft_job_id
+                and manifest
+                and manifest.state is not JobState.COMPLETED
+            )
+            self.start_button.configure(
+                state="normal" if can_synthesize and not (self._worker and self._worker.is_alive()) else "disabled"
+            )
+            self.generate_story_button.configure(
+                state="normal" if not (self._worker and self._worker.is_alive()) else "disabled"
+            )
+            self.save_draft_button.configure(
+                state="normal" if self._draft_dirty and can_synthesize else "disabled"
+            )
+        else:
+            if self.settings.tts.provider == "azure":
+                self.start_button.configure(text="開始 Azure TTS 工作")
+                self.mock_warning.set("目前選用 Azure Speech；開始工作前會再次確認免費額度，Mock 不會自動替代。")
+            else:
+                self.start_button.configure(text="開始 Mock 工作")
+                self.mock_warning.set("目前輸出為離線 Mock 測試音（提示音），不含故事朗讀；不會呼叫 Azure。")
+            self.start_button.configure(state="normal" if not (self._worker and self._worker.is_alive()) else "disabled")
+            self.generate_story_button.configure(state="disabled")
+            self.save_draft_button.configure(state="disabled")
+
+    def _prepare_azure_operation(self) -> bool:
+        if not messagebox.askyesno(
+            "Azure Speech 費用確認",
+            "請確認此 Azure Speech resource 為 F0，且本月仍在免費額度內。\n\n"
+            "若方案或剩餘額度未知，請選「否」停止工作。每篇新增 API 費用上限為 NT$0。",
+            parent=self.root,
+        ):
+            self.status_var.set("已取消 Azure TTS；沒有送出 Azure 請求。")
+            return False
+        region = resolve_azure_region(self.settings.tts.region)
+        if not region:
+            entered_region = simpledialog.askstring("Azure Speech Region", "請輸入 Azure Speech Region：", parent=self.root)
+            region = resolve_azure_region(entered_region or "", environ={})
+            if not region:
+                self.status_var.set("Region 未設定或格式無效；沒有送出 Azure 請求。")
+                return False
+            self.settings = replace(self.settings, tts=replace(self.settings.tts, region=region))
+            self.runner.settings = self.settings
+            try:
+                save_settings(self.settings, self.paths.settings_file)
+            except Exception:
+                self.status_var.set("Region 無法安全儲存；Azure 工作已停止，沒有送出請求。")
+                return False
+        resolved = self.azure_credentials.resolve()
+        if resolved is None:
+            self.status_var.set(
+                f"找不到環境變數 {self.settings.tts.api_key_env_var}；請在設定頁儲存 Azure Speech Key。沒有送出 Azure 請求。"
+            )
+            return False
+        self.azure_credentials.begin_operation(resolved)
+        return True
 
     def _assert_ui_thread(self) -> None:
         if threading.get_ident() != self._ui_thread_id:
@@ -504,6 +1020,10 @@ class MainWindow:
             self.status_var.set("已收到關閉要求；目前音訊處理會在安全完成後關閉視窗。")
             self.cancel_button.configure(state="disabled")
             return
+        if self._current_draft_job_id and self._draft_dirty:
+            if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
+                self.status_var.set("草稿儲存失敗，視窗保持開啟；請先複製文字或重試儲存。")
+                return
         self._destroy_root()
 
     def _destroy_root(self) -> None:

@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import threading
 import time
+import os
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from app.audio.processor import AudioOutput
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
 from app.gui.main_window import MainWindow
-from app.models import JobRequest, ProcessingMode, SourceType
+from app.core.manifest import write_manifest
+from app.gui.job_runner import JobRunner
+from app.llm.adapter import LLMGenerationService
+from app.llm.fake import FakeLLMAdapter
+from app.models import JobRequest, JobState, ProcessingMode, SourceType
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
@@ -59,7 +65,7 @@ def test_gui_progress_is_applied_on_tk_main_thread(tmp_path: Path) -> None:
         apply_progress(event)
 
     window._apply_progress = record_progress
-    window._start_new()
+    window._generate_story()
     assert window.status_var.get().startswith("TOPIC_REQUIRED：")
     window._show_error("INVALID_LLM_OUTPUT")
     assert window.status_var.get().startswith("INVALID_LLM_OUTPUT：")
@@ -94,6 +100,76 @@ def test_gui_progress_is_applied_on_tk_main_thread(tmp_path: Path) -> None:
         assert work_thread_ids
         assert all(worker_id != threading.get_ident() for worker_id in work_thread_ids)
         assert "Mock 工作完成" in window.status_var.get()
+    finally:
+        window._close()
+
+
+def test_prompt_gui_separates_story_generation_from_voice_and_uses_saved_edits(tmp_path: Path) -> None:
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk desktop session is unavailable: {exc}")
+    root.withdraw()
+    output = tmp_path / "audio"
+    paths = DreamStoryPaths(
+        local_root=tmp_path / "state",
+        jobs_dir=tmp_path / "state" / "data" / "jobs",
+        story_cache_dir=tmp_path / "state" / "data" / "cache" / "story",
+        tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
+        default_output_dir=output,
+    )
+    settings = replace(AppSettings(), output_dir=str(output), llm=replace(AppSettings().llm, base_url="http://localhost:11434/v1"))
+    fake = FakeLLMAdapter()
+
+    class StubAudioProcessor:
+        def process_segments(self, _segments, output_path, *, expected_duration_sec=None, duration_tolerance=0.15):
+            target = Path(output_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"stub mp3")
+            return AudioOutput(str(target), expected_duration_sec or 1.0)
+
+    runner = JobRunner(
+        paths,
+        settings,
+        story_service=LLMGenerationService(fake),
+        audio_processor=StubAudioProcessor(),
+        tts_service_factory=lambda _duration: TTSService(MockTTSAdapter(duration_sec=0.05)),
+    )
+    window = MainWindow(root, paths=paths, settings=settings, runner=runner)
+
+    def wait_for_worker() -> None:
+        deadline = time.monotonic() + 15
+        while window._worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        root.update()
+        assert window._worker is None
+
+    try:
+        window.topic_text.insert("1.0", "海邊夜晚的星星")
+        window._generate_story()
+        wait_for_worker()
+
+        assert len(fake.calls) == 1
+        job_id = window._current_draft_job_id
+        assert job_id is not None
+        manifest = runner.jobs.load(job_id)
+        assert manifest.state is JobState.DRAFT_READY
+        assert manifest.output_path is None
+        assert window.input_text.get("1.0", "end-1c") == runner.get_draft_text(job_id)
+
+        edited = "這是使用者編輯後、需要持久保存的故事稿。"
+        window._set_story_editor_text(edited)
+        window._draft_dirty = True
+        window._save_current_draft()
+        assert runner.get_draft_text(job_id) == edited
+
+        window._start_new()
+        wait_for_worker()
+        assert len(fake.calls) == 1
+        assert runner.jobs.load(job_id).state is JobState.COMPLETED
+        assert window._history[job_id].output_path is not None
     finally:
         window._close()
 
@@ -155,4 +231,142 @@ def test_close_waits_for_active_worker_cleanup(tmp_path: Path) -> None:
         release.set()
         if not window._closing:
             window._destroy_root()
+
+
+def _create_history_window(tmp_path: Path, monkeypatch):
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk desktop session is unavailable: {exc}")
+    root.withdraw()
+    output = tmp_path / "output"
+    paths = DreamStoryPaths(
+        local_root=tmp_path / "state",
+        jobs_dir=tmp_path / "state" / "data" / "jobs",
+        story_cache_dir=tmp_path / "state" / "data" / "cache" / "story",
+        tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
+        default_output_dir=output,
+    )
+    settings = replace(AppSettings(), output_dir=str(output))
+    runner = JobRunner(paths, settings)
+    window = MainWindow(root, paths=paths, settings=settings, runner=runner)
+    return root, paths, runner, window
+
+
+def _completed_history_item(runner: JobRunner, *, output_path: Path | None):
+    request = JobRequest(
+        source_type=SourceType.PASTE,
+        processing_mode=ProcessingMode.DIRECT,
+        content="供工作歷史刪除測試使用的文字。",
+        rights_confirmed=True,
+    )
+    manifest = runner.jobs.create_job(request)
+    manifest = replace(manifest, state=JobState.COMPLETED, output_path=str(output_path) if output_path else None)
+    write_manifest(manifest, runner.jobs.manifest_path(manifest.job_id))
+    return manifest
+
+
+def _select_history_item(root, window, job_id: str) -> None:
+    window.refresh_history()
+    window.history_tree.selection_set(job_id)
+    root.update()
+
+
+def test_history_folder_buttons_open_distinct_paths_and_missing_output_does_not_fallback(tmp_path, monkeypatch):
+    root, _paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    output = tmp_path / "output" / "story.mp3"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"mp3")
+    manifest = _completed_history_item(runner, output_path=output)
+    opened: list[str] = []
+    monkeypatch.setattr(os, "startfile", lambda path: opened.append(str(path)), raising=False)
+    try:
+        _select_history_item(root, window, manifest.job_id)
+        work_dir = runner.jobs.job_dir(manifest.job_id).resolve()
+        window._open_work_folder()
+        window._open_output_folder()
+        assert opened == [str(work_dir), str(output.parent)]
+
+        output.unlink()
+        opened.clear()
+        window._open_output_folder()
+        assert opened == []
+        assert "輸出資料夾" in window.history_status_var.get()
+    finally:
+        window._close()
+
+
+def test_history_delete_cancel_and_confirm_preserve_shared_cache(tmp_path, monkeypatch):
+    root, paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    output = tmp_path / "output" / "story.mp3"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"mp3")
+    manifest = _completed_history_item(runner, output_path=output)
+    work_dir = runner.jobs.job_dir(manifest.job_id)
+    shared_cache_file = paths.local_root / "data" / "cache" / "tts" / "shared.wav"
+    shared_cache_file.parent.mkdir(parents=True)
+    shared_cache_file.write_bytes(b"shared")
+    prompts = []
+    monkeypatch.setattr(
+        "app.gui.main_window.messagebox.askyesno",
+        lambda *args, **kwargs: prompts.append(args[1]) or False,
+    )
+    try:
+        _select_history_item(root, window, manifest.job_id)
+        window._delete_selected()
+        assert work_dir.is_dir() and output.is_file()
+        assert manifest.job_id in window._history
+        assert str(work_dir) in prompts[0] and str(output) in prompts[0]
+
+        monkeypatch.setattr("app.gui.main_window.messagebox.askyesno", lambda *args, **kwargs: True)
+        window._delete_selected()
+        assert not work_dir.exists()
+        assert not output.exists()
+        assert shared_cache_file.read_bytes() == b"shared"
+        assert manifest.job_id not in window._history
+    finally:
+        window._close()
+
+
+def test_history_delete_rejects_active_job_and_retains_manifest_after_partial_failure(tmp_path, monkeypatch):
+    root, paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    output = tmp_path / "output" / "story.mp3"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"mp3")
+    manifest = _completed_history_item(runner, output_path=output)
+    work_dir = runner.jobs.job_dir(manifest.job_id)
+    cache_file = paths.local_root / "data" / "cache" / "story" / "shared.json"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text("shared", encoding="utf-8")
+    confirm_calls = []
+    monkeypatch.setattr("app.gui.main_window.messagebox.askyesno", lambda *args, **kwargs: confirm_calls.append(True))
+    try:
+        active = replace(manifest, state=JobState.SYNTHESIZING)
+        write_manifest(active, runner.jobs.manifest_path(active.job_id))
+        _select_history_item(root, window, active.job_id)
+        window._delete_selected()
+        assert confirm_calls == []
+        assert work_dir.is_dir()
+
+        write_manifest(manifest, runner.jobs.manifest_path(manifest.job_id))
+        window.refresh_history()
+        window.history_tree.selection_set(manifest.job_id)
+        root.update()
+        monkeypatch.setattr("app.gui.main_window.messagebox.askyesno", lambda *args, **kwargs: True)
+
+        def partial_rmtree(path):
+            Path(path, "manifest.json").unlink()
+            raise PermissionError(13, "blocked", str(Path(path, "remaining.tmp")))
+
+        monkeypatch.setattr("app.gui.main_window.shutil.rmtree", partial_rmtree)
+        window._delete_selected()
+        assert work_dir.is_dir()
+        assert (work_dir / "manifest.json").is_file()
+        assert manifest.job_id in window._history
+        assert "remaining.tmp" in window.history_status_var.get()
+        assert not output.exists()
+        assert cache_file.read_text(encoding="utf-8") == "shared"
+    finally:
+        window._close()
 

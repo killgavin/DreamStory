@@ -1,2 +1,2 @@
-"""Credential storage facade."""
+"""Environment-variable credential handling for DreamStory."""
 

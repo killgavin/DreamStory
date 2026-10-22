@@ -26,10 +26,14 @@ def test_topic_length_boundaries():
 
 
 def test_duration_and_tts_rate_contracts():
-    for duration in (10, 15, 20):
+    for duration in (1, 10, 15, 20, 30, 180):
         assert StoryRequest("topic", duration_min=duration).duration_min == duration
-    with pytest.raises(ContractError):
-        StoryRequest("topic", duration_min=30)
+        assert JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic", duration_min=duration).duration_min == duration
+    for invalid_duration in (0, -1, 1.5, True):
+        with pytest.raises(ContractError):
+            StoryRequest("topic", duration_min=invalid_duration)
+        with pytest.raises(ContractError):
+            JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic", duration_min=invalid_duration)
     for rate in (0.8, 0.9, 1.0):
         JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic", rate=rate)
     for rate in (0.79, 1.01):

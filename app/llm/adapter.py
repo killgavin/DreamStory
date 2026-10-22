@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from app.config.settings import LLMSettings
 from app.models import StoryRequest, StoryResult
-from app.security.credentials import WindowsCredentialStore
+from app.security.llm_credentials import LLMCredentialResolver
 from app.story.validation import StoryQualityError, StoryValidationError, StoryValidator, story_generation_prompt
 
 
@@ -114,19 +114,19 @@ class OpenAICompatibleAdapter:
     def __init__(
         self,
         settings: LLMSettings,
-        credentials: WindowsCredentialStore,
         *,
-        account: str = "llm-share",
         sleep: Callable[[float], None] = time.sleep,
         random_value: Callable[[], float] = random.random,
         opener: urllib.request.OpenerDirector | None = None,
         temperature: float = 0.7,
+        credential_resolver: LLMCredentialResolver | None = None,
     ) -> None:
         if isinstance(temperature, bool) or not 0.0 <= temperature <= 2.0:
             raise ValueError("temperature must be between 0 and 2")
         self.settings = settings
-        self.credentials = credentials
-        self.account = account
+        self._credential_resolver = credential_resolver or LLMCredentialResolver(
+            environment_variable_name=settings.api_key_env_var
+        )
         self._sleep = sleep
         self._random = random_value
         self._opener = opener or urllib.request.build_opener(_NoRedirect())
@@ -221,10 +221,16 @@ class OpenAICompatibleAdapter:
         if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
             raise LLMError(LLMErrorCode.CANCELLED, "operation cancelled; caller may retain the source version")
 
-    def list_models(self, *, authorization: RemoteAuthorization | None = None) -> tuple[str, ...]:
-        """Fetch model IDs only after an explicit, verified user operation."""
+    def list_models(
+        self,
+        *,
+        authorization: RemoteAuthorization | None = None,
+    ) -> tuple[str, ...]:
+        """Fetch model IDs using only the configured environment credential."""
         self._require_authorization(authorization)
         api_key = self._read_key()
+        if not api_key:
+            raise LLMError(LLMErrorCode.AUTH_FAILED, "API key is not configured")
         url = self.settings.base_url.rstrip("/") + "/models"
         try:
             raw = self._get(url, api_key)
@@ -247,12 +253,12 @@ class OpenAICompatibleAdapter:
 
     def _read_key(self) -> str:
         try:
-            key = self.credentials.get_secret(self.account)
+            resolved = self._credential_resolver.resolve()
         except Exception:
-            raise LLMError(LLMErrorCode.AUTH_FAILED, "credential store is unavailable") from None
-        if not key:
+            raise LLMError(LLMErrorCode.AUTH_FAILED, "credential environment is unavailable") from None
+        if resolved is None:
             raise LLMError(LLMErrorCode.AUTH_FAILED, "API key is not configured")
-        return key
+        return resolved.value
 
     def _post(self, body: bytes, api_key: str) -> bytes:
         url = self.settings.base_url.rstrip("/") + "/chat/completions"

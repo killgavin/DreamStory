@@ -78,7 +78,10 @@ class TTSService:
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         last_error: TTSError | None = None
-        for attempt in range(1, self.max_attempts + 1):
+        transient_attempt = 0
+        while transient_attempt < self.max_attempts:
+            transient_attempt += 1
+            attempt = transient_attempt
             staged = target.with_name(f".{target.stem}.{threading.get_ident()}.{attempt}.tmp.wav")
             try:
                 result = self._call_with_timeout(request, staged)
@@ -93,9 +96,9 @@ class TTSService:
                     staged.unlink(missing_ok=True)
                 except OSError:
                     pass
-                if not error.retryable or attempt >= self.max_attempts:
+                if not error.retryable or transient_attempt >= self.max_attempts:
                     raise error from exc
-                self.sleep(self.retry_delay(attempt))
+                self.sleep(self.retry_delay(transient_attempt))
         assert last_error is not None
         raise last_error
 

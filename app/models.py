@@ -11,7 +11,6 @@ from uuid import UUID, uuid4
 
 
 SCHEMA_VERSION = 1
-ALLOWED_DURATIONS_MIN = (10, 15, 20)
 DEFAULT_VOICE_ID = "zh-TW-HsiaoChenNeural"
 
 
@@ -23,6 +22,7 @@ class JobState(StrEnum):
     CREATED = "CREATED"
     GENERATING = "GENERATING"
     VALIDATING = "VALIDATING"
+    DRAFT_READY = "DRAFT_READY"
     SEGMENTING = "SEGMENTING"
     SYNTHESIZING = "SYNTHESIZING"
     POSTPROCESSING = "POSTPROCESSING"
@@ -114,8 +114,8 @@ class StoryRequest:
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not 1 <= len(self.topic.strip()) <= 100:
             raise ContractError("topic must contain 1 to 100 non-whitespace characters")
-        if self.duration_min not in ALLOWED_DURATIONS_MIN:
-            raise ContractError("duration_min must be one of 10, 15, or 20")
+        if isinstance(self.duration_min, bool) or not isinstance(self.duration_min, int) or self.duration_min <= 0:
+            raise ContractError("duration_min must be a positive integer")
         if self.locale != "zh-TW":
             raise ContractError("locale must be zh-TW")
         if not self.prompt_version.strip():
@@ -144,8 +144,8 @@ class JobRequest:
             raise ContractError("unsupported source type or processing mode") from exc
         if not isinstance(self.content, str):
             raise ContractError("content must be text")
-        if self.duration_min not in ALLOWED_DURATIONS_MIN:
-            raise ContractError("duration_min must be one of 10, 15, or 20")
+        if isinstance(self.duration_min, bool) or not isinstance(self.duration_min, int) or self.duration_min <= 0:
+            raise ContractError("duration_min must be a positive integer")
         if not self.voice_id.strip():
             raise ContractError("voice_id is required")
         if isinstance(self.rate, bool) or not 0.8 <= float(self.rate) <= 1.0:

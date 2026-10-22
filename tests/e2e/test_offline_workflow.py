@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from app.audio.processor import AudioOutput
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
 from app.core.pipeline import JobStore
@@ -36,11 +37,20 @@ def make_settings(output: Path) -> AppSettings:
     return replace(AppSettings(), output_dir=str(output))
 
 
+class StubAudioProcessor:
+    def process_segments(self, _segments, output_path, *, expected_duration_sec=None, duration_tolerance=0.15):
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"stub mp3")
+        return AudioOutput(str(output), expected_duration_sec or 1.0)
+
+
 @pytest.mark.parametrize("duration_min", (10, 15, 20))
 def test_at01_at13_prompt_makes_valid_mock_mp3(tmp_path: Path, duration_min: int) -> None:
     output_dir = tmp_path / "輸出 音檔"
     paths = make_paths(tmp_path / "state", output_dir)
-    runner = JobRunner(paths, make_settings(output_dir))
+    fake = FakeLLMAdapter()
+    runner = JobRunner(paths, make_settings(output_dir), story_service=LLMGenerationService(fake))
     request = JobRequest(
         source_type=SourceType.PROMPT,
         processing_mode=ProcessingMode.GENERATE,
@@ -48,7 +58,18 @@ def test_at01_at13_prompt_makes_valid_mock_mp3(tmp_path: Path, duration_min: int
         duration_min=duration_min,
     )
 
-    outcome = runner.run(request)
+    draft = runner.generate_draft(request)
+    draft_manifest = runner.jobs.load(draft.job_id)
+    assert draft.state is JobState.DRAFT_READY
+    assert draft_manifest.state is JobState.DRAFT_READY
+    assert draft_manifest.output_path is None
+    assert fake.calls and len(fake.calls) == 1
+
+    resumed_draft = runner.resume(draft.job_id)
+    assert resumed_draft.state is JobState.DRAFT_READY
+    assert len(fake.calls) == 1  # Loading a saved draft never calls LLM again.
+
+    outcome = runner.synthesize_draft(draft.job_id, runner.get_draft_text(draft.job_id))
 
     manifest = runner.jobs.load(outcome.job_id)
     assert outcome.state is JobState.COMPLETED
@@ -56,6 +77,7 @@ def test_at01_at13_prompt_makes_valid_mock_mp3(tmp_path: Path, duration_min: int
     assert manifest.story is not None
     assert len(manifest.segments) == len(manifest.story.segments) == 4
     assert outcome.output_path is not None and outcome.output_path.is_file()
+    assert len(fake.calls) == 1  # TTS uses the saved draft and does not regenerate it.
     expected_duration = duration_min * 60
     assert outcome.duration_sec == pytest.approx(expected_duration, rel=0.15)
     probe = subprocess.run(
@@ -113,6 +135,84 @@ def test_import_over_100000_chars_preserves_segments_and_merges_mock_audio(tmp_p
     data = json.loads(probe.stdout)
     assert data["streams"][0]["codec_name"] == "mp3"
     assert data["streams"][0]["channels"] == 1
+
+
+def test_editing_draft_invalidates_previous_segments_and_voice_uses_edit(tmp_path: Path) -> None:
+    output_dir = tmp_path / "audio"
+    paths = make_paths(tmp_path / "state", output_dir)
+    fake = FakeLLMAdapter()
+    calls: list[str] = []
+
+    class CountingMock:
+        def synthesize(self, request, output_path):
+            calls.append(request.text)
+            return MockTTSAdapter(duration_sec=0.05).synthesize(request, output_path)
+
+    runner = JobRunner(
+        paths,
+        make_settings(output_dir),
+        story_service=LLMGenerationService(fake),
+        audio_processor=StubAudioProcessor(),
+        tts_service_factory=lambda _duration: TTSService(CountingMock()),
+    )
+    request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑")
+    draft = runner.generate_draft(request)
+    old_manifest = runner.jobs.load(draft.job_id)
+    old_record = old_manifest.segments[0]
+    old_temp = tmp_path / "old.tmp"
+    old_audio = runner.jobs.job_dir(draft.job_id) / "segments" / "0000.wav"
+    old_temp.write_bytes(b"old segment")
+    runner.jobs.set_segment_state(draft.job_id, 0, "running")
+    runner.jobs.commit_segment_artifact(draft.job_id, 0, old_temp, old_audio, cache_key="old-cache-key")
+
+    edited = "小鹿和小熊沿著星光小徑慢慢散步，聽著溫柔溪水，說晚安後安心回家。"
+    updated = runner.update_draft(draft.job_id, edited)
+    assert runner.get_draft_text(draft.job_id) == edited
+    assert updated.segments[0].state.value == "pending"
+    assert updated.segments[0].text_hash != old_record.text_hash
+    assert updated.segments[0].cache_key is None
+    assert updated.segments[0].file_path is None
+    assert old_audio.is_file()  # Invalidation drops the reference without deleting job/cache artifacts.
+
+    outcome = runner.synthesize_draft(draft.job_id, edited)
+    assert outcome.state is JobState.COMPLETED
+    assert runner.jobs.load(draft.job_id).output_path
+    assert calls == [edited]
+    assert len(fake.calls) == 1
+
+
+def test_generation_failure_can_retry_before_a_draft_is_saved(tmp_path: Path) -> None:
+    output_dir = tmp_path / "audio"
+    paths = make_paths(tmp_path / "state", output_dir)
+
+    class FailOnce:
+        def __init__(self):
+            self.calls = 0
+            self.fake = FakeLLMAdapter()
+
+        def generate(self, request, *, authorization=None, duplicate_hints=()):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("first attempt failed")
+            return self.fake.generate(request, authorization=authorization, duplicate_hints=duplicate_hints)
+
+        def polish_text(self, text, *, authorization=None, cancel_event=None):
+            return text
+
+    provider = FailOnce()
+    runner = JobRunner(paths, make_settings(output_dir), story_service=LLMGenerationService(provider))
+    events: list[dict[str, object]] = []
+    request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "森林晚安")
+    with pytest.raises(RuntimeError, match="first attempt failed"):
+        runner.generate_draft(request, progress=events.append)
+    job_id = str(events[0]["job_id"])
+    assert runner.jobs.load(job_id).state is JobState.FAILED
+    assert runner.jobs.get_job_story(job_id) is None
+
+    retried = runner.resume(job_id)
+    assert retried.state is JobState.DRAFT_READY
+    assert runner.jobs.get_job_story(job_id) is not None
+    assert provider.calls == 2
 
 
 def test_direct_import_never_calls_llm_and_resume_keeps_done_segment(tmp_path: Path) -> None:

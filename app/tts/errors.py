@@ -14,6 +14,12 @@ class TTSQuotaError(TTSError):
     error_code = "TTS_QUOTA_ERROR"
 
 
+class TTSRateLimitError(TTSQuotaError):
+    """A temporary provider throttle may be retried within the job limit."""
+
+    retryable = True
+
+
 class TTSInvalidRequestError(TTSError):
     error_code = "TTS_INVALID_REQUEST"
 

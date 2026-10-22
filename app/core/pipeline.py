@@ -161,6 +161,30 @@ class JobStore:
         self.record_story_identity(job_id, story.title, "".join(item.text for item in story.segments))
         return updated
 
+    def save_edited_draft(self, job_id: str, story: StoryResult) -> JobManifest:
+        """Replace a generated prompt draft and invalidate all text-derived outputs."""
+        manifest = self.load(job_id)
+        if manifest.request.source_type is not SourceType.PROMPT:
+            raise ValueError("only generated prompt stories have editable drafts")
+        if manifest.state is JobState.COMPLETED:
+            raise ValueError("completed jobs cannot be edited")
+        records = tuple(
+            SegmentRecord(index=item.index, text_hash=sha256_text(item.text))
+            for item in story.segments
+        )
+        updated = replace(
+            manifest,
+            story=story,
+            segments=records,
+            output_path=None,
+            duration_sec=None,
+            error_code=None,
+            updated_at=utc_now(),
+        )
+        write_manifest(updated, self.manifest_path(job_id))
+        self.record_story_identity(job_id, story.title, "".join(item.text for item in story.segments))
+        return updated
+
     def get_job_story(self, job_id: str) -> StoryResult | None:
         """Reload a persisted generated story and verify its segment hashes."""
         manifest = self.load(job_id)

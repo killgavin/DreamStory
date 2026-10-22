@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from app.imports.text_source import segment_text
 from app.core.pipeline import JobStore
 from app.models import (
     JobRequest,
@@ -117,6 +118,49 @@ def test_direct_import_cannot_be_saved_as_manifest_story(tmp_path):
         store.save_generated_story(manifest.job_id, direct_story)
     raw = store.manifest_path(manifest.job_id).read_text(encoding="utf-8")
     assert "never copy this import" not in raw
+
+
+def test_editing_generated_draft_resegments_and_invalidates_old_audio(tmp_path):
+    store = JobStore(tmp_path / "jobs", segment_chars=8, reserve_bytes=0)
+    manifest = store.create_job(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "quiet forest")
+    )
+    original = StoryResult(
+        "Forest walk",
+        "zh-TW",
+        (
+            StorySegment(0, "小鹿在林間看著星光。", StoryPhase.OPENING, 20),
+            StorySegment(1, "晚風輕輕吹過。", StoryPhase.EXPLORATION, 40),
+            StorySegment(2, "朋友們分享點心。", StoryPhase.WINDING_DOWN, 25),
+            StorySegment(3, "他們安心回家。", StoryPhase.ENDING, 15),
+        ),
+        metadata={"characters": ["小鹿", "小熊"]},
+    )
+    store.save_generated_story(manifest.job_id, original)
+    temp_audio = tmp_path / "old.wav.tmp"
+    old_audio = tmp_path / "old.wav"
+    temp_audio.write_bytes(b"old audio")
+    store.set_segment_state(manifest.job_id, 0, SegmentState.RUNNING)
+    store.commit_segment_artifact(manifest.job_id, 0, temp_audio, old_audio, cache_key="old-key")
+
+    edited_text = "小鹿在林間看著月光。朋友們輕聲道晚安，沿著小徑安心回家。"
+    edited = StoryResult(
+        "Forest walk",
+        "zh-TW",
+        tuple(
+            StorySegment(index=chunk.index, text=chunk.text)
+            for chunk in segment_text(edited_text, 8)
+        ),
+        metadata=original.metadata,
+    )
+    updated = store.save_edited_draft(manifest.job_id, edited)
+
+    assert store.get_job_story(manifest.job_id) == edited
+    assert "".join(store.get_segment(manifest.job_id, i).text for i in range(len(updated.segments))) == edited_text
+    assert updated.story is not None and updated.story.metadata == original.metadata
+    assert all(record.state is SegmentState.PENDING for record in updated.segments)
+    assert all(record.cache_key is None and record.file_path is None for record in updated.segments)
+    assert old_audio.is_file()  # The shared/local artifact is not deleted; its manifest reference is invalidated.
 
 
 def test_recovery_normalizes_cancel_requested_and_keeps_valid_done_checkpoint(tmp_path):

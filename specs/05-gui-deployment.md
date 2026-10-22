@@ -2,7 +2,7 @@
 
 ## GUI 畫面
 主視窗：故事主題輸入框、長度 10/15/20 分鐘、聲線下拉、速度 80–100%、產生按鈕、取消按鈕、進度條、狀態/錯誤訊息、輸出路徑、開啟資料夾。
-設定視窗：LLM API Base URL、Model、Key 設定、Azure Region、Azure Key、連線測試、輸出目錄、成本限制。進階設定隱藏不必要參數。
+設定視窗：LLM API Base URL、Model、Key 設定、TTS Provider、Azure Region、遮蔽 API Key、顯示/隱藏、來源狀態、測試連線、清除本次手動輸入、安全儲存選項、輸出目錄與費用限制。
 
 ## 狀態與 UI
 - 啟動時檢查 ffmpeg/ffprobe、可寫資料夾、API 設定；缺失提供修復說明。
@@ -11,7 +11,7 @@
 - Cancel 設置 token；進行中的遠端請求可能不能即時取消。
 
 ## 設定與安全
-- `settings.json` 只保存非敏感設定；金鑰使用 Windows Credential Manager（例如 keyring）或 DPAPI。
+- settings.json 只保存非敏感設定；LLM/Azure Speech Key 從設定指定的 Windows 使用者環境變數讀取，預設名稱分別為 `LLMSHARE_API_KEY`、`AZURE_SPEECH_KEY`；應用程式不使用 Credential Manager。
 - log 不得寫入 Key、完整請求標頭、敏感回應；提供「清除金鑰」操作。
 - 資料目錄採 `%LOCALAPPDATA%/DreamStory/`；輸出預設 `%USERPROFILE%/Music/DreamStory/`，可設定。
 - 不使用 admin 權限；不得自行開放入站網路埠。
@@ -28,3 +28,17 @@
 必要驗收直接在目前 Windows x64 開發環境執行：建置 onedir 後執行 `DreamStory.exe --self-check` 並確認 GUI 可啟動；使用無 API Key 的 Mock 模式驗證一鍵產生、輸出、關閉重開後恢復，以及含中文與空白的輸出路徑。金鑰儲存流程以測試資料驗證，不把真實 Key 寫入文件或日誌。
 
 乾淨 Windows、無 Python 環境的部署驗證為正式發布前選用測試，不是目前開發、測試、建置或階段完成的門檻。不得為此專案自行啟用 Windows Sandbox、Hyper-V、WSL 或建立虛擬機。真實 API 單篇輸出仍屬階段 E，須由使用者另行提供前置條件並明確授權。
+
+## Azure Speech 設定與安全
+- TTS Provider 預設 mock。選擇 azure 不會自動連線；使用者按下連線測試或開始 Azure 工作才發出請求。
+- API Key 預設遮蔽。設定頁提供變數名稱、遮罩／顯示、環境變數儲存／清除與連線測試；不提供 Credential Manager 安全儲存。
+- Key 和認證錯誤文字不得進入 log、例外訊息、錯誤回報、JSON、manifest、cache、音檔或 EXE；不使用明文檔案回退。
+- Tk widget 操作只在 UI thread；連線測試、TTS HTTP 請求在背景執行。認證替代透過 UI thread 收集一次輸入。
+
+## 2026-10-22 核准 GUI 與憑證修訂
+
+- 建立故事頁提供獨立主題輸入、故事文字生成按鈕、可編輯草稿區與產生語音按鈕。時長和聲線下拉選項由設定清單載入；貼上／TXT 匯入保留直接朗讀及權利確認流程。
+- 設定頁可編輯 LLM/Azure 環境變數名稱、以遮罩顯示目前值並切換顯示，提供分開的環境變數儲存／清除按鈕。清除只操作 Windows 使用者層與目前程序；Machine scope 不由應用程式處理。設定檔不存 Key。
+- LLM 區塊提供「取得模型清單」及「LLM 連線測試」；兩者都只查 `/models`，測試結果不產生故事。TTS 設定可取得 Azure `zh-TW` 聲線並讓使用者加入候選，亦可手動輸入聲線 ID。
+- 歷史清單分開提供「開啟工作資料夾」及「開啟輸出資料夾」，另有刪除按鈕。輸出不存在時不得 fallback 至工作資料夾；工作進行中禁刪，刪除前顯示標題及路徑並要求確認。
+- 任何耗時 API、檔案刪除及資料夾開啟操作仍遵守 Tk 主執行緒與背景工作邊界；錯誤訊息不得包含金鑰值。

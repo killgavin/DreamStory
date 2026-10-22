@@ -47,3 +47,10 @@
 - `PipelineResult(job_id, state, output_path?, error_code?)`
 
 所有模型資料結構應以 dataclass/Pydantic 擇一統一，序列化需包含 schema_version；不得在 adapter 內自行改寫業務規則。
+
+## 2026-10-22 核准流程與設定修訂
+
+- 主題工作分為 `GENERATING → VALIDATING → DRAFT_READY` 與後續 `SEGMENTING → SYNTHESIZING → POSTPROCESSING → VERIFYING → COMPLETED`。`DRAFT_READY` 是可保存、可編輯且尚未合成語音的工作狀態；恢復時不可重呼叫 LLM。匯入來源的 DIRECT/POLISH 路徑維持既有語意。
+- manifest 中的 `story` 是生成／編輯後草稿的唯一內容來源。編輯時重建文字雜湊與分段紀錄，舊段落快取只有在新文字雜湊及 TTS 參數皆符合時才可重用。
+- 設定 schema 升為 v2。v1 載入時保留非機密偏好；`llm.api_key_env_var`、`tts.api_key_env_var` 只保存變數名稱，`story.duration_options_min` 及 `tts.voice_candidates` 保存使用者選項。所有金鑰值只存在環境變數及執行中程序，不序列化到 manifest 或 cache。
+- 工作刪除需將工作目錄限制在設定的 `jobs` 根目錄，並只刪 manifest 指定的輸出檔；共享的 `data/cache` 不屬單筆工作，必須保留。

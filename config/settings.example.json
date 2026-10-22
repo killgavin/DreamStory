@@ -6,17 +6,20 @@
     "provider": "openai-compatible",
     "allow_remote": false,
     "auth_scheme": "bearer",
-    "api_key_storage": "windows-credential-manager",
+    "api_key_env_var": "LLMSHARE_API_KEY",
     "mock_mode": true
   },
   "tts": {
     "provider": "mock",
     "region": "",
     "voice_id": "zh-TW-HsiaoChenNeural",
+    "api_key_env_var": "AZURE_SPEECH_KEY",
+    "voice_candidates": ["zh-TW-HsiaoChenNeural"],
     "rate": 0.9
   },
   "story": {
     "duration_min": 15,
+    "duration_options_min": [10, 15, 20],
     "locale": "zh-TW"
   },
   "audio": {
@@ -29,5 +32,6 @@
     "block_unknown_billing": true,
     "allow_paid_fallback": false
   },
-  "output_dir": ""
+  "output_dir": "",
+  "schema_version": 2
 }

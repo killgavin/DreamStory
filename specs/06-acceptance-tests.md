@@ -34,3 +34,34 @@
 
 ## 長篇與匯入驗收
 必須通過 `14-existing-story-longform.md` 中 IMPORT-01 至 IMPORT-08 的 Mock 驗收案例。
+
+## Azure Speech Key 管理補充驗收
+| Case ID | 情境 | 輸入/操作 | 預期 |
+|---|---|---|---|
+| AZ-01 | 使用者環境變數憑證 | 設定環境變數名稱並載入 | Key 僅由指定環境變數取得；設定檔只保存名稱，不讀寫、清除或遷移 Credential Manager |
+| AZ-02 | Key 管理 | 設定頁儲存／清除 Key | 儲存只寫 Windows User scope 並立即更新程序；清除只處理 User scope 與程序環境 |
+| AZ-03 | 缺少 Key | 指定環境變數未設定或清除後執行 Azure 工作 | UI 提示缺少指定變數並停止；不顯示手動 Key 輸入，不送出 Azure request |
+| AZ-04 | 驗證失敗 | Azure stub 回 401/403 | 產生安全錯誤，不提示或重試替換 Key，也不重複送出合成 request |
+| AZ-05 | GUI 金鑰保護 | 檢查遮罩、顯示、儲存及清除 | 預設遮罩；可切換顯示；設定 JSON、manifest、日誌與錯誤文字不含 Key |
+| AZ-06 | Secret containment | fake sentinel 掃描 log、例外、JSON、manifest、cache、WAV/MP3 與封裝輸入 | sentinel 只出現在 fake transport 的 Azure Speech header |
+| AZ-07 | No live call | 全單元與 GUI 整合測試 | fake credentials/transport；不連線 Azure；Mock provider 零網路請求 |
+
+## 主題、設定、歷史改版補充驗收（2026-10-22）
+
+| Case ID | 情境 | 預期 |
+|---|---|---|
+| DS-01 | 設定 v1 載入為 v2 | 載入舊版設定 | 保留非機密設定並移除 Credential Manager selector 語意；不讀取舊 Key 或寫入新 Key |
+| DS-02 | 設定變數名稱與儲存 Key | 輸入合法名稱及 Key 並儲存 | 名稱通過驗證；Key 寫入 Windows User scope 並立即生效於目前程序；設定檔只存名稱 |
+| DS-03 | 清除已儲存 Key | 執行清除 | 只清除 Windows User scope 與目前程序值；不觸碰 Machine scope 或 Credential Manager；提示同名 Machine 值於重啟後可能再次取得 |
+| DS-04 | 取得模型清單／連線測試 | 兩者僅請求 `/models`；清單載入成功更新選項，失敗保留原選項；連線測試不呼叫故事生成 |
+| DS-05 | 自訂時長清單 | `10| 15 |20` 解析為有序不重複正整數；空清單、非整數、零或負數拒絕儲存 |
+| DS-06 | 更新聲線候選 | Azure 清單只列 `zh-TW`；手動聲線 ID 可加入候選；測試使用 fake transport |
+| DS-07 | 生成故事文字 | LLM 被明確呼叫一次，寫入工作 manifest 並停在 `DRAFT_READY`；尚無 TTS 或輸出音檔 |
+| DS-08 | 編輯草稿後產生語音 | manifest 保存編輯稿；TTS 不再呼叫 LLM，使用編輯後分段及文字雜湊 |
+| DS-09 | 失敗／恢復及編輯後重試 | 已保存草稿的恢復不呼叫 LLM；變更草稿不重用不匹配的段落音訊 |
+| DS-10 | 貼上與 TXT 匯入回歸 | rights gate、原始來源保存、DIRECT/POLISH 行為維持，且不走主題生成流程 |
+| DS-11 | 歷史工作／輸出資料夾按鈕 | 各自開啟預期位置；輸出缺失時不改開工作資料夾 |
+| DS-12 | 刪除工作 | 取消確認不變更資料；確認後只移除 job 目錄和 manifest 指定輸出檔；活躍工作拒刪、共用 cache 保留 |
+| DS-13 | 刪除安全與部分失敗 | 注入路徑外、symlink/reparse、共享快取及刪除失敗 | 不刪不安全目標或共用快取；部分失敗顯示失敗路徑並保留可重試的歷史 manifest |
+
+以上測試以 stub、假環境變數及 fake HTTP transport 執行，不呼叫真實 LLM/Azure API；完整驗證需另新增日期化報告，不覆寫既有報告。

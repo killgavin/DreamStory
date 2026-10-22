@@ -12,18 +12,17 @@ from app.llm.adapter import (
     RemoteAuthorization,
 )
 from app.models import StoryRequest
-
-
-class FakeCredentials:
-    def get_secret(self, account):
-        return "unit-test-secret"
+from app.security.llm_credentials import LLMCredentialResolver
 
 
 class StubState:
     def __init__(self):
         self.statuses = []
         self.calls = []
+        self.expected_api_key = "unit-test-secret"
         self.model_status = 200
+        self.expected_model_key = "unit-test-secret"
+        self.model_redirect_url = None
         self.limit_code = "rate_limit_exceeded"
         self.polish_response = False
         self.invalid_completion = False
@@ -38,7 +37,7 @@ def stub_server():
         def do_POST(self):
             size = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(size)
-            state.calls.append((self.path, self.headers.get("Authorization") == "Bearer unit-test-secret", json.loads(raw)))
+            state.calls.append((self.path, self.headers.get("Authorization") == f"Bearer {state.expected_api_key}", json.loads(raw)))
             status = state.statuses.pop(0) if state.statuses else 200
             self.send_response(status)
             if status == 429:
@@ -83,7 +82,12 @@ def stub_server():
             self.wfile.write(json.dumps(payload).encode("utf-8"))
 
         def do_GET(self):
-            state.calls.append((self.path, self.headers.get("Authorization") == "Bearer unit-test-secret", None))
+            state.calls.append((self.path, self.headers.get("Authorization") == f"Bearer {state.expected_model_key}", None))
+            if state.model_redirect_url:
+                self.send_response(302)
+                self.send_header("Location", state.model_redirect_url)
+                self.end_headers()
+                return
             self.send_response(state.model_status)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -103,7 +107,7 @@ def stub_server():
         thread.join(timeout=2)
 
 
-def make_adapter(base_url, sleep_calls):
+def make_adapter(base_url, sleep_calls, *, environ=None):
     settings = LLMSettings(
         base_url=base_url,
         mock_mode=False,
@@ -112,7 +116,15 @@ def make_adapter(base_url, sleep_calls):
         connect_timeout_sec=10,
     )
     sleeper = sleep_calls.append if hasattr(sleep_calls, "append") else sleep_calls
-    return OpenAICompatibleAdapter(settings, FakeCredentials(), sleep=sleeper, random_value=lambda: 0)
+    resolver = LLMCredentialResolver(
+        environ={"LLMSHARE_API_KEY": "unit-test-secret"} if environ is None else environ
+    )
+    return OpenAICompatibleAdapter(
+        settings,
+        credential_resolver=resolver,
+        sleep=sleeper,
+        random_value=lambda: 0,
+    )
 
 
 def authorization(base_url):
@@ -122,7 +134,7 @@ def authorization(base_url):
 
 def test_default_policy_and_unknown_cost_make_zero_requests(stub_server):
     state, base_url = stub_server
-    default = OpenAICompatibleAdapter(LLMSettings(base_url=base_url), FakeCredentials())
+    default = OpenAICompatibleAdapter(LLMSettings(base_url=base_url))
     with pytest.raises(LLMError) as error:
         default.generate(StoryRequest("森林"), authorization=authorization(base_url))
     assert error.value.code == LLMErrorCode.COST_POLICY_BLOCKED
@@ -261,3 +273,83 @@ def test_models_endpoint_failure_does_not_prevent_manual_model_use(stub_server):
         adapter.list_models(authorization=authorization(base_url))
     assert adapter.settings.model == "deepseek-v4.1-flash"
     assert adapter.generate(StoryRequest("森林"), authorization=authorization(base_url)).title == "山谷的星光"
+
+
+def test_list_models_uses_bearer_get_and_does_not_expose_key(stub_server):
+    state, base_url = stub_server
+    adapter = make_adapter(base_url, lambda seconds: None)
+
+    assert adapter.list_models(authorization=authorization(base_url)) == ("stub-model",)
+    assert state.calls == [("/v1/models", True, None)]
+    assert "unit-test-secret" not in repr(state.calls)
+
+
+def test_list_models_uses_configured_environment_variable(stub_server):
+    state, base_url = stub_server
+    key = "configured-model-list-secret"
+    state.expected_model_key = key
+    resolver = LLMCredentialResolver(environment_variable_name="CUSTOM_LLM_KEY", environ={"CUSTOM_LLM_KEY": key})
+    adapter = OpenAICompatibleAdapter(
+        LLMSettings(base_url=base_url, mock_mode=False, allow_remote=True, api_key_env_var="CUSTOM_LLM_KEY"),
+        credential_resolver=resolver,
+    )
+
+    assert adapter.list_models(authorization=authorization(base_url)) == ("stub-model",)
+    assert state.calls == [("/v1/models", True, None)]
+    assert key not in repr(state.calls)
+
+
+def test_models_redirect_does_not_forward_bearer_key(stub_server):
+    state, base_url = stub_server
+    redirect_calls = []
+
+    class RedirectTargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            redirect_calls.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            return
+
+    redirect_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectTargetHandler)
+    redirect_thread = threading.Thread(target=redirect_server.serve_forever, daemon=True)
+    redirect_thread.start()
+    state.model_redirect_url = f"http://127.0.0.1:{redirect_server.server_port}/capture"
+    configured_key = "configured-model-list-secret"
+    state.expected_model_key = configured_key
+    adapter = make_adapter(
+        base_url,
+        lambda seconds: None,
+        environ={"LLMSHARE_API_KEY": configured_key},
+    )
+    try:
+        with pytest.raises(LLMError):
+            adapter.list_models(authorization=authorization(base_url))
+        assert state.calls == [("/v1/models", True, None)]
+        assert redirect_calls == []
+    finally:
+        redirect_server.shutdown()
+        redirect_server.server_close()
+        redirect_thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("operation", ("generate", "polish_text", "list_models"))
+def test_llm_operations_use_only_environment_key(stub_server, operation):
+    state, base_url = stub_server
+    environment_key = "environment-only-test-secret"
+    state.expected_api_key = environment_key
+    state.expected_model_key = environment_key
+    adapter = make_adapter(base_url, lambda seconds: None, environ={"LLMSHARE_API_KEY": environment_key})
+
+    if operation == "generate":
+        adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
+    elif operation == "polish_text":
+        state.polish_response = True
+        adapter.polish_text("原始文字", authorization=authorization(base_url))
+    else:
+        adapter.list_models(authorization=authorization(base_url))
+
+    assert len(state.calls) == 1
+    assert state.calls[0][1] is True
+    assert environment_key not in repr(state.calls)

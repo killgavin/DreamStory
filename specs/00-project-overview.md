@@ -2,7 +2,7 @@
 
 - 文件版本：SDD 1.0-RC2（成本決策已確認，部分產品選項待確認）
 - 日期：2026-10-22
-- 狀態：可進行 Mock 開發；正式雲端整合須完成聲線與帳務驗證
+- 狀態：Azure Speech Key 管理與本機 adapter 實作完成；真實服務、帳務/額度與聲線驗收仍未完成
 - 平台：Windows 10/11 x64；Python 3.12；繁體中文（台灣）
 
 ## 1. 目的與成功定義
@@ -13,10 +13,10 @@
 ## 2. 固定決策
 - GUI：Tkinter（含背景工作執行緒與主執行緒 UI 更新）
 - LLM：OpenAI-compatible Chat Completions adapter，Base URL/Model 可設定；支援 Ollama OpenAI-compatible endpoint；預設僅允許本機端點
-- TTS：Azure Speech 為正式 TTS，Mock TTS 為開發測試預設零 API 收費試用 adapter；Azure AI Speech 保留但預設停用，需另行驗證帳務與聲線，絕不保證服務可用性
+- TTS：正式 Provider 為 Azure Speech；Mock TTS 維持預設且離線。Azure REST adapter 與 GUI 流程已依 Gate #2 授權實作；真實服務驗證、帳務/額度與聲線驗收仍待階段 E。
 - 音訊：FFmpeg/ffprobe；MP3 CBR 128 kbps、44.1 kHz、單聲道（V1 預設）
 - 快取/工作紀錄：本機 JSON manifest + 檔案快取；原子寫入，不引入 DB
-- 密鑰：Windows Credential Manager 或 DPAPI 保護，禁止明文寫入 settings.json
+- 密鑰：使用設定指定的環境變數名稱，預設 `LLMSHARE_API_KEY`、`AZURE_SPEECH_KEY`；只保存於 Windows 使用者環境變數及目前程序，不得寫入設定 JSON；程式不使用 Credential Manager
 - 發行：PyInstaller onedir 優先，附 FFmpeg 授權/來源說明；可另行評估 onefile
 
 - 成本政策：每篇付費 API 預算 NT$0；禁止自動使用需付費或費率未知的遠端 API，禁止自動付費備援。程式無法保證第三方免費服務永久免費。
@@ -27,3 +27,11 @@ V1 不包含：角色配音、雲端帳號、背景音樂、手機 APP、Docker�
 
 ## 4. 待確認事項
 見 `08-decisions.md`；未決項不得由 Agent 偷偷視為已經獲得使用者同意。可以先使用標記為「暫定」的值開發 Mock 模式。
+
+## 5. 2026-10-22 核准修訂：故事流程、設定與工作歷史
+
+本節依 `19-main-workflow-settings-history.md` 取代本文件中與本次需求相衝突的舊決策：主題故事文字與語音分兩步驟；草稿可編輯並保存於 manifest，只有明確開始語音時才進入 TTS。時長清單由設定提供（預設 10、15、20 分鐘），聲線候選可由 Azure `zh-TW` 清單更新或手動新增。
+
+LLM/Azure Key 僅使用設定指定的 Windows 使用者環境變數；設定檔只存變數名稱。程式完全不讀寫、清除或遷移 Windows Credential Manager 項目。LLM 模型清單與連線測試分開操作，兩者只呼叫 `/models`；測試不生成故事。保留既有遠端呼叫確認及每篇新增費用 NT$0 的 fail-closed 政策。
+
+工作歷史支援分別開啟工作與輸出資料夾，以及經確認後刪除單一工作資料夾與 manifest 指定輸出檔。共用快取不隨單筆工作刪除。新驗收與實作細節見規格 19、計畫 20。

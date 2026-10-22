@@ -5,7 +5,7 @@
 - `GET /models`：列出模型；`POST /chat/completions`：生成故事。
 - 測試 Model ID：`deepseek-v4.1-flash`。
 - 認證：`Authorization: Bearer <API_KEY>`；金鑰不放在 JSON、原始碼、EXE 或記錄中。
-- Windows Credential Manager 儲存機密；UI 只顯示「已設定／未設定」，不可回顯明文。
+- LLM 執行期 Key 從 `llm.api_key_env_var` 指定的 Windows 使用者環境變數讀取，預設 `LLMSHARE_API_KEY`。設定頁可明確儲存／清除該變數；值預設遮罩、不進設定檔或日誌，且不查詢 Credential Manager。
 
 ## 呼叫契約
 - HTTP timeout：連線 10 秒、整體請求 180 秒（可設定）；取消為合作式。
@@ -26,6 +26,8 @@
 ## 安全邊界
 - HTTPS 必須驗證 TLS 憑證；不得關閉憑證驗證。
 - Base URL 僅可使用使用者明確設定的 HTTPS 主機，避免任意重新導向時轉送 Bearer Key；跨主機 redirect 應阻擋。
+- 設定頁「LLM 連線測試」只在使用者明確操作時對目前 Base URL 呼叫 `GET /models`。遠端 HTTPS 每次測試前須顯示目標主機及 Key 傳送提示，並由使用者確認已核實該請求符合 NT$0 費用與額度政策。取消、未知或不符時不得送出請求。
+- 連線測試不呼叫 `POST /chat/completions`，欄位 Key 與其一次性授權均不會啟用故事生成的遠端呼叫；遠端 HTTP、URL 內嵌帳密及 fragment 均拒絕。
 - 故事 Prompt 及回應可能傳送到第三方服務，首次啟用前提示隱私與供應商條款。
 
 ## Mock / 整合驗收
@@ -36,10 +38,18 @@
 - LLM-05：無效 JSON/空 content 回報 `INVALID_LLM_OUTPUT`。
 - LLM-06：未核實免費條件時，不得發出任何網路請求。
 - LLM-07：模型清單失敗後仍可手動設定 Model ID。
-- LLM-08：測試使用 stub server，禁止 CI 呼叫真實服務。
+- LLM-08：自動化 contract/UI 測試只使用 stub 或假 adapter，禁止 CI 呼叫真實服務；遠端 GUI 測試路徑須以假 adapter 驗證使用者確認與拒絕流程。
+- LLM-09：連線測試只供 `GET /models`，採用指定使用者環境變數中的 Key；不使用 Credential Manager。
 
 ## 待外部驗證
 - `GET /models` 是否回傳標準 `data[].id`。
 - `POST /chat/completions` 是否接受指定模型、temperature 與 token 限制。
 - 是否支援 `response_format`、串流、`usage`，及其回應欄位。
 - 費率、免費額度、計費封頂與資料留存政策。
+
+## 2026-10-22 草稿流程與設定修訂
+
+- `GET /models` 只由使用者明確按下「取得模型清單」或「LLM 連線測試」觸發。取得清單更新模型選擇器；連線測試只回報連線狀態，不呼叫 `POST /chat/completions`。
+- `POST /chat/completions` 僅由「生成故事文字」明確觸發。其結果保存為 `DRAFT_READY` 工作的可編輯 manifest 草稿；TTS 使用使用者保存的編輯稿，恢復工作時不重呼叫 LLM。
+- LLM Key 從 `llm.api_key_env_var` 指定的環境變數讀取；設定檔僅保存該環境變數名稱。不得再查詢或回退至 Windows Credential Manager。預設名稱為 `LLMSHARE_API_KEY`。
+- 每次遠端請求均保留目前逐次授權與 NT$0 閘門；測試與自動化流程僅用 stub，不呼叫真實服務。

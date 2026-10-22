@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from app.models import JobRequest, ProcessingMode, SourceType, TTSProvider, TTSRequest
-from app.tts.errors import TTSNotEnabledError
+from app.tts.errors import TTSAuthError
 from app.tts.providers import AzureTTSAdapter, MockTTSAdapter, build_azure_ssml, tts_cache_key
 from app.tts.service import make_tts_request
 
@@ -87,13 +87,17 @@ def test_azure_ssml_escapes_text_and_passes_voice_rate_pitch():
     assert prosody.text == request.text
 
 
-def test_azure_adapter_is_explicitly_disabled_without_network(tmp_path):
+def test_azure_adapter_without_key_fails_before_network(tmp_path):
     request = TTSRequest("故事", provider=TTSProvider.AZURE)
+    calls = []
 
-    with pytest.raises(TTSNotEnabledError) as exc:
-        AzureTTSAdapter().synthesize(request, tmp_path / "never-created.wav")
+    with pytest.raises(TTSAuthError) as exc:
+        AzureTTSAdapter("eastus", transport=lambda *args: calls.append(args)).synthesize(
+            request, tmp_path / "never-created.wav"
+        )
 
-    assert exc.value.error_code == "TTS_PROVIDER_DISABLED"
+    assert exc.value.error_code == "TTS_AUTH_ERROR"
+    assert not calls
     assert not (tmp_path / "never-created.wav").exists()
 
 

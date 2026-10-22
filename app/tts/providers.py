@@ -1,4 +1,4 @@
-"""Offline Mock and deliberately disabled Azure TTS adapter interface."""
+"""Offline Mock and explicit Azure Speech REST adapter interface."""
 
 from __future__ import annotations
 
@@ -6,14 +6,24 @@ import hashlib
 import json
 import math
 import sys
+import urllib.error
+import urllib.request
 import wave
 from array import array
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from app.models import TTSProvider, TTSRequest, TTSResult
-from app.tts.errors import TTSNotEnabledError, TTSValidationError
+from app.tts.errors import (
+    TTSAuthError,
+    TTSInvalidRequestError,
+    TTSProcessError,
+    TTSRateLimitError,
+    TTSUnavailableError,
+    TTSValidationError,
+)
 
 MOCK_SAMPLE_RATE = 44_100
 ADAPTER_VERSION = "1"
@@ -126,15 +136,161 @@ def build_azure_ssml(request: TTSRequest) -> str:
     return tostring(root, encoding="unicode", short_empty_elements=True)
 
 
+@dataclass(frozen=True)
+class AzureVoice:
+    short_name: str
+    locale: str
+    local_name: str
+
+
 class AzureTTSAdapter:
-    """Azure integration seam. Live requests are intentionally unavailable in M3."""
+    """Make explicit requests to a fixed public Azure Speech regional endpoint."""
+
+    def __init__(
+        self,
+        region: str = "",
+        *,
+        key_provider: Callable[[], str | None] | None = None,
+        transport: Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]] | None = None,
+        timeout_sec: float = 30.0,
+    ) -> None:
+        from app.security.azure_speech_credentials import resolve_azure_region
+
+        self.region = resolve_azure_region(region)
+        self._key_provider = key_provider or (lambda: None)
+        self._transport = transport or _azure_https_transport
+        self.timeout_sec = timeout_sec
+
+    def __repr__(self) -> str:
+        return f"AzureTTSAdapter(region={self.region!r}, api_key=<redacted>)"
 
     def build_ssml(self, request: TTSRequest) -> str:
         return build_azure_ssml(request)
 
     def synthesize(self, request: TTSRequest, output_path: Path) -> TTSResult:
-        del output_path
         if request.provider is not TTSProvider.AZURE:
             raise TTSValidationError("AzureTTSAdapter requires provider=azure")
-        self.build_ssml(request)
-        raise TTSNotEnabledError("Azure TTS is deferred; no network request was sent")
+        if request.output_format.lower() != "wav":
+            raise TTSValidationError("AzureTTSAdapter only writes WAV")
+        api_key = self._get_key()
+        body = self.build_ssml(request).encode("utf-8")
+        headers = {
+            "Ocp-Apim-Subscription-Key": api_key,
+            "Content-Type": "application/ssml+xml",
+            "X-Microsoft-OutputFormat": "riff-24khz-16bit-mono-pcm",
+            "User-Agent": "DreamStory",
+        }
+        status, payload = self._request("POST", self._url("/cognitiveservices/v1"), headers, body)
+        _raise_for_azure_status(status)
+        if api_key.encode("utf-8") in payload:
+            raise TTSValidationError("Azure Speech response contained credential data")
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            target.write_bytes(payload)
+            duration = _validate_wav(target)
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise TTSProcessError("Azure Speech output could not be written") from None
+        except TTSValidationError:
+            target.unlink(missing_ok=True)
+            raise
+        return TTSResult(str(target), duration, tts_cache_key(request, "azure-rest-v1"))
+
+    def list_voices(self) -> tuple[AzureVoice, ...]:
+        """Return the safe display fields from the Azure voices endpoint."""
+        voices = self._fetch_voices()
+        result = []
+        for item in voices:
+            if not isinstance(item, dict):
+                continue
+            short_name = item.get("ShortName") or item.get("shortName")
+            locale = item.get("Locale") or item.get("locale")
+            local_name = item.get("LocalName") or item.get("localName") or short_name
+            if isinstance(short_name, str) and short_name.strip() and isinstance(locale, str) and locale.strip():
+                result.append(AzureVoice(short_name.strip(), locale.strip(), str(local_name).strip()))
+        return tuple(sorted(result, key=lambda voice: (voice.locale.lower(), voice.short_name.lower())))
+
+    def test_connection(self) -> int:
+        """Check the Speech voices endpoint without sending synthesis text."""
+        return len(self._fetch_voices())
+
+    def _fetch_voices(self) -> list[object]:
+        api_key = self._get_key()
+        headers = {"Ocp-Apim-Subscription-Key": api_key, "User-Agent": "DreamStory"}
+        status, payload = self._request(
+            "GET", self._url("/cognitiveservices/voices/list"), headers, None
+        )
+        _raise_for_azure_status(status)
+        try:
+            voices = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise TTSProcessError("Azure Speech returned an invalid connection response") from None
+        if not isinstance(voices, list):
+            raise TTSProcessError("Azure Speech returned an invalid connection response")
+        return voices
+
+    def _get_key(self) -> str:
+        if not self.region:
+            raise TTSValidationError("Azure Speech region is missing or invalid")
+        try:
+            key = self._key_provider()
+        except Exception:
+            raise TTSAuthError("Azure Speech credential is unavailable") from None
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or any(ord(character) < 32 or ord(character) == 127 for character in key)
+        ):
+            raise TTSAuthError("Azure Speech credential is unavailable")
+        return key.strip()
+
+
+    def _url(self, path: str) -> str:
+        return f"https://{self.region}.tts.speech.microsoft.com{path}"
+
+    def _request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> tuple[int, bytes]:
+        expected_host = f"{self.region}.tts.speech.microsoft.com"
+        if not self.region or not url.startswith(f"https://{expected_host}/"):
+            raise TTSValidationError("Azure Speech endpoint is invalid")
+        try:
+            status, payload = self._transport(method, url, headers, body, self.timeout_sec)
+        except Exception:
+            raise TTSUnavailableError("Azure Speech is temporarily unavailable") from None
+        return int(status), bytes(payload)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _azure_https_transport(
+    method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+) -> tuple[int, bytes]:
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        # Discard the body: provider error payloads must never cross this boundary.
+        return exc.code, b""
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise TTSUnavailableError("Azure Speech is temporarily unavailable") from None
+
+
+def _raise_for_azure_status(status: int) -> None:
+    if status == 200:
+        return
+    if status in (401, 403):
+        raise TTSAuthError("Azure Speech authentication failed")
+    if status == 429:
+        raise TTSRateLimitError("Azure Speech quota or rate limit reached")
+    if status == 400:
+        raise TTSInvalidRequestError("Azure Speech rejected the request")
+    if 500 <= status <= 599:
+        raise TTSUnavailableError("Azure Speech is temporarily unavailable")
+    raise TTSProcessError("Azure Speech request failed")

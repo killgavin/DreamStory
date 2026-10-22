@@ -7,6 +7,7 @@ import os
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+import re
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
@@ -15,6 +16,37 @@ from app.models import DEFAULT_VOICE_ID
 
 class SettingsError(ValueError):
     """Raised when settings are malformed or violate an approved limit."""
+
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_environment_variable_name(name: str) -> str:
+    """Return a safe environment variable name without interpolating it into a shell."""
+    if not isinstance(name, str) or not _ENV_NAME_RE.fullmatch(name):
+        raise SettingsError("environment variable name is invalid")
+    return name
+
+
+def parse_duration_options(value: str) -> tuple[int, ...]:
+    """Parse a pipe-delimited list of positive duration minutes."""
+    if not isinstance(value, str) or not value.strip():
+        raise SettingsError("duration options are required")
+    values: list[int] = []
+    seen: set[int] = set()
+    for part in value.split("|"):
+        token = part.strip()
+        if not token or not token.isdecimal():
+            raise SettingsError("duration options must be positive integers separated by |")
+        minutes = int(token)
+        if minutes <= 0:
+            raise SettingsError("duration options must be positive")
+        if minutes not in seen:
+            values.append(minutes)
+            seen.add(minutes)
+    if not values:
+        raise SettingsError("duration options are required")
+    return tuple(values)
 
 
 @dataclass(frozen=True)
@@ -26,7 +58,7 @@ class LLMSettings:
     connect_timeout_sec: int = 10
     allow_remote: bool = False
     auth_scheme: str = "bearer"
-    api_key_storage: str = "windows-credential-manager"
+    api_key_env_var: str = "LLMSHARE_API_KEY"
     mock_mode: bool = True
 
     def __post_init__(self) -> None:
@@ -38,8 +70,7 @@ class LLMSettings:
             raise SettingsError("LLM timeouts must be positive")
         if self.auth_scheme != "bearer":
             raise SettingsError("auth_scheme must be bearer")
-        if self.api_key_storage != "windows-credential-manager":
-            raise SettingsError("API keys must use Windows Credential Manager")
+        validate_environment_variable_name(self.api_key_env_var)
         parsed = urlsplit(self.base_url)
         loopback = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
         if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
@@ -55,6 +86,8 @@ class TTSSettings:
     provider: str = "mock"
     region: str = ""
     voice_id: str = DEFAULT_VOICE_ID
+    api_key_env_var: str = "AZURE_SPEECH_KEY"
+    voice_candidates: tuple[str, ...] = (DEFAULT_VOICE_ID,)
     rate: float = 0.9
 
     def __post_init__(self) -> None:
@@ -62,6 +95,15 @@ class TTSSettings:
             raise SettingsError("unsupported TTS provider")
         if not self.voice_id.strip():
             raise SettingsError("voice_id is required")
+        validate_environment_variable_name(self.api_key_env_var)
+        if not isinstance(self.voice_candidates, (list, tuple)) or any(
+            not isinstance(item, str) or not item.strip() for item in self.voice_candidates
+        ):
+            raise SettingsError("voice_candidates must contain non-empty voice IDs")
+        candidates = tuple(dict.fromkeys(item.strip() for item in self.voice_candidates))
+        if not candidates:
+            candidates = (self.voice_id.strip(),)
+        object.__setattr__(self, "voice_candidates", candidates)
         if isinstance(self.rate, bool) or not 0.8 <= float(self.rate) <= 1.0:
             raise SettingsError("rate must be between 0.80 and 1.00")
 
@@ -69,11 +111,20 @@ class TTSSettings:
 @dataclass(frozen=True)
 class StorySettings:
     duration_min: int = 15
+    duration_options_min: tuple[int, ...] = (10, 15, 20)
     locale: str = "zh-TW"
 
     def __post_init__(self) -> None:
-        if self.duration_min not in {10, 15, 20}:
-            raise SettingsError("duration_min must be 10, 15, or 20")
+        if not isinstance(self.duration_options_min, (list, tuple)):
+            raise SettingsError("duration_options_min must be a list of positive integers")
+        options = tuple(dict.fromkeys(self.duration_options_min))
+        if not options or any(isinstance(item, bool) or not isinstance(item, int) or item <= 0 for item in options):
+            raise SettingsError("duration options must contain positive integers")
+        object.__setattr__(self, "duration_options_min", options)
+        if isinstance(self.duration_min, bool) or not isinstance(self.duration_min, int) or self.duration_min <= 0:
+            raise SettingsError("duration_min must be a positive integer")
+        if self.duration_min not in options:
+            raise SettingsError("duration_min must be present in duration_options_min")
         if self.locale != "zh-TW":
             raise SettingsError("locale must be zh-TW")
 
@@ -118,10 +169,10 @@ class AppSettings:
     audio: AudioSettings = AudioSettings()
     budget: BudgetSettings = BudgetSettings()
     output_dir: str = ""
-    schema_version: int = 1
+    schema_version: int = 2
 
     def __post_init__(self) -> None:
-        if self.schema_version != 1:
+        if self.schema_version != 2:
             raise SettingsError("unsupported settings schema_version")
 
     def to_dict(self) -> dict[str, Any]:
@@ -129,21 +180,41 @@ class AppSettings:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> AppSettings:
+        schema_version = value.get("schema_version", 1)
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version not in {1, 2}:
+            raise SettingsError("unsupported settings schema_version")
         for group in ("llm", "tts", "story", "audio", "budget"):
-            section = value.get(group, {})
-            if not isinstance(section, Mapping):
+            if not isinstance(value.get(group, {}), Mapping):
                 raise SettingsError(f"{group} settings must be an object")
+        # v1 used Credential Manager. The legacy selector is discarded while
+        # all other non-secret preferences are migrated to environment names.
+        llm_section = dict(value.get("llm", {}))
+        tts_section = dict(value.get("tts", {}))
+        story_section = dict(value.get("story", {}))
+        if schema_version == 1:
+            llm_section.pop("api_key_storage", None)
+            llm_section.setdefault("api_key_env_var", "LLMSHARE_API_KEY")
+            tts_section.setdefault("api_key_env_var", "AZURE_SPEECH_KEY")
+            tts_section.setdefault("voice_candidates", (tts_section.get("voice_id") or DEFAULT_VOICE_ID,))
+            story_section.setdefault("duration_options_min", (10, 15, 20))
+            options = story_section["duration_options_min"]
+            if not isinstance(options, (list, tuple)) or not options:
+                raise SettingsError("duration_options_min must contain positive integers")
+            if story_section.get("duration_min", 15) not in options:
+                story_section["duration_min"] = 15 if 15 in options else options[0]
+        for group in ("llm", "tts", "story", "audio", "budget"):
+            section = {"llm": llm_section, "tts": tts_section, "story": story_section}.get(group, value.get(group, {}))
             if any(key.lower() in {"api_key", "azure_key", "secret", "password"} for key in section):
                 raise SettingsError("secrets must not be stored in settings.json")
         try:
             return cls(
-                llm=LLMSettings(**value.get("llm", {})),
-                tts=TTSSettings(**value.get("tts", {})),
-                story=StorySettings(**value.get("story", {})),
+                llm=LLMSettings(**llm_section),
+                tts=TTSSettings(**tts_section),
+                story=StorySettings(**story_section),
                 audio=AudioSettings(**value.get("audio", {})),
                 budget=BudgetSettings(**value.get("budget", {})),
                 output_dir=value.get("output_dir", ""),
-                schema_version=value.get("schema_version", 1),
+                schema_version=2,
             )
         except TypeError as exc:
             raise SettingsError("settings contain unknown or missing fields") from exc
