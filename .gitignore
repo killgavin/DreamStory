@@ -1,0 +1,41 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+*.pyd
+.venv/
+.venv-*/
+venv/
+env/
+
+# Test, coverage, and type-checker artifacts
+.pytest_cache/
+.pytest-*/
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Local application data and generated output
+data/
+output/
+dist/
+build/
+*.egg-info/
+.at15-probe/
+*.log
+
+# Local secrets and settings
+.env
+.env.*
+!.env.example
+.aws/
+secrets/
+config/settings.json
+config/settings.local.json
+
+# Windows and editor artifacts
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

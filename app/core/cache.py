@@ -1,0 +1,240 @@
+"""Content-addressed cache helpers with checksum validation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from app.models import JobManifest, JobRequest, SourceType
+
+
+def canonical_hash(value: Mapping[str, Any] | list[Any] | tuple[Any, ...]) -> str:
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def file_sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def validated_cache_file(path: str | Path, expected_sha256: str | None = None) -> bool:
+    candidate = Path(path)
+    try:
+        if not candidate.is_file() or candidate.stat().st_size <= 0:
+            return False
+        return expected_sha256 is None or file_sha256(candidate) == expected_sha256
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True)
+class CacheResolution:
+    cache_key: str
+    path: Path
+    hit: bool
+
+
+class CrossJobCache:
+    """Content-addressed story/TTS artifact cache with per-job key references.
+
+    Factories are invoked only after a checksum-validated cache miss. Story
+    factories return JSON/text bytes; TTS factories may return a path so large
+    audio files are streamed into the cache without loading them into memory.
+    """
+
+    def __init__(self, root: str | Path, jobs_dir: str | Path):
+        self.root = Path(root)
+        self.jobs_dir = Path(jobs_dir)
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def story_key(
+        request: JobRequest,
+        *,
+        input_sha256: str | None = None,
+        prompt_version: str | None = None,
+        model_version: str = "",
+        processor_version: str = "v1",
+    ) -> str:
+        """Story identity excludes voice/rate so TTS settings do not evict it."""
+        if input_sha256 is None:
+            if request.source_type is not SourceType.PROMPT and not request.content:
+                raise ValueError("input_sha256 is required for persisted imported sources")
+            input_sha256 = hashlib.sha256(request.content.encode("utf-8")).hexdigest()
+        return canonical_hash({
+            "source_type": request.source_type.value,
+            "processing_mode": request.processing_mode.value,
+            "input_sha256": input_sha256,
+            "duration_min": request.duration_min,
+            "locale": request.locale,
+            "prompt_version": prompt_version or request.prompt_version,
+            "model_version": model_version,
+            "processor_version": processor_version,
+        })
+
+    @classmethod
+    def story_key_for_manifest(
+        cls,
+        manifest: JobManifest,
+        *,
+        prompt_version: str | None = None,
+        model_version: str = "",
+        processor_version: str = "v1",
+    ) -> str:
+        return cls.story_key(
+            manifest.request,
+            input_sha256=manifest.source_content_sha256,
+            prompt_version=prompt_version,
+            model_version=model_version,
+            processor_version=processor_version,
+        )
+
+    @staticmethod
+    def tts_key(
+        text: str,
+        *,
+        voice_id: str,
+        rate: float,
+        pitch: float = 0.0,
+        provider: str = "mock",
+        parameters: Mapping[str, Any] | None = None,
+        version: str = "v1",
+    ) -> str:
+        return canonical_hash({
+            "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "voice_id": voice_id,
+            "rate": rate,
+            "pitch": pitch,
+            "provider": provider,
+            "parameters": parameters or {},
+            "version": version,
+        })
+
+    def _artifact_path(self, kind: str, key: str) -> Path:
+        if kind not in {"story", "tts"} or len(key) != 64 or any(ch not in "0123456789abcdef" for ch in key):
+            raise ValueError("unsupported cache kind or key")
+        return self.root / kind / f"{key}.cache"
+
+    def _valid_path(self, kind: str, key: str) -> Path | None:
+        artifact = self._artifact_path(kind, key)
+        try:
+            expected = artifact.with_suffix(".sha256").read_text(encoding="ascii")
+        except OSError:
+            return None
+        return artifact if validated_cache_file(artifact, expected) else None
+
+    def get(self, kind: str, key: str) -> CacheResolution | None:
+        with self._lock:
+            path = self._valid_path(kind, key)
+            return CacheResolution(key, path, True) if path else None
+
+    def _put(self, kind: str, key: str, source: bytes | Path) -> Path:
+        destination = self._artifact_path(kind, key)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        existing = self._valid_path(kind, key)
+        if existing:
+            return existing
+        fd, temp_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".tmp", dir=destination.parent)
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                if isinstance(source, bytes):
+                    target.write(source)
+                else:
+                    source_path = Path(source)
+                    with source_path.open("rb") as original:
+                        shutil.copyfileobj(original, target, length=1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+            if temp.stat().st_size == 0:
+                raise ValueError("cache artifacts cannot be empty")
+            digest = file_sha256(temp)
+            os.replace(temp, destination)
+            checksum = destination.with_suffix(".sha256")
+            fd, checksum_temp_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".sha256.tmp", dir=destination.parent)
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(digest)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(checksum_temp_name, checksum)
+            return destination
+        except BaseException:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def record_reference(self, job_id: str, kind: str, key: str, *, segment_index: int | None = None) -> None:
+        """Record cache keys next to a job manifest without storing story text."""
+        if kind not in {"story", "tts"}:
+            raise ValueError("unsupported cache kind")
+        path = self.jobs_dir / job_id / "cache-refs.json"
+        with self._lock:
+            try:
+                refs = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                refs = {"schema_version": 1, "story": None, "tts_segments": {}}
+            if kind == "story":
+                refs["story"] = key
+            else:
+                if segment_index is None or segment_index < 0:
+                    raise ValueError("TTS cache references require a segment index")
+                refs["tts_segments"][str(segment_index)] = key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(prefix=".cache-refs.", suffix=".tmp", dir=path.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(refs, stream, ensure_ascii=False, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, path)
+
+    def get_for_job(self, job_id: str, kind: str, *, segment_index: int | None = None) -> CacheResolution | None:
+        if kind not in {"story", "tts"}:
+            raise ValueError("unsupported cache kind")
+        path = self.jobs_dir / job_id / "cache-refs.json"
+        try:
+            refs = json.loads(path.read_text(encoding="utf-8"))
+            key = refs["story"] if kind == "story" else refs["tts_segments"][str(segment_index)]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return self.get(kind, key)
+
+    def resolve_story(
+        self,
+        job_id: str,
+        key: str,
+        factory: Callable[[], bytes | Path],
+    ) -> CacheResolution:
+        return self._resolve(job_id, "story", key, factory)
+
+    def resolve_tts(
+        self,
+        job_id: str,
+        segment_index: int,
+        key: str,
+        factory: Callable[[], bytes | Path],
+    ) -> CacheResolution:
+        return self._resolve(job_id, "tts", key, factory, segment_index=segment_index)
+
+    def _resolve(self, job_id: str, kind: str, key: str, factory: Callable[[], bytes | Path],
+                 *, segment_index: int | None = None) -> CacheResolution:
+        with self._lock:
+            hit = self.get(kind, key)
+            if hit:
+                self.record_reference(job_id, kind, key, segment_index=segment_index)
+                return hit
+            artifact = self._put(kind, key, factory())
+            self.record_reference(job_id, kind, key, segment_index=segment_index)
+            return CacheResolution(key, artifact, False)

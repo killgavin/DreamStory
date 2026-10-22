@@ -1,0 +1,32 @@
+{
+  "llm": {
+    "base_url": "https://llm-share.duotify.com/v1",
+    "model": "deepseek-v4.1-flash",
+    "timeout_sec": 180,
+    "provider": "openai-compatible",
+    "allow_remote": false,
+    "auth_scheme": "bearer",
+    "api_key_storage": "windows-credential-manager",
+    "mock_mode": true
+  },
+  "tts": {
+    "provider": "edge",
+    "region": "",
+    "voice_id": "zh-TW-HsiaoChenNeural",
+    "rate": 0.9
+  },
+  "story": {
+    "duration_min": 15,
+    "locale": "zh-TW"
+  },
+  "audio": {
+    "bitrate_kbps": 128,
+    "sample_rate_hz": 44100,
+    "channels": 1
+  },
+  "budget": {
+    "paid_api_budget_twd": 0,
+    "block_unknown_billing": true,
+    "allow_paid_fallback": false
+  }
+}

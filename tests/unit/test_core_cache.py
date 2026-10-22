@@ -1,0 +1,100 @@
+from app.core.cache import CrossJobCache
+from app.core.pipeline import JobStore
+from app.models import JobRequest, ProcessingMode, SourceType
+
+
+def prompt_request(voice_id="voice-one"):
+    return JobRequest(
+        SourceType.PROMPT, ProcessingMode.GENERATE, "quiet forest", voice_id=voice_id
+    )
+
+
+def test_cross_job_story_cache_hit_skips_factory_and_ignores_voice(tmp_path):
+    jobs = JobStore(tmp_path / "jobs", reserve_bytes=0)
+    first = jobs.create_job(prompt_request())
+    second = jobs.create_job(prompt_request("voice-two"))
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    first_key = cache.story_key_for_manifest(first)
+    second_key = cache.story_key_for_manifest(second)
+    assert first_key == second_key
+
+    calls = []
+
+    def generate():
+        calls.append("called")
+        return b'{"title":"Forest"}'
+
+    created = cache.resolve_story(first.job_id, first_key, generate)
+    reused = cache.resolve_story(second.job_id, second_key, generate)
+    assert created.hit is False
+    assert reused.hit is True
+    assert created.path == reused.path
+    assert calls == ["called"]
+    assert cache.get_for_job(second.job_id, "story").path == reused.path
+
+
+def test_voice_change_reuses_story_but_misses_tts_then_hits_for_same_voice(tmp_path):
+    jobs = JobStore(tmp_path / "jobs", reserve_bytes=0)
+    first = jobs.create_job(prompt_request())
+    second = jobs.create_job(prompt_request("voice-two"))
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    first_story_key = cache.story_key_for_manifest(first)
+    second_story_key = cache.story_key_for_manifest(second)
+    assert first_story_key == second_story_key
+
+    story_calls = []
+    cache.resolve_story(first.job_id, first_story_key, lambda: story_calls.append(1) or b"same story")
+    reused_story = cache.resolve_story(
+        second.job_id, second_story_key, lambda: story_calls.append(2) or b"unexpected regeneration"
+    )
+    assert reused_story.hit is True
+    assert story_calls == [1]
+
+    tts_one = cache.tts_key("same generated segment", voice_id="voice-one", rate=0.9)
+    tts_two = cache.tts_key("same generated segment", voice_id="voice-two", rate=0.9)
+    assert tts_one != tts_two
+
+    calls = []
+
+    def synthesize(label):
+        def factory():
+            calls.append(label)
+            return f"audio-{label}".encode()
+
+        return factory
+
+    first_audio = cache.resolve_tts(first.job_id, 0, tts_one, synthesize("one"))
+    changed_voice_audio = cache.resolve_tts(second.job_id, 0, tts_two, synthesize("two"))
+    reused_audio = cache.resolve_tts(second.job_id, 0, tts_two, synthesize("should-not-run"))
+    assert [first_audio.hit, changed_voice_audio.hit, reused_audio.hit] == [False, False, True]
+    assert calls == ["one", "two"]
+    assert cache.get_for_job(second.job_id, "tts", segment_index=0).path == reused_audio.path
+
+
+def test_cache_checksum_corruption_is_miss_and_factory_repairs_entry(tmp_path):
+    jobs = JobStore(tmp_path / "jobs", reserve_bytes=0)
+    job = jobs.create_job(prompt_request())
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    key = cache.tts_key("segment", voice_id="voice", rate=0.9)
+    first = cache.resolve_tts(job.job_id, 0, key, lambda: b"valid-audio")
+    first.path.write_bytes(b"corrupt")
+    calls = []
+    repaired = cache.resolve_tts(job.job_id, 0, key, lambda: calls.append(1) or b"restored-audio")
+    assert repaired.hit is False
+    assert repaired.path.read_bytes() == b"restored-audio"
+    assert calls == [1]
+
+
+def test_persisted_import_cache_key_requires_manifest_source_hash(tmp_path):
+    jobs = JobStore(tmp_path / "jobs", reserve_bytes=0)
+    imported = jobs.create_job(
+        JobRequest(SourceType.PASTE, ProcessingMode.DIRECT, "private text", rights_confirmed=True)
+    )
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    assert len(cache.story_key_for_manifest(imported)) == 64
+    try:
+        cache.story_key(imported.request)
+    except ValueError as exc:
+        assert "input_sha256" in str(exc)
+    else:
+        raise AssertionError("persisted import key silently hashed empty manifest content")

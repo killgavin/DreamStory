@@ -1,0 +1,3 @@
+# Runtime dependencies. Keep exact pins; the development lock also pins the
+# resolved runtime dependency closure for Windows/Python 3.12.
+keyring==25.7.0
