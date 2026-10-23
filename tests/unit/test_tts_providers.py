@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from app.models import JobRequest, ProcessingMode, SourceType, TTSProvider, TTSRequest
+from app.models import ContractError, JobRequest, ProcessingMode, PronunciationOverride, SourceType, TTSProvider, TTSRequest
 from app.tts.errors import TTSAuthError
 from app.tts.providers import AzureTTSAdapter, MockTTSAdapter, build_azure_ssml, tts_cache_key
 from app.tts.service import make_tts_request
@@ -72,19 +72,88 @@ def test_tts_cache_key_changes_when_voice_or_rate_changes():
     assert tts_cache_key(baseline) != tts_cache_key(TTSRequest("相同文字", voice_id="voice-a", rate=0.8))
 
 
+def pronunciation_override(start, end, matched_text, reading="ㄒㄧㄠˇ ㄒㄩㄥˊ"):
+    return PronunciationOverride(
+        start=start,
+        end=end,
+        matched_text=matched_text,
+        reading_bopomofo=reading,
+        source_text_sha256="a" * 64,
+    )
+
+
+def test_azure_ssml_segments_local_pronunciation_overrides_and_escapes_text():
+    request = TTSRequest(
+        "今天小熊 & 星星來了",
+        provider=TTSProvider.AZURE,
+        pronunciation_overrides=(
+            pronunciation_override(2, 4, "小熊"),
+            pronunciation_override(7, 9, "星星", "ㄒㄧㄥ ㄒㄧㄥ"),
+        ),
+    )
+
+    prosody = ET.fromstring(build_azure_ssml(request)).find("voice/prosody")
+
+    assert prosody is not None
+    assert prosody.text == "今天"
+    phonemes = prosody.findall("phoneme")
+    assert [(item.attrib, item.text, item.tail) for item in phonemes] == [
+        ({"alphabet": "sapi", "ph": "ㄒㄧㄠˇ ㄒㄩㄥˊ"}, "小熊", " & "),
+        ({"alphabet": "sapi", "ph": "ㄒㄧㄥ ㄒㄧㄥ"}, "星星", "來了"),
+    ]
+
+
+def test_tts_contract_rejects_mismatched_and_overlapping_pronunciation_ranges():
+    valid = pronunciation_override(0, 2, "小熊")
+    overlapping = pronunciation_override(1, 2, "熊")
+
+    with pytest.raises(ContractError, match="does not match"):
+        TTSRequest("小熊", provider="azure", pronunciation_overrides=(pronunciation_override(0, 2, "熊熊"),))
+    with pytest.raises(ContractError, match="cannot overlap"):
+        TTSRequest("小熊", provider="azure", pronunciation_overrides=(valid, overlapping))
+
+
+def test_pronunciation_digest_changes_cache_key_and_empty_key_stays_legacy_compatible():
+    import json
+
+    text = "小熊"
+    base = TTSRequest(text, provider="azure")
+    shared = pronunciation_override(0, 2, text)
+    altered = pronunciation_override(0, 2, text, "ㄒㄧㄠ ㄒㄩㄥ")
+
+    assert tts_cache_key(TTSRequest(text, provider="azure", pronunciation_overrides=(shared,))) != tts_cache_key(
+        TTSRequest(text, provider="azure", pronunciation_overrides=(altered,))
+    )
+    legacy_payload = {
+        "provider": base.provider.value,
+        "adapter_version": "1",
+        "voice": base.voice_id,
+        "text": base.text,
+        "rate": float(base.rate),
+        "pitch": float(base.pitch),
+        "ssml_version": "1",
+        "output_format": base.output_format.lower(),
+        "provider_options": dict(base.provider_options),
+    }
+    legacy_canonical = json.dumps(legacy_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert tts_cache_key(base) == hashlib.sha256(legacy_canonical.encode("utf-8")).hexdigest()
+
+
 def test_azure_ssml_escapes_text_and_passes_voice_rate_pitch():
     request = TTSRequest(
         "小熊 & <星星>", voice_id="zh-TW-TestNeural", rate=0.9, pitch=2,
         provider=TTSProvider.AZURE,
     )
 
-    root = ET.fromstring(build_azure_ssml(request))
+    ssml = build_azure_ssml(request)
+    root = ET.fromstring(ssml)
     voice = root.find("voice")
     prosody = voice.find("prosody")
 
     assert voice.attrib["name"] == "zh-TW-TestNeural"
     assert prosody.attrib == {"rate": "-10%", "pitch": "+2Hz"}
     assert prosody.text == request.text
+    assert "&amp;" in ssml and "&lt;" in ssml and "&gt;" in ssml
 
 
 def test_azure_adapter_without_key_fails_before_network(tmp_path):

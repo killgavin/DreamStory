@@ -30,3 +30,9 @@
 - TXT 以外的 EPUB、DOCX、PDF 匯入不列入 v1。
 - 長篇輸出預設單一 MP3；是否另外提供依章節輸出為後續選項。
 - 使用者提供的故事須具備適當使用權；私人使用不代表可任意公開散布。
+
+## 發音分析與長篇定位（2026-10-22）
+
+- 匯入或已保存的故事可先建立 `DRAFT_READY` review job。長篇發音分析使用獨立 chunker 與重疊 context；每段明確標記 core，全文仍以原始 Python code-point 位置映射至 TTS segments。
+- 分析不修改匯入文字、修飾稿或既有草稿，也不啟動 TTS。候選引用無法在 core 唯一定位時需人工選位置；取消或失敗保留已完成 chunk 狀態。
+- 一般貼上/TXT review 與之後的語音合成沿用同一 job/source snapshot；已完成工作修正則建立 child revision，原工作音檔與來源留存。

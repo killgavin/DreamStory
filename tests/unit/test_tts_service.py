@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from app.models import TTSRequest, TTSResult
+from app.models import PronunciationOverride, TTSRequest, TTSResult
 from app.tts.errors import TTSAuthError, TTSTimeoutError
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import DEFAULT_SEGMENT_TIMEOUT_SEC, TTSService, classify_provider_error
@@ -43,6 +43,31 @@ def test_transient_error_retries_up_to_three_total_attempts(tmp_path):
     assert adapter.calls == 3
     assert result.path == str(tmp_path / "segment.wav")
     assert (tmp_path / "segment.wav").is_file()
+
+
+def test_service_forwards_pronunciation_overrides_to_adapter(tmp_path):
+    override = PronunciationOverride(
+        start=0,
+        end=2,
+        matched_text="小熊",
+        reading_bopomofo="ㄒㄧㄠˇ ㄒㄩㄥˊ",
+        source_text_sha256="b" * 64,
+    )
+    request = TTSRequest("小熊", pronunciation_overrides=(override,))
+
+    class RecordingAdapter:
+        received = None
+
+        def synthesize(self, received, output_path):
+            self.received = received
+            return MockTTSAdapter(duration_sec=0.05).synthesize(received, output_path)
+
+    adapter = RecordingAdapter()
+
+    TTSService(adapter).synthesize_segment(request, tmp_path / "pronunciation.wav")
+
+    assert adapter.received is request
+    assert adapter.received.pronunciation_overrides == (override,)
 
 
 def test_non_retryable_auth_error_stops_after_one_attempt(tmp_path):

@@ -3,7 +3,13 @@
 from app.models import JobState, SegmentState
 
 _ALLOWED = {
-    JobState.CREATED: {JobState.GENERATING, JobState.SEGMENTING, JobState.FAILED, JobState.CANCEL_REQUESTED},
+    JobState.CREATED: {
+        JobState.GENERATING,
+        JobState.DRAFT_READY,
+        JobState.SEGMENTING,
+        JobState.FAILED,
+        JobState.CANCEL_REQUESTED,
+    },
     JobState.GENERATING: {JobState.VALIDATING, JobState.FAILED, JobState.CANCEL_REQUESTED},
     JobState.VALIDATING: {JobState.DRAFT_READY, JobState.SEGMENTING, JobState.FAILED, JobState.CANCEL_REQUESTED},
     JobState.DRAFT_READY: {JobState.SEGMENTING, JobState.FAILED, JobState.CANCEL_REQUESTED},

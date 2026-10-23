@@ -11,7 +11,11 @@ from app.llm.adapter import (
     OpenAICompatibleAdapter,
     RemoteAuthorization,
 )
-from app.models import StoryRequest
+from app.models import (
+    PronunciationAnalysisChunk,
+    PronunciationCandidateState,
+    StoryRequest,
+)
 from app.security.llm_credentials import LLMCredentialResolver
 
 
@@ -27,6 +31,7 @@ class StubState:
         self.polish_response = False
         self.invalid_completion = False
         self.finish_reason = "stop"
+        self.pronunciation_response = None
 
 
 @pytest.fixture
@@ -45,7 +50,9 @@ def stub_server():
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             if status == 200:
-                if state.polish_response:
+                if state.pronunciation_response is not None:
+                    content = json.dumps(state.pronunciation_response, ensure_ascii=False)
+                elif state.polish_response:
                     content = json.dumps({"text": "這是獨立保存的修飾版本。"}, ensure_ascii=False)
                 elif state.invalid_completion:
                     content = "not-json"
@@ -172,16 +179,16 @@ def test_401_maps_without_retry_or_secret_in_error(stub_server):
     assert "unit-test-secret" not in str(error.value)
 
 
-def test_429_retry_after_then_rate_limited_after_three_retries(stub_server):
+def test_429_uses_two_fixed_backoffs_then_rate_limited(stub_server):
     state, base_url = stub_server
-    state.statuses = [429, 429, 429, 429]
+    state.statuses = [429, 429, 429]
     sleep_calls = []
     adapter = make_adapter(base_url, sleep_calls)
     with pytest.raises(LLMError) as error:
         adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
     assert error.value.code == LLMErrorCode.RATE_LIMITED
-    assert len(state.calls) == 4
-    assert sleep_calls == [3.0, 3.0, 3.0]
+    assert len(state.calls) == 3
+    assert sleep_calls == [2.0, 5.0]
 
 
 def test_temporary_server_errors_use_bounded_exponential_backoff_with_jitter(stub_server):
@@ -192,7 +199,56 @@ def test_temporary_server_errors_use_bounded_exponential_backoff_with_jitter(stu
     result = adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
     assert result.title == "山谷的星光"
     assert len(state.calls) == 3
-    assert sleep_calls == [1.0, 2.0]
+    assert sleep_calls == [2.0, 5.0]
+
+
+def test_pronunciation_analysis_locates_only_unique_quote_and_target_in_core(stub_server):
+    state, base_url = stub_server
+    state.pronunciation_response = {"candidates": [
+        {"quote": "重慶的重", "target_character": "重", "reading_bopomofo": "ㄓㄨㄥˋ", "reason": "地名"},
+        {"quote": "重複的重重", "target_character": "重", "reading_bopomofo": "ㄔㄨㄥˊ", "reason": "重複"},
+        {"quote": "核心外的重", "target_character": "重", "reading_bopomofo": "ㄓㄨㄥˋ", "reason": "不在核心"},
+    ]}
+    adapter = make_adapter(base_url, [])
+    # Keep ranges derived from the actual source so this test exercises code-point mapping.
+    text = "上下文重慶的重與重複的重重核心外的重"
+    chunk = PronunciationAnalysisChunk("c1", text, 10, 10 + len(text), 12, 10 + len(text) - 5)
+    candidates = adapter.analyze_pronunciation_chunk(
+        chunk, "a" * 64, authorization=authorization(base_url)
+    )
+    assert len(state.calls) == 1
+    assert [item.state for item in candidates] == [
+        PronunciationCandidateState.NEEDS_MANUAL_LOCATION,
+        PronunciationCandidateState.NEEDS_MANUAL_LOCATION,
+        PronunciationCandidateState.NEEDS_MANUAL_LOCATION,
+    ]
+    assert all(item.start is None and item.end is None for item in candidates)
+
+
+def test_pronunciation_analysis_returns_locatable_exact_target_range(stub_server):
+    state, base_url = stub_server
+    state.pronunciation_response = {"candidates": [
+        {"quote": "重慶", "target_character": "重", "reading_bopomofo": "ㄓㄨㄥˋ", "reason": "地名"},
+    ]}
+    adapter = make_adapter(base_url, [])
+    text = "前文重慶的重後文"
+    chunk = PronunciationAnalysisChunk("c2", text, 100, 100 + len(text), 102, 107)
+    (candidate,) = adapter.analyze_pronunciation_chunk(
+        chunk, "b" * 64, authorization=authorization(base_url)
+    )
+    assert candidate.state is PronunciationCandidateState.LOCATABLE
+    assert candidate.start == 102
+    assert candidate.end == 103
+
+
+def test_pronunciation_analysis_rejects_extra_response_fields(stub_server):
+    state, base_url = stub_server
+    state.pronunciation_response = {"candidates": [], "offset": 1}
+    adapter = make_adapter(base_url, [])
+    chunk = PronunciationAnalysisChunk("c3", "重慶", 0, 2, 0, 2)
+    with pytest.raises(LLMError) as error:
+        adapter.analyze_pronunciation_chunk(chunk, "c" * 64, authorization=authorization(base_url))
+    assert error.value.code == LLMErrorCode.INVALID_LLM_OUTPUT
 
 
 @pytest.mark.parametrize(("status", "code"), [(429, LLMErrorCode.QUOTA_EXHAUSTED), (403, LLMErrorCode.ACCESS_DENIED)])

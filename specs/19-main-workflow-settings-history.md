@@ -71,3 +71,10 @@
 ## 6. 核准紀錄
 
 使用者於 2026-10-22 明確要求依本規格及配套實作計畫執行，核准 WHAT 與 HOW。實作授權不包含真實服務呼叫、費用消耗、Azure 資源建立、commit 或發布。實際驗收狀態須以後續測試與新驗證報告為準。
+
+## 發音校正歷史延伸（2026-10-22）
+
+- 貼上/TXT 直接文字可先保存為 `DRAFT_READY` review job；完成分析或編輯覆寫不會自動合成。後續「產生語音」沿用該 job id。
+- 主題生成與既有草稿以已保存的實際 TTS 文字分析；AI 修飾以已保存的修飾稿為分析來源。每一 LLM 區塊操作前，UI 顯示主機、用途及區塊序號並逐次確認。
+- 歷史完成工作可開啟 pronunciation review；輸出後校正建立 child revision，顯示 parent、序號與狀態。仍有 child 的 parent 暫不可刪除，須先逐一處理 child，不採 cascade。
+- Azure 試聽或 revision 重合成前要求使用者明確確認 NT$0 額度並取得 Azure key；額度未知或取消時不得送出。自動化只用 Stub/Fake。

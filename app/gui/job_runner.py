@@ -9,24 +9,33 @@ import shutil
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Protocol
+from uuid import uuid4
 
 from app.audio.processor import AudioProcessor
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
 from app.core.cache import CrossJobCache
 from app.core.manifest import write_manifest
-from app.core.pipeline import JobStore
+from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
 from app.core.request_router import RequestRouter
 from app.core.state import transition_job
 from app.imports.text_source import segment_text
 from app.llm.adapter import LLMGenerationService, OpenAICompatibleAdapter, RemoteAuthorization
 from app.llm.fake import FakeLLMAdapter
 from app.security.llm_credentials import LLMCredentialResolver
+from app.security.azure_speech_credentials import resolve_azure_region
 from app.models import (
     JobManifest,
     JobRequest,
     JobState,
+    PronunciationAnalysisChunk,
+    PronunciationAnalysisResult,
+    PronunciationCandidate,
+    PronunciationChunkRecord,
+    PronunciationChunkState,
+    PronunciationOverride,
+    PronunciationRevisionPlan,
     ProcessingMode,
     SegmentState,
     SourceType,
@@ -35,6 +44,7 @@ from app.models import (
     StorySegment,
     TTSProvider,
     TTSResult,
+    canonical_pronunciation_digest,
     to_primitive,
     utc_now,
 )
@@ -45,6 +55,21 @@ from app.tts.service import TTSService, make_tts_request
 
 ProgressCallback = Callable[[dict[str, object]], None]
 AzureKeyProvider = Callable[[], str | None]
+
+
+class PronunciationAnalyzer(Protocol):
+    """Adapter contract for one authorization-gated pronunciation chunk."""
+
+    def analyze_pronunciation_chunk(
+        self,
+        chunk: PronunciationAnalysisChunk,
+        source_text_sha256: str,
+        *,
+        authorization: RemoteAuthorization,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[PronunciationCandidate, ...]:
+        """Return source-checked suggestions for a single chunk."""
+        ...
 
 
 class JobCancelled(RuntimeError):
@@ -87,6 +112,7 @@ class JobRunner:
         audio_processor: AudioProcessor | None = None,
         tts_service_factory: Callable[[float], TTSService] | None = None,
         azure_transport: Callable | None = None,
+        pronunciation_analyzer: PronunciationAnalyzer | None = None,
     ) -> None:
         self.paths = paths
         self.settings = settings
@@ -99,6 +125,7 @@ class JobRunner:
         self.audio = audio_processor or AudioProcessor()
         self.tts_service_factory = tts_service_factory or self._make_mock_tts
         self.azure_transport = azure_transport
+        self.pronunciation_analyzer = pronunciation_analyzer
 
     def run(
         self,
@@ -149,6 +176,332 @@ class JobRunner:
         if story is None:
             return ""
         return "".join(segment.text for segment in story.segments)
+
+    def prepare_pronunciation_review(self, request: JobRequest) -> JobManifest:
+        """Persist imported text once so review and later synthesis share one job."""
+        request.validate_ready_for_processing()
+        if request.source_type is SourceType.PROMPT or request.processing_mode is not ProcessingMode.DIRECT:
+            raise ValueError("pronunciation review preparation requires an imported direct-text request")
+        manifest = self.jobs.create_job(request)
+        return self.jobs.transition(manifest.job_id, JobState.DRAFT_READY)
+
+    def prepare_polished_pronunciation_review(
+        self,
+        request: JobRequest,
+        *,
+        progress: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> JobManifest:
+        """Save a local Mock-polished draft before pronunciation review or TTS."""
+        request.validate_ready_for_processing()
+        if request.source_type is SourceType.PROMPT or request.processing_mode is not ProcessingMode.POLISH:
+            raise ValueError("polished review preparation requires an imported polish-mode request")
+
+        manifest = self.jobs.create_job(request)
+        cancelled = cancel_event or threading.Event()
+        emit = progress or (lambda _event: None)
+        try:
+            manifest = self.jobs.transition(manifest.job_id, JobState.GENERATING)
+            emit({"job_id": manifest.job_id, "state": JobState.GENERATING.value, "message": "準備本機修飾草稿"})
+
+            # This preparation path must remain offline even when a caller injects
+            # another story provider for unrelated generation work. A supplied
+            # FakeLLMAdapter is safe and useful for deterministic local testing.
+            provider = getattr(self.story_service, "provider", None)
+            service = (
+                self.story_service
+                if isinstance(provider, FakeLLMAdapter)
+                else LLMGenerationService(FakeLLMAdapter())
+            )
+            segments: list[StorySegment] = []
+            for index, _record in enumerate(manifest.segments):
+                if cancelled.is_set():
+                    raise JobCancelled("cancel requested")
+                source_segment = self.jobs.get_segment(manifest.job_id, index)
+                polished = service.polish_text(source_segment.text, cancel_event=cancelled)
+                if cancelled.is_set():
+                    raise JobCancelled("cancel requested")
+                segments.append(StorySegment(index=index, text=polished))
+                emit({
+                    "job_id": manifest.job_id,
+                    "phase": "local-polish",
+                    "segment": index + 1,
+                    "total": len(manifest.segments),
+                })
+
+            story = StoryResult(
+                title=f"{self._import_title(request)}（修飾版）",
+                language="zh-TW",
+                segments=tuple(segments),
+                metadata={"source": "local-mock-polish", "manual_review_required": True},
+            )
+            StoryValidator().validate(story)
+            self.jobs.save_generated_story(manifest.job_id, story)
+            self.jobs.transition(manifest.job_id, JobState.VALIDATING)
+            ready = self.jobs.transition(manifest.job_id, JobState.DRAFT_READY)
+            emit({"job_id": manifest.job_id, "state": JobState.DRAFT_READY.value, "message": "修飾草稿已保存，可校正發音"})
+            return ready
+        except JobCancelled:
+            self._mark_cancelled(manifest.job_id, None)
+            return self.jobs.load(manifest.job_id)
+        except Exception as exc:
+            self._mark_failed(manifest.job_id, None, self._error_code(exc))
+            raise
+
+    def synthesize_prepared_job(
+        self,
+        job_id: str,
+        *,
+        progress: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        azure_key_provider: AzureKeyProvider | None = None,
+    ) -> JobOutcome:
+        """Synthesize an already persisted review job without creating a duplicate."""
+        manifest = self.jobs.load(job_id)
+        if manifest.state is JobState.DRAFT_READY:
+            self.jobs.transition(job_id, JobState.SEGMENTING)
+        return self._execute(
+            job_id,
+            progress=progress,
+            cancel_event=cancel_event,
+            azure_key_provider=azure_key_provider,
+        )
+
+    def get_pronunciation_snapshot(self, job_id: str) -> tuple[str, str]:
+        """Return the current immutable TTS text and its SHA-256 identity."""
+        return self.jobs.pronunciation_snapshot(job_id)
+
+    def save_pronunciation_override(
+        self, job_id: str, override: PronunciationOverride, *, replace_existing: bool = False
+    ) -> JobManifest:
+        """Persist one explicit position-bound pronunciation choice."""
+        return self.jobs.save_pronunciation_override(job_id, override, replace_existing=replace_existing)
+
+    def remove_pronunciation_override(self, job_id: str, start: int, end: int) -> JobManifest:
+        """Deactivate the confirmed pronunciation choice at one source range."""
+        return self.jobs.remove_pronunciation_override(job_id, start, end)
+
+    def _pronunciation_analyzer(self) -> PronunciationAnalyzer:
+        """Resolve the injected adapter or configured OpenAI-compatible adapter."""
+        if self.pronunciation_analyzer is not None:
+            return self.pronunciation_analyzer
+        provider = getattr(self.story_service, "provider", None)
+        if callable(getattr(provider, "analyze_pronunciation_chunk", None)):
+            return provider  # type: ignore[return-value]
+        remote_settings = replace(self.settings.llm, mock_mode=False, allow_remote=True)
+        resolver = LLMCredentialResolver(environment_variable_name=self.settings.llm.api_key_env_var)
+        return OpenAICompatibleAdapter(remote_settings, credential_resolver=resolver)
+
+    def analyze_pronunciation(
+        self,
+        job_id: str,
+        *,
+        authorization_callback: Callable[[PronunciationAnalysisChunk, int, int], RemoteAuthorization | None],
+        progress: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        persist: bool = True,
+    ) -> PronunciationAnalysisResult:
+        """Analyze bounded core chunks, requiring fresh authorization for each request.
+
+        Set ``persist=False`` for output-history review so suggestions remain a
+        local working copy and the completed parent manifest stays unchanged.
+        """
+        cancelled = cancel_event or threading.Event()
+        emit = progress or (lambda _event: None)
+        text, digest = self.jobs.pronunciation_snapshot(job_id)
+        chunks = make_pronunciation_analysis_chunks(text)
+        analyzer = self._pronunciation_analyzer()
+        remote_settings = replace(self.settings.llm, mock_mode=False, allow_remote=True)
+        records = [
+            PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end)
+            for item in chunks
+        ]
+        candidates: list[PronunciationCandidate] = []
+        partial = False
+
+        for index, chunk in enumerate(chunks):
+            if cancelled.is_set():
+                records[index:] = [
+                    PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end, PronunciationChunkState.CANCELLED)
+                    for item in chunks[index:]
+                ]
+                partial = True
+                break
+            authorization = authorization_callback(chunk, index + 1, len(chunks))
+            if authorization is None:
+                records[index:] = [
+                    PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end, PronunciationChunkState.CANCELLED)
+                    for item in chunks[index:]
+                ]
+                partial = True
+                break
+            if not isinstance(authorization, RemoteAuthorization) or not authorization.permits(remote_settings):
+                records[index:] = [
+                    PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end, PronunciationChunkState.CANCELLED)
+                    for item in chunks[index:]
+                ]
+                partial = True
+                break
+            if cancelled.is_set():
+                records[index:] = [
+                    PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end, PronunciationChunkState.CANCELLED)
+                    for item in chunks[index:]
+                ]
+                partial = True
+                break
+            current_text, current_digest = self.jobs.pronunciation_snapshot(job_id)
+            if current_digest != digest or current_text != text:
+                raise ValueError("pronunciation analysis snapshot changed; discard the stale result")
+            emit({"job_id": job_id, "phase": "pronunciation-analysis", "chunk": index + 1, "total": len(chunks)})
+            try:
+                result = analyzer.analyze_pronunciation_chunk(
+                    chunk,
+                    digest,
+                    authorization=authorization,
+                    cancel_event=cancelled,
+                )
+                candidates.extend(result)
+                records[index] = PronunciationChunkRecord(
+                    chunk.chunk_id, chunk.core_start, chunk.core_end, PronunciationChunkState.COMPLETED
+                )
+            except Exception as exc:
+                code = self._error_code(exc)
+                state = PronunciationChunkState.CANCELLED if cancelled.is_set() else PronunciationChunkState.FAILED
+                records[index] = PronunciationChunkRecord(
+                    chunk.chunk_id, chunk.core_start, chunk.core_end, state, error_code=code
+                )
+                records[index + 1:] = [
+                    PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end, PronunciationChunkState.CANCELLED)
+                    for item in chunks[index + 1:]
+                ]
+                partial = True
+                break
+
+        # Dedupe verified locations only; unlocated suggestions remain distinct model output.
+        unique: dict[tuple[object, ...], PronunciationCandidate] = {}
+        for item in candidates:
+            key = (item.start, item.end, item.reading_bopomofo, item.quote, item.target_character)
+            unique.setdefault(key, item)
+        result = PronunciationAnalysisResult(
+            source_text_sha256=digest,
+            candidates=tuple(unique.values()),
+            chunks=tuple(records),
+            partial=partial,
+        )
+        if persist:
+            self.jobs.save_pronunciation_analysis(job_id, result)
+        return result
+
+    def preview_pronunciation(
+        self,
+        job_id: str,
+        start: int,
+        end: int,
+        *,
+        azure_key_provider: AzureKeyProvider | None = None,
+        azure_cost_verified: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        """Synthesize one selected source range without touching output or shared cache."""
+        cancelled = cancel_event or threading.Event()
+        if cancelled.is_set():
+            raise JobCancelled("cancel requested")
+        text, digest = self.jobs.pronunciation_snapshot(job_id)
+        if isinstance(start, bool) or isinstance(end, bool) or not 0 <= start < end <= len(text):
+            raise ValueError("pronunciation preview range is invalid")
+        selected = text[start:end]
+        manifest = self.jobs.load(job_id)
+        local_overrides = []
+        for item in manifest.pronunciation_overrides:
+            if not item.active:
+                continue
+            if item.source_text_sha256 != digest or text[item.start:item.end] != item.matched_text:
+                raise ValueError("confirmed pronunciation override belongs to a stale snapshot")
+            overlaps = item.start < end and start < item.end
+            if overlaps and not (start <= item.start and item.end <= end):
+                raise ValueError("preview range splits a confirmed pronunciation word")
+            if start <= item.start and item.end <= end:
+                local_overrides.append(replace(item, start=item.start - start, end=item.end - start))
+        provider = TTSProvider(manifest.tts_provider or self.settings.tts.provider)
+        request = make_tts_request(
+            selected,
+            manifest.request,
+            provider,
+            pronunciation_overrides=tuple(local_overrides),
+        )
+        preview_dir = self.jobs.job_dir(job_id) / "previews"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        output = preview_dir / f"preview-{threading.get_ident()}-{uuid4().hex}.wav"
+        if provider is TTSProvider.MOCK:
+            service = self.tts_service_factory(1.0)
+        else:
+            if not azure_cost_verified:
+                raise ValueError("Azure preview requires verified NT$0 authorization")
+            if azure_key_provider is None:
+                raise ValueError("Azure Speech credentials were not prepared")
+            region = manifest.tts_region or self.settings.tts.region
+            service = TTSService(AzureTTSAdapter(region=region, key_provider=azure_key_provider, transport=self.azure_transport))
+        try:
+            if cancelled.is_set():
+                raise JobCancelled("cancel requested")
+            service.synthesize_segment(request, output)
+            if cancelled.is_set():
+                raise JobCancelled("cancel requested")
+            return output
+        except BaseException:
+            try:
+                output.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def cleanup_pronunciation_preview(self, job_id: str, path: str | Path) -> None:
+        """Remove only the requested file beneath this job's preview directory."""
+        preview_root = (self.jobs.job_dir(job_id) / "previews").resolve()
+        target = Path(path).resolve()
+        if not target.is_relative_to(preview_root) or not target.is_file():
+            raise ValueError("preview cleanup target is outside its job preview directory")
+        target.unlink(missing_ok=True)
+
+    def plan_pronunciation_revision(
+        self, parent_job_id: str, confirmed_overrides: tuple[PronunciationOverride, ...]
+    ) -> PronunciationRevisionPlan:
+        """Return a read-only estimate of safe reuse and regeneration work."""
+        return self.jobs.plan_pronunciation_revision(parent_job_id, confirmed_overrides)
+
+    def create_pronunciation_revision(
+        self,
+        parent_job_id: str,
+        confirmed_overrides: tuple[PronunciationOverride, ...],
+        plan: PronunciationRevisionPlan,
+        *,
+        confirm_full_regeneration: bool = False,
+        azure_cost_verified: bool = False,
+        azure_key_provider: AzureKeyProvider | None = None,
+        progress: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> JobOutcome:
+        """Create and execute a child revision, enforcing explicit full/paid-work gates."""
+        current = self.jobs.plan_pronunciation_revision(parent_job_id, confirmed_overrides)
+        if current != plan:
+            raise ValueError("revision preview is stale; review the updated plan")
+        if plan.requires_full_regeneration and not confirm_full_regeneration:
+            raise ValueError("full pronunciation regeneration requires explicit confirmation")
+        parent = self.jobs.load(parent_job_id)
+        if parent.tts_provider == TTSProvider.AZURE.value and plan.estimated_azure_calls > 0:
+            if not azure_cost_verified or azure_key_provider is None:
+                raise ValueError("Azure revision requires verified NT$0 authorization and credentials")
+        child = self.jobs.create_pronunciation_revision_job(parent_job_id, confirmed_overrides, plan)
+        return self._execute(
+            child.job_id,
+            progress=progress,
+            cancel_event=cancel_event,
+            azure_key_provider=azure_key_provider,
+        )
+
+    def list_revisions(self, parent_job_id: str) -> tuple[JobManifest, ...]:
+        """List child versions in stable revision order for history views."""
+        return self.jobs.list_revisions(parent_job_id)
 
     def update_draft(self, job_id: str, editable_text: str) -> JobManifest:
         """Persist edited text as the canonical story and invalidate old segments."""
@@ -338,7 +691,7 @@ class JobRunner:
             manifest = self.jobs.load(job_id)
             if manifest.request.processing_mode is ProcessingMode.DIRECT:
                 title = self._import_title(manifest.request)
-                if manifest.state in {JobState.CREATED, JobState.FAILED, JobState.CANCELLED}:
+                if manifest.state in {JobState.CREATED, JobState.DRAFT_READY, JobState.FAILED, JobState.CANCELLED}:
                     self.jobs.transition(job_id, JobState.SEGMENTING)
             else:
                 story = self.jobs.get_job_story(job_id)
@@ -361,6 +714,20 @@ class JobRunner:
                 self.jobs.transition(job_id, JobState.SYNTHESIZING)
 
             manifest = self.jobs.load(job_id)
+            selected_provider = TTSProvider(manifest.tts_provider or self.settings.tts.provider)
+            selected_region = manifest.tts_region or (
+                resolve_azure_region(self.settings.tts.region)
+                if selected_provider is TTSProvider.AZURE
+                else None
+            )
+            if manifest.tts_provider != selected_provider.value or manifest.tts_region != selected_region:
+                manifest = replace(
+                    manifest,
+                    tts_provider=selected_provider.value,
+                    tts_region=selected_region,
+                    updated_at=utc_now(),
+                )
+                write_manifest(manifest, self.jobs.manifest_path(job_id))
             segment_count = len(manifest.segments)
             if segment_count == 0:
                 raise RuntimeError("job has no readable story segments")
@@ -370,14 +737,14 @@ class JobRunner:
                 else None
             )
             segment_duration = (expected_duration / segment_count) if expected_duration else 1.0
-            if self.settings.tts.provider == TTSProvider.MOCK.value:
+            if selected_provider is TTSProvider.MOCK:
                 tts_service = self.tts_service_factory(segment_duration)
             else:
                 if azure_key_provider is None:
                     raise RuntimeError("Azure Speech credentials were not prepared")
                 tts_service = TTSService(
                     AzureTTSAdapter(
-                        region=self.settings.tts.region,
+                        region=selected_region,
                         key_provider=azure_key_provider,
                         transport=self.azure_transport,
                     )
@@ -391,8 +758,17 @@ class JobRunner:
                 record = manifest.segments[index]
                 final_segment = self.jobs.job_dir(job_id) / "segments" / f"{index:04d}.wav"
                 segment = self.jobs.get_segment(job_id, index)
-                provider = TTSProvider(self.settings.tts.provider)
-                tts_request = make_tts_request(segment.text, manifest.request, provider)
+                provider = selected_provider
+                pronunciation_overrides = self.jobs.segment_overrides(job_id, index)
+                tts_request = make_tts_request(
+                    segment.text,
+                    manifest.request,
+                    provider,
+                    pronunciation_overrides=pronunciation_overrides,
+                )
+                pronunciation_digest = canonical_pronunciation_digest(
+                    pronunciation_overrides, tts_request.pronunciation_transform_version
+                )
                 if provider is TTSProvider.MOCK:
                     parameters = {
                         "mock_duration_sec": round(segment_duration, 3),
@@ -400,7 +776,7 @@ class JobRunner:
                     }
                     cache_version = "mock-tts-v1"
                 else:
-                    parameters = {"region": self.settings.tts.region, "output_format": "riff-24khz-16bit-mono-pcm"}
+                    parameters = {"region": selected_region, "output_format": "riff-24khz-16bit-mono-pcm"}
                     cache_version = "azure-rest-v1"
                 cache_key = self.cache.tts_key(
                     segment.text,
@@ -409,6 +785,7 @@ class JobRunner:
                     provider=provider.value,
                     parameters=parameters,
                     version=cache_version,
+                    pronunciation_digest=pronunciation_digest,
                 )
                 if (
                     record.state is SegmentState.DONE

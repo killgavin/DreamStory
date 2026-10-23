@@ -26,3 +26,10 @@
 ## 本次流程修訂（2026-10-22）
 
 主題故事需先保存於 `DRAFT_READY`，再由使用者另行明確觸發 TTS。編輯草稿後需重新切分，為每段建立新的文字雜湊及 cache identity；不得重用內容不符的段落音訊。重試和恢復從已保存草稿繼續，不回呼故事生成。時長候選由設定清單提供，工作契約接受正整數分鐘。
+
+## 發音覆寫與試聽（2026-10-22）
+
+- 確認的注音覆寫綁定來源文字 SHA-256 與 Python code-point 半開區間；Azure provider 以 SAPI `phoneme` 節點呈現，原文與屬性均經 XML escaping。
+- 有效覆寫摘要及 SSML transform version 納入 provider、segment 與跨工作 TTS cache identity；空覆寫保留既有快取鍵格式。
+- 句子試聽沿用正式 TTS request/SSML builder，輸出至目前工作 `previews` 暫存目錄，不寫正式輸出或共用 TTS cache。Mock 測試只驗 request/SSML 契約，不代表 Azure 聲線聽感已驗證。
+- 輸出後校正另建 child job；只複製經 checksum 驗證且不受影響的 WAV。來源輸出、segment 與 manifest 不由 child 合成流程覆寫；缺少安全重用素材時先要求確認全篇重合成。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
 import shutil
@@ -17,6 +18,7 @@ from app.config.settings import AppSettings, load_settings, save_settings
 from app.core.manifest import read_manifest
 from app.gui.job_runner import JobOutcome, JobRunner
 from app.gui.settings_dialog import SettingsDialog
+from app.gui.pronunciation_review_dialog import PronunciationReviewDialog
 from app.models import JobRequest, JobState, ProcessingMode, SourceType
 from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
 from app.llm.adapter import RemoteAuthorization
@@ -84,10 +86,13 @@ class MainWindow:
         self._active_job_id: str | None = None
         self._active_action: str | None = None
         self._current_draft_job_id: str | None = None
+        self._current_pronunciation_job_id: str | None = None
         self._draft_dirty = False
         self._suppress_draft_change = False
         self._draft_save_after_id: str | None = None
         self._history: dict[str, object] = {}
+        self._pronunciation_dialog: PronunciationReviewDialog | None = None
+        self._pronunciation_prepare_operation = 0
 
         self.root.title("DreamStory｜離線 Mock 原型")
         self.root.geometry("980x900")
@@ -206,11 +211,15 @@ class MainWindow:
         controls.columnconfigure(0, weight=1)
         self.save_draft_button = ttk.Button(controls, text="儲存草稿", command=self._save_current_draft, state="disabled")
         self.save_draft_button.grid(row=2, column=0, sticky="w")
+        self.pronunciation_button = ttk.Button(
+            controls, text="AI 檢查多音字", command=self._open_pronunciation_before
+        )
+        self.pronunciation_button.grid(row=2, column=1, sticky="w", padx=(8, 0))
         self.start_button = ttk.Button(controls, text="產生語音", command=self._start_new, state="disabled")
-        self.start_button.grid(row=2, column=1, sticky="w", padx=(8, 0))
+        self.start_button.grid(row=2, column=2, sticky="w", padx=(8, 0))
         self.cancel_button = ttk.Button(controls, text="取消", command=self._cancel, state="disabled")
-        self.cancel_button.grid(row=2, column=2, sticky="w", padx=8)
-        ttk.Button(controls, text="設定…", command=self._open_settings).grid(row=2, column=3, sticky="e")
+        self.cancel_button.grid(row=2, column=3, sticky="w", padx=8)
+        ttk.Button(controls, text="設定…", command=self._open_settings).grid(row=2, column=4, sticky="e")
         controls.columnconfigure(0, weight=1)
 
         self._source_changed()
@@ -244,6 +253,10 @@ class MainWindow:
         ttk.Button(buttons, text="開啟輸出資料夾", command=self._open_output_folder).grid(row=0, column=3, padx=(0, 8))
         ttk.Button(buttons, text="刪除工作", command=self._delete_selected).grid(row=0, column=4, padx=(0, 8))
         ttk.Button(buttons, text="播放 MP3", command=self._play_selected).grid(row=0, column=5)
+        self.pronunciation_history_button = ttk.Button(
+            buttons, text="校正發音／建立修正版", command=self._open_pronunciation_after, state="disabled"
+        )
+        self.pronunciation_history_button.grid(row=0, column=6, padx=(8, 0))
         self.history_status_var = StringVar(value="")
         ttk.Label(tab, textvariable=self.history_status_var, wraplength=800).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
@@ -421,6 +434,15 @@ class MainWindow:
                 return
             if self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
                 return
+            if self._current_pronunciation_job_id == job_id:
+                try:
+                    prepared_text, prepared_hash = self.runner.get_pronunciation_snapshot(job_id)
+                    if prepared_text == story_text and prepared_hash == hashlib.sha256(story_text.encode("utf-8")).hexdigest():
+                        self._launch_job(job_id=job_id, action="synthesize_prepared")
+                        return
+                except (OSError, ValueError, TypeError):
+                    pass
+                self._current_pronunciation_job_id = None
             self._launch_job(job_id=job_id, action="synthesize_draft", draft_text=story_text)
             return
         raw_text = self.input_text.get("1.0", "end-1c")
@@ -467,7 +489,124 @@ class MainWindow:
             return
         if self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
             return
+        if self._current_pronunciation_job_id:
+            try:
+                prepared = self.runner.jobs.load(self._current_pronunciation_job_id)
+                if prepared.request == request and prepared.state is JobState.DRAFT_READY:
+                    self._launch_job(job_id=self._current_pronunciation_job_id, action="synthesize_prepared")
+                    return
+            except (OSError, ValueError, TypeError):
+                self._current_pronunciation_job_id = None
         self._launch_job(request=request, action="run")
+
+    def _open_pronunciation_before(self) -> None:
+        """Open review on the exact persisted text that a later TTS job will use."""
+        if self._worker and self._worker.is_alive():
+            self.status_var.set("請等待目前工作完成，再開啟發音檢查。")
+            return
+        try:
+            if self.source_var.get() == "主題生成":
+                job_id = self._current_draft_job_id
+                story_text = self.input_text.get("1.0", "end-1c")
+                if not job_id or not story_text.strip():
+                    self.status_var.set("請先生成非空故事草稿。")
+                    return
+                if self._draft_dirty:
+                    self.runner.update_draft(job_id, story_text)
+                    self._draft_dirty = False
+            else:
+                mode = ProcessingMode(self.mode_var.get())
+                raw_text = self.input_text.get("1.0", "end-1c")
+                if not raw_text.strip() or not self.rights_var.get():
+                    self.status_var.set("請輸入故事文字並確認使用權；空白內容不會送出分析。")
+                    return
+                duration_min, rate = int(self.duration_var.get()), float(self.rate_var.get())
+                if self.source_var.get() == "匯入 TXT":
+                    if self._source_file is None or not self._source_file.is_file():
+                        self.status_var.set("找不到 TXT 來源，無法建立發音檢查工作。")
+                        return
+                    request = JobRequest(
+                        source_type=SourceType.TXT, processing_mode=mode, content="",
+                        source_path=str(self._source_file), rights_confirmed=True, duration_min=duration_min,
+                        voice_id=self.voice_var.get(), rate=rate,
+                    )
+                else:
+                    request = JobRequest(
+                        source_type=SourceType.PASTE, processing_mode=mode, content=raw_text,
+                        rights_confirmed=True, duration_min=duration_min, voice_id=self.voice_var.get(), rate=rate,
+                    )
+                if mode is ProcessingMode.DIRECT:
+                    job_id = self.runner.prepare_pronunciation_review(request).job_id
+                else:
+                    self._prepare_polished_pronunciation_review(request)
+                    return
+            self._current_pronunciation_job_id = job_id
+            self._open_pronunciation_dialog(job_id, revision_mode=False)
+        except (OSError, ValueError, TypeError) as exc:
+            self.status_var.set(f"無法開啟發音檢查：{exc}")
+
+    def _prepare_polished_pronunciation_review(self, request: JobRequest) -> None:
+        """Save the existing offline POLISH result before exposing it for review."""
+        self._assert_ui_thread()
+        self._pronunciation_prepare_operation += 1
+        operation = self._pronunciation_prepare_operation
+        self._cancel_event = threading.Event()
+        self._active_action = "prepare_pronunciation_review"
+        self._active_job_id = None
+        self.start_button.configure(state="disabled")
+        self.pronunciation_button.configure(state="disabled")
+        self.generate_story_button.configure(state="disabled")
+        self.save_draft_button.configure(state="disabled")
+        self.input_text.configure(state="disabled")
+        self.topic_text.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
+        self.status_var.set("正在保存 Mock 修飾後的實際 TTS 文字；不會開始合成。")
+
+        def work() -> None:
+            """Prepare a saved POLISH draft off the Tk thread and queue its result."""
+            try:
+                manifest = self.runner.prepare_polished_pronunciation_review(
+                    request,
+                    progress=lambda event: self._events.put(("progress", event)),
+                    cancel_event=self._cancel_event,
+                )
+                self._events.put(("pronunciation_prepared", (operation, manifest)))
+            except Exception as exc:
+                self._events.put(("pronunciation_prepare_error", (operation, self.runner._error_code(exc))))
+
+        self._worker = threading.Thread(target=work, name="dreamstory-pronunciation-prepare", daemon=True)
+        self._worker.start()
+
+    def _open_pronunciation_after(self) -> None:
+        """Open correction only for a completed history job with readable source text."""
+        manifest = self._selected_manifest()
+        if manifest is None:
+            self.history_status_var.set("請先選取已完成的工作。")
+            return
+        if manifest.state is not JobState.COMPLETED:
+            self.history_status_var.set("只有已完成的工作可以從歷史進行發音校正。")
+            return
+        try:
+            text, digest = self.runner.get_pronunciation_snapshot(manifest.job_id)
+            if not text or not digest:
+                raise ValueError("此工作沒有可讀取的合成文字。")
+            self._open_pronunciation_dialog(manifest.job_id, revision_mode=True)
+        except (OSError, ValueError, TypeError) as exc:
+            self.history_status_var.set(f"無法校正此歷史工作：{exc}；不能從音檔重建文字。")
+
+    def _open_pronunciation_dialog(self, job_id: str, *, revision_mode: bool) -> None:
+        """Create the modal pronunciation dialog on the Tk owner thread."""
+        self._assert_ui_thread()
+        self._pronunciation_dialog = PronunciationReviewDialog(
+            self.root,
+            self.runner,
+            job_id,
+            revision_mode=revision_mode,
+            azure_prepare=self._prepare_azure_operation,
+            azure_key_provider=self.azure_credentials.current_key,
+            azure_finish=self.azure_credentials.end_operation,
+            on_complete=self.refresh_history,
+        )
 
     def _resume_selected(self) -> None:
         selected = self._selected_job_id()
@@ -529,6 +668,13 @@ class MainWindow:
                         authorization=authorization,
                         progress=report,
                         cancel_event=self._cancel_event,
+                    )
+                elif action == "synthesize_prepared" and job_id:
+                    outcome = self.runner.synthesize_prepared_job(
+                        job_id,
+                        progress=report,
+                        cancel_event=self._cancel_event,
+                        azure_key_provider=self.azure_credentials.current_key if self.settings.tts.provider == "azure" else None,
                     )
                 elif action == "synthesize_draft" and job_id and draft_text is not None:
                     if self.settings.tts.provider == "azure":
@@ -592,6 +738,8 @@ class MainWindow:
     def _cancel(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
+            if self._active_action == "prepare_pronunciation_review":
+                self._pronunciation_prepare_operation += 1
             self.status_var.set("正在停止於安全工作邊界；已完成片段會保留。")
             self.cancel_button.configure(state="disabled")
 
@@ -632,6 +780,25 @@ class MainWindow:
                             pass
                     self._show_error(str(code))
                     self._finish_job()
+                elif kind == "pronunciation_prepared" and isinstance(payload, tuple):
+                    operation, manifest = payload
+                    if operation != self._pronunciation_prepare_operation or (
+                        self._cancel_event is not None and self._cancel_event.is_set()
+                    ):
+                        self.status_var.set("修飾稿準備已取消；結果不會開啟校正，也不會開始合成。")
+                        self._finish_job()
+                        continue
+                    self._current_pronunciation_job_id = manifest.job_id
+                    self._active_job_id = manifest.job_id
+                    self._finish_job()
+                    self._open_pronunciation_dialog(manifest.job_id, revision_mode=False)
+                elif kind == "pronunciation_prepare_error" and isinstance(payload, tuple):
+                    operation, code = payload
+                    if operation != self._pronunciation_prepare_operation:
+                        self.status_var.set("修飾稿準備已取消；沒有開啟校正。")
+                    else:
+                        self._show_error(str(code))
+                    self._finish_job()
         except queue.Empty:
             pass
         if self._worker is not None and not self._worker.is_alive():
@@ -662,6 +829,7 @@ class MainWindow:
         if self.source_var.get() == "主題生成" and selected_manifest and selected_manifest.state is JobState.COMPLETED:
             self.input_text.configure(state="disabled")
         self.start_button.configure(state="normal")
+        self.pronunciation_button.configure(state="normal")
         self.generate_story_button.configure(state="normal" if self.source_var.get() == "主題生成" else "disabled")
         self.cancel_button.configure(state="disabled")
         self.refresh_history()
@@ -677,6 +845,7 @@ class MainWindow:
         self.status_var.set(f"{code}：{message}")
 
     def refresh_history(self) -> None:
+        """Reload history and insert revision children beneath their source jobs."""
         for item in self.history_tree.get_children(""):
             self.history_tree.delete(item)
         self._history.clear()
@@ -688,23 +857,32 @@ class MainWindow:
             )
         except OSError:
             manifests = []
+        loaded = []
         for path in manifests:
             try:
                 manifest = read_manifest(path)
             except (OSError, ValueError, TypeError):
                 continue
+            loaded.append(manifest)
+            self._history[manifest.job_id] = manifest
+        # Insert parents before children so Treeview can represent the full lineage.
+        loaded.sort(key=lambda item: (item.parent_job_id is not None, item.revision_number, -item.created_at.timestamp()))
+        for manifest in loaded:
             title = manifest.story.title if manifest.story else (
                 Path(manifest.request.source_path).stem if manifest.request.source_path else manifest.request.content[:48]
             )
             created = manifest.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
             output = manifest.output_path or ""
-            self._history[manifest.job_id] = manifest
+            revision_label = f"修正版 #{manifest.revision_number}｜{title}" if manifest.parent_job_id else (title or "匯入故事")
+            parent_exists = manifest.parent_job_id in self._history
+            parent_id = manifest.parent_job_id if parent_exists else ""
             self.history_tree.insert(
-                "", "end", iid=manifest.job_id,
-                values=(title or "匯入故事", manifest.state.value, created, output),
+                parent_id, "end", iid=manifest.job_id,
+                values=(revision_label, manifest.state.value, created, output),
             )
 
     def _history_selected(self, _event=None) -> None:
+        """Refresh available history actions for the selected parent or revision."""
         job_id = self._selected_job_id()
         manifest = self._history.get(job_id or "")
         if self._current_draft_job_id and self._current_draft_job_id != job_id and self._draft_dirty:
@@ -743,6 +921,8 @@ class MainWindow:
             and getattr(manifest, "state", None) is not JobState.DRAFT_READY
         )
         self.resume_button.configure(state="normal" if can_resume else "disabled")
+        can_review = bool(manifest and manifest.state is JobState.COMPLETED)
+        self.pronunciation_history_button.configure(state="normal" if can_review else "disabled")
         if self._worker and self._worker.is_alive():
             self.resume_button.configure(state="disabled")
         if manifest:
@@ -828,6 +1008,7 @@ class MainWindow:
             self.history_status_var.set("無法開啟資料夾；請確認 Windows 檔案總管可用。")
 
     def _delete_selected(self) -> None:
+        """Protect active jobs and parents with children before existing deletion flow."""
         manifest = self._selected_manifest()
         if manifest is None:
             self.history_status_var.set("請先選取要刪除的工作。")
@@ -846,6 +1027,15 @@ class MainWindow:
             self._active_job_id == manifest.job_id and self._worker and self._worker.is_alive()
         ):
             self.history_status_var.set("工作執行期間不可刪除。")
+            return
+        try:
+            revisions = self.runner.list_revisions(manifest.job_id)
+        except Exception:
+            self.history_status_var.set("無法確認此工作的修正版清單；為保護歷史關聯，暫不刪除。")
+            return
+        if revisions:
+            child_names = "、".join(f"#{item.revision_number} ({item.job_id})" for item in revisions)
+            self.history_status_var.set(f"此工作有修正版子工作，請先逐一刪除 child：{child_names}。不會遞迴刪除。")
             return
         work_dir = self._validated_job_directory(manifest)
         if work_dir is None:
@@ -971,6 +1161,7 @@ class MainWindow:
                 self.start_button.configure(text="開始 Mock 工作")
                 self.mock_warning.set("目前輸出為離線 Mock 測試音（提示音），不含故事朗讀；不會呼叫 Azure。")
             self.start_button.configure(state="normal" if not (self._worker and self._worker.is_alive()) else "disabled")
+            self.pronunciation_button.configure(state="normal")
             self.generate_story_button.configure(state="disabled")
             self.save_draft_button.configure(state="disabled")
 

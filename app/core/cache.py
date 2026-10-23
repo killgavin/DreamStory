@@ -110,8 +110,9 @@ class CrossJobCache:
         provider: str = "mock",
         parameters: Mapping[str, Any] | None = None,
         version: str = "v1",
+        pronunciation_digest: str | None = None,
     ) -> str:
-        return canonical_hash({
+        payload = {
             "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "voice_id": voice_id,
             "rate": rate,
@@ -119,7 +120,10 @@ class CrossJobCache:
             "provider": provider,
             "parameters": parameters or {},
             "version": version,
-        })
+        }
+        if pronunciation_digest is not None:
+            payload["pronunciation_digest"] = pronunciation_digest
+        return canonical_hash(payload)
 
     def _artifact_path(self, kind: str, key: str) -> Path:
         if kind not in {"story", "tts"} or len(key) != 64 or any(ch not in "0123456789abcdef" for ch in key):

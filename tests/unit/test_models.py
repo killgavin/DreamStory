@@ -5,6 +5,12 @@ import pytest
 from app.models import (
     ContractError,
     JobManifest,
+    PronunciationAnalysisChunk,
+    PronunciationCandidate,
+    PronunciationCandidateState,
+    PronunciationOverride,
+    PronunciationOverrideSource,
+    canonical_pronunciation_digest,
     JobRequest,
     ProcessingMode,
     SegmentRecord,
@@ -80,7 +86,7 @@ def test_manifest_round_trip_is_versioned_and_timezone_aware():
     )
     restored = JobManifest.from_dict(manifest.to_dict())
     assert restored.job_id == manifest.job_id
-    assert restored.schema_version == 1
+    assert restored.schema_version == 2
     assert restored.created_at == now
     assert restored.segments[0].state is SegmentState.PENDING
 
@@ -95,3 +101,70 @@ def test_import_manifest_omits_duplicate_story_text():
     manifest = JobManifest(request=request)
     assert "content" not in manifest.to_dict()["request"]
     assert manifest.to_dict()["request"]["rights_confirmed"] is True
+
+
+def test_v1_manifest_migrates_to_empty_pronunciation_contract():
+    manifest = JobManifest(request=JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic"))
+    legacy = manifest.to_dict()
+    legacy["schema_version"] = 1
+    for key in (
+        "source_text_sha256", "pronunciation_candidates", "pronunciation_overrides",
+        "pronunciation_chunks", "parent_job_id", "revision_number",
+    ):
+        legacy.pop(key)
+    restored = JobManifest.from_dict(legacy)
+    assert restored.schema_version == 2
+    assert restored.pronunciation_overrides == ()
+    assert restored.parent_job_id is None
+    assert restored.revision_number == 0
+
+
+def test_pronunciation_contract_uses_codepoint_ranges_and_bopomofo_only():
+    digest = "a" * 64
+    text = "😀銀行行員"
+    override = PronunciationOverride(
+        start=1,
+        end=3,
+        matched_text="銀行",
+        reading_bopomofo="ㄧㄣˊ ㄏㄤˊ",
+        source_text_sha256=digest,
+        source=PronunciationOverrideSource.MANUAL,
+    )
+    from app.models import TTSRequest
+
+    request = TTSRequest(text=text, pronunciation_overrides=(override,))
+    assert request.pronunciation_overrides == (override,)
+    with pytest.raises(ContractError, match="does not match"):
+        TTSRequest(text="😀行員銀行", pronunciation_overrides=(override,))
+    with pytest.raises(ContractError, match="Bopomofo"):
+        PronunciationOverride(1, 2, "行", "<phoneme>", digest)
+
+
+def test_analysis_chunk_and_candidate_ranges_are_verified_contracts():
+    digest = "b" * 64
+    chunk = PronunciationAnalysisChunk("chunk-0", "😀銀行", 0, 3, 1, 3)
+    candidate = PronunciationCandidate(
+        quote="銀行",
+        target_character="行",
+        reading_bopomofo="ㄏㄤˊ",
+        reason="詞語中的讀音",
+        chunk_id=chunk.chunk_id,
+        source_text_sha256=digest,
+        start=2,
+        end=3,
+        state=PronunciationCandidateState.LOCATABLE,
+    )
+    assert chunk.context_end - chunk.context_start == len(chunk.text)
+    assert candidate.start == 2
+    with pytest.raises(ContractError, match="core range"):
+        PronunciationAnalysisChunk("bad", "text", 0, 4, 3, 5)
+
+
+def test_pronunciation_digest_is_ordered_canonically_and_empty_is_legacy_compatible():
+    digest = "c" * 64
+    first = PronunciationOverride(0, 1, "行", "ㄏㄤˊ", digest)
+    second = PronunciationOverride(2, 3, "長", "ㄔㄤˊ", digest)
+    inactive = PronunciationOverride(4, 5, "行", "ㄒㄧㄥˊ", digest, active=False)
+    assert canonical_pronunciation_digest(()) is None
+    assert canonical_pronunciation_digest((first, second)) == canonical_pronunciation_digest((second, first, inactive))
+    assert canonical_pronunciation_digest((first,), "2") != canonical_pronunciation_digest((first,), "1")

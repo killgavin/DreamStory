@@ -7,6 +7,7 @@ import time
 import os
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -104,13 +105,17 @@ def test_gui_progress_is_applied_on_tk_main_thread(tmp_path: Path) -> None:
         window._close()
 
 
-def test_prompt_gui_separates_story_generation_from_voice_and_uses_saved_edits(tmp_path: Path) -> None:
+def test_prompt_gui_separates_story_generation_from_voice_and_uses_saved_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise prompt-to-draft behavior with only the injected Fake LLM adapter."""
     tkinter = pytest.importorskip("tkinter")
     try:
         root = tkinter.Tk()
     except tkinter.TclError as exc:
         pytest.skip(f"Tk desktop session is unavailable: {exc}")
     root.withdraw()
+    monkeypatch.setattr("app.gui.main_window.messagebox.askyesno", lambda *args, **kwargs: True)
     output = tmp_path / "audio"
     paths = DreamStoryPaths(
         local_root=tmp_path / "state",
@@ -368,5 +373,91 @@ def test_history_delete_rejects_active_job_and_retains_manifest_after_partial_fa
         assert not output.exists()
         assert cache_file.read_text(encoding="utf-8") == "shared"
     finally:
+        window._close()
+
+
+def test_history_parent_with_child_cannot_be_deleted_and_shows_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a parent row and its output when a revision child still exists."""
+    root, _paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    output = tmp_path / "output" / "parent.mp3"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"parent mp3")
+    parent = _completed_history_item(runner, output_path=output)
+    child = replace(parent, job_id=str(uuid4()), parent_job_id=parent.job_id, revision_number=1)
+    child_dir = runner.jobs.job_dir(child.job_id)
+    child_dir.mkdir(parents=True)
+    write_manifest(child, runner.jobs.manifest_path(child.job_id))
+    confirmations = []
+    monkeypatch.setattr(
+        "app.gui.main_window.messagebox.askyesno",
+        lambda *args, **kwargs: confirmations.append(args) or True,
+    )
+    try:
+        _select_history_item(root, window, parent.job_id)
+        assert child.job_id in window.history_tree.get_children(parent.job_id)
+        window._delete_selected()
+        assert confirmations == []
+        assert runner.jobs.job_dir(parent.job_id).is_dir()
+        assert output.is_file()
+        assert "先逐一刪除 child" in window.history_status_var.get()
+    finally:
+        window._close()
+
+
+def test_direct_paste_pronunciation_entry_prepares_reusable_draft_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use the saved review job as the direct synthesis job instead of duplicating it."""
+    root, _paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    try:
+        window.source_var.set("貼上故事")
+        window._source_changed()
+        window.rights_var.set(True)
+        window.input_text.insert("1.0", "銀行行員沿著河岸散步。")
+        window._open_pronunciation_before()
+
+        job_id = window._current_pronunciation_job_id
+        assert job_id is not None
+        assert runner.jobs.load(job_id).state is JobState.DRAFT_READY
+        assert runner.get_pronunciation_snapshot(job_id)[0] == "銀行行員沿著河岸散步。"
+        assert window._pronunciation_dialog is not None
+        assert window._pronunciation_dialog.job_id == job_id
+    finally:
+        if window._pronunciation_dialog is not None:
+            window._pronunciation_dialog.close()
+        window._close()
+
+
+def test_polish_pronunciation_entry_saves_offline_draft_without_tts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prepare a POLISH review job through the runner without invoking synthesis or remote services."""
+    root, _paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    original = "銀行行員沿著河岸散步。"
+    try:
+        window.source_var.set("貼上故事")
+        window._source_changed()
+        window.mode_var.set(ProcessingMode.POLISH.value)
+        window.rights_var.set(True)
+        window.input_text.insert("1.0", original)
+        window._open_pronunciation_before()
+        deadline = time.monotonic() + 15
+        while window._worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        root.update()
+
+        job_id = window._current_pronunciation_job_id
+        assert job_id is not None
+        manifest = runner.jobs.load(job_id)
+        assert manifest.request.processing_mode is ProcessingMode.POLISH
+        assert manifest.state is JobState.DRAFT_READY
+        assert manifest.output_path is None
+        assert runner.get_pronunciation_snapshot(job_id)[0]
+        assert window._pronunciation_dialog is not None
+        assert window._pronunciation_dialog.job_id == job_id
+    finally:
+        if window._pronunciation_dialog is not None:
+            window._pronunciation_dialog.close()
         window._close()
 

@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import shutil
+import wave
 from dataclasses import dataclass, replace
 from pathlib import Path
+from uuid import uuid4
 
 from app.core.cache import canonical_hash, file_sha256, validated_cache_file
 from app.core.manifest import read_manifest, write_manifest
@@ -17,12 +19,17 @@ from app.models import (
     JobManifest,
     JobRequest,
     JobState,
+    PronunciationAnalysisChunk,
+    PronunciationAnalysisResult,
+    PronunciationOverride,
+    PronunciationRevisionPlan,
     ProcessingMode,
     SegmentRecord,
     SegmentState,
     SourceType,
     StoryResult,
     StorySegment,
+    canonical_pronunciation_digest,
     utc_now,
 )
 
@@ -47,6 +54,40 @@ def check_resources(path: str | Path, required_bytes: int = 0, *, reserve_bytes:
     available = shutil.disk_usage(probe).free
     required = required_bytes + reserve_bytes
     return ResourceCheck(available, required, available >= required)
+
+
+@dataclass(frozen=True)
+class TextSegmentRange:
+    """A story segment's absolute range in the exact text sent to TTS."""
+
+    index: int
+    start: int
+    end: int
+    text: str
+
+
+def make_pronunciation_analysis_chunks(
+    text: str, *, chunk_chars: int = 2200, overlap_chars: int = 200
+) -> tuple[PronunciationAnalysisChunk, ...]:
+    """Split long text into context slices with non-overlapping core ranges."""
+    if not isinstance(text, str):
+        raise TypeError("analysis text must be a string")
+    if chunk_chars < 1 or overlap_chars < 0 or overlap_chars >= chunk_chars:
+        raise ValueError("analysis chunk and overlap sizes are invalid")
+    chunks = []
+    for index, core_start in enumerate(range(0, len(text), chunk_chars)):
+        core_end = min(len(text), core_start + chunk_chars)
+        context_start = max(0, core_start - overlap_chars)
+        context_end = min(len(text), core_end + overlap_chars)
+        chunks.append(PronunciationAnalysisChunk(
+            chunk_id=f"chunk-{index:05d}",
+            text=text[context_start:context_end],
+            context_start=context_start,
+            context_end=context_end,
+            core_start=core_start,
+            core_end=core_end,
+        ))
+    return tuple(chunks)
 
 
 @dataclass(frozen=True)
@@ -102,7 +143,11 @@ class JobStore:
         else:
             records = ()
         manifest = replace(
-            manifest_seed, request=request, source_content_sha256=source_hash, segments=records,
+            manifest_seed,
+            request=request,
+            source_content_sha256=source_hash,
+            source_text_sha256=source_hash if request.source_type in (SourceType.PASTE, SourceType.TXT) else None,
+            segments=records,
             updated_at=utc_now(),
         )
         write_manifest(manifest, self.manifest_path(job_id))
@@ -121,6 +166,139 @@ class JobStore:
         if sha256_text(text) != manifest.source_content_sha256:
             raise ValueError("immutable source hash does not match the manifest")
         return text
+
+    def pronunciation_snapshot(self, job_id: str) -> tuple[str, str]:
+        """Return the exact TTS text snapshot and its SHA-256 digest."""
+        manifest = self.load(job_id)
+        if manifest.request.processing_mode is not ProcessingMode.DIRECT:
+            story = self.get_job_story(job_id)
+            if story is None:
+                raise ValueError("job has no saved TTS text snapshot")
+            text = "".join(item.text for item in story.segments)
+        else:
+            text = self.restore_source(manifest)
+        digest = sha256_text(text)
+        if manifest.source_text_sha256 is not None and manifest.source_text_sha256 != digest:
+            raise ValueError("TTS text snapshot hash does not match the manifest")
+        return text, digest
+
+    def segment_ranges(self, job_id: str) -> tuple[TextSegmentRange, ...]:
+        """Map every persisted TTS segment into the exact full-text snapshot."""
+        text, _digest = self.pronunciation_snapshot(job_id)
+        manifest = self.load(job_id)
+        ranges = []
+        if manifest.story is not None:
+            cursor = 0
+            for item in manifest.story.segments:
+                end = cursor + len(item.text)
+                if text[cursor:end] != item.text:
+                    raise ValueError("story segment mapping does not match the TTS snapshot")
+                ranges.append(TextSegmentRange(item.index, cursor, end, item.text))
+                cursor = end
+            if cursor != len(text):
+                raise ValueError("story segment mapping does not cover the TTS snapshot")
+            return tuple(ranges)
+        for record in manifest.segments:
+            if record.source_start is None or record.source_end is None:
+                raise ValueError("imported TTS segment has no source position")
+            start, end = record.source_start, record.source_end
+            segment_text = text[start:end]
+            if len(segment_text) != end - start or sha256_text(segment_text) != record.text_hash:
+                raise ValueError("imported TTS segment mapping failed validation")
+            ranges.append(TextSegmentRange(record.index, start, end, segment_text))
+        return tuple(ranges)
+
+    def save_pronunciation_analysis(
+        self, job_id: str, result: PronunciationAnalysisResult
+    ) -> JobManifest:
+        """Persist only results tied to the current snapshot; keep confirmed overrides."""
+        text, digest = self.pronunciation_snapshot(job_id)
+        if result.source_text_sha256 != digest:
+            raise ValueError("analysis result belongs to a stale TTS text snapshot")
+        for candidate in result.candidates:
+            if candidate.source_text_sha256 != digest:
+                raise ValueError("candidate belongs to a stale TTS text snapshot")
+            if candidate.start is not None and text[candidate.start:candidate.end] != candidate.target_character:
+                raise ValueError("candidate range does not match its verified target")
+        manifest = self.load(job_id)
+        updated = replace(
+            manifest,
+            source_text_sha256=digest,
+            pronunciation_candidates=result.candidates,
+            pronunciation_chunks=result.chunks,
+            updated_at=utc_now(),
+        )
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
+    def save_pronunciation_override(
+        self, job_id: str, override: PronunciationOverride, *, replace_existing: bool = False
+    ) -> JobManifest:
+        """Save an explicit user choice after snapshot, range, and overlap checks."""
+        text, digest = self.pronunciation_snapshot(job_id)
+        if override.source_text_sha256 != digest or text[override.start:override.end] != override.matched_text:
+            raise ValueError("pronunciation override belongs to a stale or mismatched text range")
+        manifest = self.load(job_id)
+        retained = []
+        for existing in manifest.pronunciation_overrides:
+            if not existing.active:
+                retained.append(existing)
+                continue
+            if (existing.start, existing.end) == (override.start, override.end):
+                if existing == override:
+                    return manifest
+                if not replace_existing:
+                    raise ValueError("a different pronunciation is already set at this position")
+                retained.append(replace(existing, active=False))
+                continue
+            if existing.start < override.end and override.start < existing.end:
+                raise ValueError("pronunciation override overlaps another confirmed position")
+            retained.append(existing)
+        updated = replace(
+            manifest,
+            source_text_sha256=digest,
+            pronunciation_overrides=tuple(retained) + (override,),
+            updated_at=utc_now(),
+        )
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
+    def remove_pronunciation_override(self, job_id: str, start: int, end: int) -> JobManifest:
+        """Deactivate an override without deleting its confirmation history."""
+        manifest = self.load(job_id)
+        found = False
+        overrides = []
+        for item in manifest.pronunciation_overrides:
+            if item.active and (item.start, item.end) == (start, end):
+                overrides.append(replace(item, active=False))
+                found = True
+            else:
+                overrides.append(item)
+        if not found:
+            return manifest
+        updated = replace(manifest, pronunciation_overrides=tuple(overrides), updated_at=utc_now())
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
+    def segment_overrides(self, job_id: str, index: int) -> tuple[PronunciationOverride, ...]:
+        """Convert active full-text overrides to one segment's local code-point offsets."""
+        text, digest = self.pronunciation_snapshot(job_id)
+        ranges = self.segment_ranges(job_id)
+        if not 0 <= index < len(ranges):
+            raise IndexError(index)
+        target = ranges[index]
+        local = []
+        for item in self.load(job_id).pronunciation_overrides:
+            if not item.active:
+                continue
+            if item.source_text_sha256 != digest or text[item.start:item.end] != item.matched_text:
+                raise ValueError("confirmed pronunciation override is stale")
+            overlaps = item.start < target.end and target.start < item.end
+            if overlaps and not (target.start <= item.start and item.end <= target.end):
+                raise ValueError("pronunciation override crosses a TTS segment boundary")
+            if target.start <= item.start and item.end <= target.end:
+                local.append(replace(item, start=item.start - target.start, end=item.end - target.start))
+        return tuple(sorted(local, key=lambda item: (item.start, item.end)))
 
     def get_segment(self, job_id: str, index: int) -> StorySegment:
         """M3/M4 contract: retrieve a source slice or generated story segment."""
@@ -156,7 +334,14 @@ class JobStore:
             SegmentRecord(index=item.index, text_hash=sha256_text(item.text))
             for item in story.segments
         )
-        updated = replace(manifest, story=story, segments=records, updated_at=utc_now())
+        snapshot_hash = sha256_text("".join(item.text for item in story.segments))
+        updated = replace(
+            manifest,
+            story=story,
+            segments=records,
+            source_text_sha256=snapshot_hash,
+            updated_at=utc_now(),
+        )
         write_manifest(updated, self.manifest_path(job_id))
         self.record_story_identity(job_id, story.title, "".join(item.text for item in story.segments))
         return updated
@@ -172,10 +357,17 @@ class JobStore:
             SegmentRecord(index=item.index, text_hash=sha256_text(item.text))
             for item in story.segments
         )
+        snapshot_hash = sha256_text("".join(item.text for item in story.segments))
+        overrides = tuple(
+            replace(item, active=False) if item.active and item.source_text_sha256 != snapshot_hash else item
+            for item in manifest.pronunciation_overrides
+        )
         updated = replace(
             manifest,
             story=story,
             segments=records,
+            source_text_sha256=snapshot_hash,
+            pronunciation_overrides=overrides,
             output_path=None,
             duration_sec=None,
             error_code=None,
@@ -263,13 +455,293 @@ class JobStore:
         write_manifest(updated, self.manifest_path(job_id))
         return updated
 
+    def _revision_ranges(
+        self, text: str, overrides: tuple[PronunciationOverride, ...]
+    ) -> tuple[TextSegmentRange, ...]:
+        """Re-segment text without placing a segment boundary inside an override."""
+        chunks = segment_text(text, self.segment_chars)
+        boundaries = {item.end for item in chunks[:-1]}
+        boundaries = {
+            boundary for boundary in boundaries
+            if not any(item.start < boundary < item.end for item in overrides)
+        }
+        starts = (0, *sorted(boundaries))
+        ends = (*sorted(boundaries), len(text))
+        return tuple(
+            TextSegmentRange(index, start, end, text[start:end])
+            for index, (start, end) in enumerate(zip(starts, ends))
+        )
+
+    def _valid_revision_wav(self, parent_job_id: str, record: SegmentRecord) -> bool:
+        """Require a completed WAV and checksum wholly inside its parent job."""
+        if record.state is not SegmentState.DONE or not record.file_path:
+            return False
+        parent_root = self.job_dir(parent_job_id).resolve()
+        try:
+            artifact = Path(record.file_path).resolve(strict=True)
+            if not artifact.is_relative_to(parent_root) or not artifact.is_file():
+                return False
+            checksum_path = artifact.with_suffix(artifact.suffix + ".sha256")
+            expected = checksum_path.read_text(encoding="ascii").strip()
+            if not validated_cache_file(artifact, expected):
+                return False
+            with wave.open(str(artifact), "rb") as audio:
+                return audio.getnframes() > 0 and audio.getframerate() > 0
+        except (OSError, ValueError, wave.Error, EOFError):
+            return False
+
+    def list_revisions(self, parent_job_id: str) -> tuple[JobManifest, ...]:
+        """Return direct child revisions in ascending revision-number order."""
+        self.load(parent_job_id)
+        revisions = []
+        if not self.jobs_dir.exists():
+            return ()
+        for path in self.jobs_dir.glob("*/manifest.json"):
+            try:
+                manifest = read_manifest(path)
+            except (OSError, ValueError):
+                continue
+            if manifest.parent_job_id == parent_job_id:
+                revisions.append(manifest)
+        return tuple(sorted(revisions, key=lambda item: (item.revision_number, item.created_at)))
+
+    def plan_pronunciation_revision(
+        self, parent_job_id: str, confirmed_overrides: tuple[PronunciationOverride, ...]
+    ) -> PronunciationRevisionPlan:
+        """Build a side-effect-free preview of safe reuse and required regeneration."""
+        parent = self.load(parent_job_id)
+        if parent.state is not JobState.COMPLETED:
+            raise ValueError("only completed jobs can be revised")
+        if parent.tts_provider is None:
+            raise ValueError("parent job does not record the TTS provider needed for a revision")
+        if parent.tts_provider == "azure" and not parent.tts_region:
+            raise ValueError("parent Azure region is unavailable")
+        if not parent.output_path or not Path(parent.output_path).is_file() or Path(parent.output_path).stat().st_size <= 0:
+            raise ValueError("parent audio output is missing or invalid")
+        text, digest = self.pronunciation_snapshot(parent_job_id)
+        overrides = tuple(item for item in confirmed_overrides if item.active)
+        ordered = sorted(overrides, key=lambda item: (item.start, item.end))
+        for item in ordered:
+            if item.source_text_sha256 != digest or text[item.start:item.end] != item.matched_text:
+                raise ValueError("confirmed override does not match the parent text snapshot")
+        if any(left.end > right.start for left, right in zip(ordered, ordered[1:])):
+            raise ValueError("confirmed pronunciation overrides overlap")
+
+        parent_ranges = self.segment_ranges(parent_job_id)
+        parent_overrides = {
+            (item.start, item.end): item.reading_bopomofo
+            for item in parent.pronunciation_overrides
+            if item.active
+        }
+        revision_overrides = {
+            (item.start, item.end): item.reading_bopomofo
+            for item in ordered
+        }
+        changed_ranges = tuple(
+            (start, end)
+            for start, end in sorted(set(parent_overrides) | set(revision_overrides))
+            if parent_overrides.get((start, end)) != revision_overrides.get((start, end))
+        )
+        if not changed_ranges:
+            raise ValueError("revision does not change confirmed pronunciation settings")
+
+        changed = set()
+        requires_resegmentation = False
+        for start, end in changed_ranges:
+            containing = [
+                segment for segment in parent_ranges
+                if segment.start <= start and end <= segment.end
+            ]
+            if len(containing) == 1:
+                changed.add(containing[0].index)
+            elif (start, end) in revision_overrides:
+                requires_resegmentation = True
+            else:
+                # Removing an existing reading restores the provider default;
+                # every segment touched by that exact span must be regenerated.
+                changed.update(
+                    segment.index for segment in parent_ranges
+                    if segment.start < end and start < segment.end
+                )
+
+        if requires_resegmentation:
+            target_ranges = self._revision_ranges(text, tuple(ordered))
+            for item in ordered:
+                if sum(segment.start <= item.start and item.end <= segment.end for segment in target_ranges) != 1:
+                    raise ValueError("override cannot be mapped safely after re-segmenting the story")
+            regenerate = tuple(segment.index for segment in target_ranges)
+            reused = ()
+            full = True
+            reason = "A confirmed word crosses a TTS segment boundary; all text will be safely re-segmented."
+        else:
+            target_ranges = parent_ranges
+            missing = [
+                record.index for record in parent.segments
+                if record.index not in changed and not self._valid_revision_wav(parent_job_id, record)
+            ]
+            if missing:
+                regenerate = tuple(segment.index for segment in target_ranges)
+                reused = ()
+                full = True
+                reason = "Some unaffected parent segment WAVs are unavailable; a full revision is required."
+            else:
+                regenerate = tuple(sorted(changed))
+                reused = tuple(item.index for item in target_ranges if item.index not in changed)
+                full = False
+                reason = None
+        next_revision = max((item.revision_number for item in self.list_revisions(parent_job_id)), default=0) + 1
+        return PronunciationRevisionPlan(
+            parent_job_id=parent_job_id,
+            revision_number=next_revision,
+            total_segments=len(target_ranges),
+            reused_segment_indices=reused,
+            regenerate_segment_indices=regenerate,
+            requires_full_regeneration=full,
+            requires_resegmentation=requires_resegmentation,
+            reason=reason,
+            estimated_azure_calls=len(regenerate) if parent.tts_provider == "azure" else 0,
+            estimated_cost_ntd=None,
+        )
+
+    def create_pronunciation_revision_job(
+        self,
+        parent_job_id: str,
+        confirmed_overrides: tuple[PronunciationOverride, ...],
+        plan: PronunciationRevisionPlan,
+    ) -> JobManifest:
+        """Create an isolated child job and copy only checksum-verified reusable WAVs."""
+        current_plan = self.plan_pronunciation_revision(parent_job_id, confirmed_overrides)
+        if current_plan != plan:
+            raise ValueError("revision preview is stale; review the updated plan")
+        parent = self.load(parent_job_id)
+        text, digest = self.pronunciation_snapshot(parent_job_id)
+        child_id = str(uuid4())
+        directory = self.job_dir(child_id)
+        resource_check = check_resources(directory.parent, 0, reserve_bytes=self.reserve_bytes)
+        if not resource_check.sufficient:
+            raise InsufficientResources("insufficient disk space to create a revision job")
+        directory.mkdir(parents=True, exist_ok=False)
+
+        request = parent.request
+        try:
+            if request.source_type is not SourceType.PROMPT:
+                # A child revision stores the parent's immutable imported source,
+                # while its story snapshot separately preserves any POLISH result.
+                source_text = self.restore_source(parent)
+                source_path = persist_source(source_text, directory)
+                request = replace(request, content="", source_path=str(source_path))
+
+            if plan.requires_resegmentation:
+                ranges = self._revision_ranges(text, tuple(item for item in confirmed_overrides if item.active))
+                if parent.story is None:
+                    records = tuple(
+                        SegmentRecord(
+                            index=item.index,
+                            text_hash=sha256_text(item.text),
+                            source_start=item.start,
+                            source_end=item.end,
+                        )
+                        for item in ranges
+                    )
+                    story = None
+                else:
+                    story = replace(
+                        parent.story,
+                        segments=tuple(StorySegment(item.index, item.text) for item in ranges),
+                    )
+                    records = tuple(
+                        SegmentRecord(index=item.index, text_hash=sha256_text(item.text))
+                        for item in ranges
+                    )
+            else:
+                story = parent.story
+                ranges = self.segment_ranges(parent_job_id)
+                records = tuple(
+                    replace(
+                        item,
+                        state=SegmentState.PENDING,
+                        cache_key=None,
+                        file_path=None,
+                        error_code=None,
+                    )
+                    for item in parent.segments
+                )
+
+            child = JobManifest(
+                job_id=child_id,
+                state=JobState.CREATED,
+                request=request,
+                source_content_sha256=parent.source_content_sha256,
+                source_text_sha256=digest,
+                story=story,
+                segments=records,
+                parent_job_id=parent_job_id,
+                revision_number=plan.revision_number,
+                pronunciation_overrides=tuple(item for item in confirmed_overrides if item.active),
+                tts_provider=parent.tts_provider,
+                tts_region=parent.tts_region,
+            )
+            write_manifest(child, self.manifest_path(child_id))
+
+            if not plan.requires_full_regeneration:
+                parent_records = {item.index: item for item in parent.segments}
+                child_records = list(child.segments)
+                for index in plan.reused_segment_indices:
+                    source_record = parent_records[index]
+                    if not self._valid_revision_wav(parent_job_id, source_record):
+                        raise ValueError("parent segment changed after revision preview")
+                    source = Path(source_record.file_path or "").resolve(strict=True)
+                    target = directory / "segments" / f"{index:04d}.wav"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    staged = target.with_name(f".{target.name}.copy.tmp")
+                    shutil.copyfile(source, staged)
+                    source_digest = file_sha256(source)
+                    if file_sha256(staged) != source_digest:
+                        raise ValueError("copied parent WAV failed checksum verification")
+                    os.replace(staged, target)
+                    checksum = target.with_suffix(target.suffix + ".sha256")
+                    checksum_temp = checksum.with_suffix(checksum.suffix + ".tmp")
+                    checksum_temp.write_text(source_digest, encoding="ascii")
+                    os.replace(checksum_temp, checksum)
+                    child_records[index] = replace(
+                        child_records[index],
+                        state=SegmentState.DONE,
+                        cache_key=source_record.cache_key,
+                        file_path=str(target.resolve()),
+                    )
+                    child = replace(child, segments=tuple(child_records), updated_at=utc_now())
+                    write_manifest(child, self.manifest_path(child_id))
+
+            return self.transition(child_id, JobState.SEGMENTING)
+        except BaseException:
+            try:
+                failed = self.load(child_id)
+                if failed.state is JobState.CREATED:
+                    failed = replace(
+                        failed,
+                        state=JobState.FAILED,
+                        error_code="REVISION_PREPARATION_FAILED",
+                        updated_at=utc_now(),
+                    )
+                    write_manifest(failed, self.manifest_path(child_id))
+            except BaseException:
+                pass
+            raise
+
     def segment_cache_key(self, job_id: str, index: int, *, voice_id: str, rate: float, pitch: float = 0.0,
-                          provider: str = "mock", parameters: dict | None = None, version: str = "v1") -> str:
+                          provider: str = "mock", parameters: dict | None = None, version: str = "v1",
+                          pronunciation_digest: str | None = None) -> str:
+        """Build one segment identity, deriving its confirmed pronunciation digest when omitted."""
         record = self.load(job_id).segments[index]
-        return canonical_hash({
+        if pronunciation_digest is None:
+            pronunciation_digest = canonical_pronunciation_digest(self.segment_overrides(job_id, index))
+        payload = {
             "text_hash": record.text_hash, "voice_id": voice_id, "rate": rate, "pitch": pitch,
             "provider": provider, "parameters": parameters or {}, "version": version,
-        })
+        }
+        if pronunciation_digest is not None:
+            payload["pronunciation_digest"] = pronunciation_digest
+        return canonical_hash(payload)
 
     def record_story_identity(self, job_id: str, title: str, summary: str) -> StoryIdentity:
         identity = StoryIdentity(

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from app.models import JobRequest, TTSProvider, TTSRequest, TTSResult
+from app.models import JobRequest, PronunciationOverride, TTSProvider, TTSRequest, TTSResult
 from app.tts.errors import (
     TTSError,
     TTSAuthError,
@@ -29,9 +29,17 @@ def make_tts_request(
     text: str,
     job_request: JobRequest,
     provider: TTSProvider = TTSProvider.MOCK,
+    *,
+    pronunciation_overrides: tuple[PronunciationOverride, ...] = (),
 ) -> TTSRequest:
-    """Carry the selected JobRequest voice and rate unchanged into the adapter."""
-    return TTSRequest(text=text, voice_id=job_request.voice_id, rate=job_request.rate, provider=provider)
+    """Carry voice, rate, and confirmed local pronunciation edits to the adapter."""
+    return TTSRequest(
+        text=text,
+        voice_id=job_request.voice_id,
+        rate=job_request.rate,
+        provider=provider,
+        pronunciation_overrides=pronunciation_overrides,
+    )
 
 
 def classify_provider_error(exc: BaseException) -> TTSError:

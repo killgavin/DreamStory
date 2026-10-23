@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 from xml.etree.ElementTree import Element, SubElement, tostring
 
-from app.models import TTSProvider, TTSRequest, TTSResult
+from app.models import TTSProvider, TTSRequest, TTSResult, canonical_pronunciation_digest
 from app.tts.errors import (
     TTSAuthError,
     TTSInvalidRequestError,
@@ -49,6 +49,14 @@ def tts_cache_key(request: TTSRequest, adapter_version: str = ADAPTER_VERSION) -
         "output_format": request.output_format.lower(),
         "provider_options": dict(request.provider_options),
     }
+    pronunciation_digest = canonical_pronunciation_digest(
+        request.pronunciation_overrides, request.pronunciation_transform_version
+    )
+    # Keep requests without active overrides byte-for-byte compatible with the
+    # existing cache key payload. Active pronunciation edits are part of audio
+    # identity and must not reuse audio synthesized with another reading.
+    if pronunciation_digest is not None:
+        payload["pronunciation_digest"] = pronunciation_digest
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -132,7 +140,16 @@ def build_azure_ssml(request: TTSRequest) -> str:
     root = Element("speak", {"version": "1.0", "xml:lang": "zh-TW"})
     voice = SubElement(root, "voice", {"name": request.voice_id})
     prosody = SubElement(voice, "prosody", {"rate": f"{rate_percent:+d}%", "pitch": f"{pitch_hz:+d}Hz"})
-    prosody.text = request.text
+    active = sorted(
+        (item for item in request.pronunciation_overrides if item.active),
+        key=lambda item: (item.start, item.end),
+    )
+    prosody.text = request.text[: active[0].start] if active else request.text
+    for index, item in enumerate(active):
+        phoneme = SubElement(prosody, "phoneme", {"alphabet": "sapi", "ph": item.reading_bopomofo})
+        phoneme.text = item.matched_text
+        following_start = active[index + 1].start if index + 1 < len(active) else len(request.text)
+        phoneme.tail = request.text[item.end : following_start]
     return tostring(root, encoding="unicode", short_empty_elements=True)
 
 

@@ -3,10 +3,16 @@ import json
 import pytest
 
 from app.imports.text_source import segment_text
-from app.core.pipeline import JobStore
+from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
 from app.models import (
     JobRequest,
     JobState,
+    PronunciationAnalysisResult,
+    PronunciationCandidate,
+    PronunciationCandidateState,
+    PronunciationChunkRecord,
+    PronunciationChunkState,
+    PronunciationOverride,
     ProcessingMode,
     SegmentState,
     SourceType,
@@ -71,10 +77,44 @@ def test_cache_key_changes_for_voice_and_text_hash_and_identity_is_hash_only(tmp
     first = store.segment_cache_key(manifest.job_id, 0, voice_id="voice-a", rate=0.9)
     changed_voice = store.segment_cache_key(manifest.job_id, 0, voice_id="voice-b", rate=0.9)
     assert first != changed_voice
+    no_pronunciation = store.segment_cache_key(
+        manifest.job_id, 0, voice_id="voice-a", rate=0.9, pronunciation_digest=None
+    )
+    same_pronunciation = store.segment_cache_key(
+        manifest.job_id, 0, voice_id="voice-a", rate=0.9, pronunciation_digest=None
+    )
+    changed_pronunciation = store.segment_cache_key(
+        manifest.job_id, 0, voice_id="voice-a", rate=0.9, pronunciation_digest="a" * 64
+    )
+    assert no_pronunciation == same_pronunciation
+    assert no_pronunciation != changed_pronunciation
     identity = store.record_story_identity(manifest.job_id, "標題", "摘要")
     assert len(identity.title_sha256) == len(identity.summary_sha256) == 64
     assert store.story_identity(manifest.job_id) == identity
     assert "摘要" not in (store.job_dir(manifest.job_id) / "story-identity.json").read_text()
+
+
+def test_confirmed_pronunciation_changes_only_its_segment_cache_key(tmp_path):
+    """A persisted override changes its segment identity without affecting neighbors."""
+    store = JobStore(tmp_path / "jobs", segment_chars=2, reserve_bytes=0)
+    manifest = store.create_job(imported_request("甲行乙丙"))
+    before = tuple(
+        store.segment_cache_key(manifest.job_id, index, voice_id="voice-a", rate=0.9)
+        for index in range(len(manifest.segments))
+    )
+    _text, digest = store.pronunciation_snapshot(manifest.job_id)
+    store.save_pronunciation_override(
+        manifest.job_id,
+        PronunciationOverride(1, 2, "行", "ㄏㄤˊ", digest),
+    )
+    after = tuple(
+        store.segment_cache_key(manifest.job_id, index, voice_id="voice-a", rate=0.9)
+        for index in range(len(manifest.segments))
+    )
+
+    assert len(before) == 2
+    assert after[0] != before[0]
+    assert after[1] == before[1]
 
 
 def test_manifest_source_hash_mismatch_fails_restore(tmp_path):
@@ -179,3 +219,84 @@ def test_recovery_normalizes_cancel_requested_and_keeps_valid_done_checkpoint(tm
     resumed = store.transition(manifest.job_id, JobState.SEGMENTING)
     assert resumed.state is JobState.SEGMENTING
     assert resumed.segments[0].state is SegmentState.DONE
+
+
+def test_pronunciation_snapshot_and_segment_ranges_use_codepoints(tmp_path):
+    source = "😀銀行行員長大"
+    store = JobStore(tmp_path / "jobs", segment_chars=4, reserve_bytes=0)
+    manifest = store.create_job(imported_request(source))
+    snapshot, digest = store.pronunciation_snapshot(manifest.job_id)
+    ranges = store.segment_ranges(manifest.job_id)
+    assert snapshot == source
+    assert digest == manifest.source_text_sha256
+    assert "".join(item.text for item in ranges) == source
+    assert [(item.start, item.end) for item in ranges][0] == (0, 4)
+    assert all(snapshot[item.start:item.end] == item.text for item in ranges)
+
+
+def test_pronunciation_chunker_covers_long_unicode_text_without_limit():
+    source = ("😀多音字，" * 25002)[:100_007]
+    chunks = make_pronunciation_analysis_chunks(source, chunk_chars=2048, overlap_chars=128)
+    assert chunks[0].context_start == 0
+    assert chunks[-1].core_end == len(source)
+    assert all(item.text == source[item.context_start:item.context_end] for item in chunks)
+    assert "".join(source[item.core_start:item.core_end] for item in chunks) == source
+    assert all(left.core_end == right.core_start for left, right in zip(chunks, chunks[1:]))
+
+
+def test_analysis_persistence_preserves_overrides_and_rejects_stale_results(tmp_path):
+    store = JobStore(tmp_path / "jobs", reserve_bytes=0)
+    manifest = store.create_job(imported_request("銀行行員"))
+    source, digest = store.pronunciation_snapshot(manifest.job_id)
+    override = PronunciationOverride(0, 2, "銀行", "ㄧㄣˊ ㄏㄤˊ", digest)
+    store.save_pronunciation_override(manifest.job_id, override)
+    candidate = PronunciationCandidate(
+        quote="銀行",
+        target_character="行",
+        reading_bopomofo="ㄏㄤˊ",
+        reason="bank usage",
+        chunk_id="chunk-00000",
+        source_text_sha256=digest,
+        start=1,
+        end=2,
+        state=PronunciationCandidateState.LOCATABLE,
+    )
+    chunk = PronunciationChunkRecord("chunk-00000", 0, len(source), PronunciationChunkState.COMPLETED)
+    result = PronunciationAnalysisResult(digest, (candidate,), (chunk,))
+    saved = store.save_pronunciation_analysis(manifest.job_id, result)
+    assert saved.pronunciation_overrides == (override,)
+    assert saved.pronunciation_candidates == (candidate,)
+    with pytest.raises(ValueError, match="stale"):
+        store.save_pronunciation_analysis(
+            manifest.job_id,
+            PronunciationAnalysisResult("b" * 64),
+        )
+
+
+def test_override_conflicts_require_explicit_replacement_and_removal_is_reversible(tmp_path):
+    store = JobStore(tmp_path / "jobs", reserve_bytes=0)
+    manifest = store.create_job(imported_request("銀行行員"))
+    _source, digest = store.pronunciation_snapshot(manifest.job_id)
+    original = PronunciationOverride(1, 2, "行", "ㄏㄤˊ", digest)
+    changed = PronunciationOverride(1, 2, "行", "ㄒㄧㄥˊ", digest)
+    store.save_pronunciation_override(manifest.job_id, original)
+    with pytest.raises(ValueError, match="different pronunciation"):
+        store.save_pronunciation_override(manifest.job_id, changed)
+    replaced = store.save_pronunciation_override(manifest.job_id, changed, replace_existing=True)
+    assert [item.active for item in replaced.pronunciation_overrides] == [False, True]
+    removed = store.remove_pronunciation_override(manifest.job_id, 1, 2)
+    assert not any(item.active for item in removed.pronunciation_overrides)
+
+
+def test_editing_saved_draft_marks_snapshot_bound_overrides_inactive(tmp_path):
+    store = JobStore(tmp_path / "jobs", segment_chars=100, reserve_bytes=0)
+    manifest = store.create_job(JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic"))
+    original = StoryResult("Title", "zh-TW", (StorySegment(0, "銀行旁邊有長椅。"),))
+    saved = store.save_generated_story(manifest.job_id, original)
+    override = PronunciationOverride(0, 2, "銀行", "ㄧㄣˊ ㄏㄤˊ", saved.source_text_sha256)
+    store.save_pronunciation_override(manifest.job_id, override)
+    edited = StoryResult("Title", "zh-TW", (StorySegment(0, "銀行旁邊有新椅子。"),))
+    changed = store.save_edited_draft(manifest.job_id, edited)
+    assert changed.source_text_sha256 != saved.source_text_sha256
+    assert len(changed.pronunciation_overrides) == 1
+    assert changed.pronunciation_overrides[0].active is False

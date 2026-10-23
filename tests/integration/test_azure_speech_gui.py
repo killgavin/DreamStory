@@ -109,6 +109,8 @@ def test_gui_azure_uses_configured_environment_key_without_persisting_it(
         assert calls[0][0] == "POST"
         assert calls[0][1] == "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1"
         assert calls[0][2]["Ocp-Apim-Subscription-Key"] == sentinel
+        manifest = runner.jobs.load(window._active_job_id)
+        assert manifest.tts_region == "eastus"
         stored_bytes = b"".join(
             path.read_bytes()
             for root_path in (paths.local_root, paths.default_output_dir)

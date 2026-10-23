@@ -53,3 +53,10 @@
 - `POST /chat/completions` 僅由「生成故事文字」明確觸發。其結果保存為 `DRAFT_READY` 工作的可編輯 manifest 草稿；TTS 使用使用者保存的編輯稿，恢復工作時不重呼叫 LLM。
 - LLM Key 從 `llm.api_key_env_var` 指定的環境變數讀取；設定檔僅保存該環境變數名稱。不得再查詢或回退至 Windows Credential Manager。預設名稱為 `LLMSHARE_API_KEY`。
 - 每次遠端請求均保留目前逐次授權與 NT$0 閘門；測試與自動化流程僅用 stub，不呼叫真實服務。
+
+## 發音分析請求（2026-10-22）
+
+- 發音分析使用版控 prompt `pronunciation_review_v1.txt`，提交一個帶有 context 與 core 範圍的文字區塊；回應只接受嚴格 schema 的原文引用、目標中文字、建議注音與理由，不接受模型 offset。
+- 服務端只在 core 內唯一找到引用及目標字時建立可定位候選；零筆或多筆對應須保留為人工定位候選。分析文字不改寫，也不開始 TTS。
+- 每個區塊 POST 前由 UI 重新取得一次性授權，明示主機、用途與區塊序號；HTTP 重試最多 2 次，等待 2 秒及 5 秒，且每次 POST 前重驗目標主機、NT$0 條件與取消狀態。拒絕、取消或失敗後不自動送出下一區塊。
+- 區塊狀態及部分候選綁定原文 SHA-256 保存；所有自動化仍使用本機 HTTP stub/Fake，不呼叫真實服務。

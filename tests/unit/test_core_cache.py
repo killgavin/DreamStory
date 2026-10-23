@@ -53,6 +53,15 @@ def test_voice_change_reuses_story_but_misses_tts_then_hits_for_same_voice(tmp_p
     tts_one = cache.tts_key("same generated segment", voice_id="voice-one", rate=0.9)
     tts_two = cache.tts_key("same generated segment", voice_id="voice-two", rate=0.9)
     assert tts_one != tts_two
+    legacy_key = cache.tts_key("same generated segment", voice_id="voice-one", rate=0.9)
+    no_override_key = cache.tts_key(
+        "same generated segment", voice_id="voice-one", rate=0.9, pronunciation_digest=None
+    )
+    changed_pronunciation_key = cache.tts_key(
+        "same generated segment", voice_id="voice-one", rate=0.9, pronunciation_digest="a" * 64
+    )
+    assert legacy_key == no_override_key
+    assert legacy_key != changed_pronunciation_key
 
     calls = []
 

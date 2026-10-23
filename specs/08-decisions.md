@@ -30,3 +30,11 @@
 - 時長候選預設 10、15、20，允許使用者設定正整數清單；聲線候選預設 `zh-TW-HsiaoChenNeural`，可由 Azure `zh-TW` 清單取得或手動新增。
 - 模型清單載入與 LLM 連線測試均僅操作 `/models`；新故事生成仍遵守逐次遠端授權與 NT$0 政策。
 - 單筆工作刪除必須經確認，只刪工作資料夾及 manifest 指定輸出檔，保留共享快取；歷史工作與輸出資料夾操作分開。
+
+## 發音覆寫決策（2026-10-22）
+
+- 首輪候選由既有 OpenAI-compatible LLM 提供，不新增字典依賴；候選只供人工確認。模型不提供可信 offset，服務端只在核心文字區間內唯一比對引用與目標字後保存位置。
+- Job manifest schema v2 使用 source-text SHA-256 及 Python code-point `[start, end)`；v1 工作載入時補空發音欄位，不作批次遷移。
+- TTS 只使用明確確認的注音覆寫。Azure 使用 SAPI 注音 phoneme；provider、segment 與 cross-job cache 共用有效覆寫 digest 及 transform version。
+- 長篇分析採有 context/core 邊界的專用 chunk；每個區塊與每次重試均重驗一次性主機與 NT$0 授權，拒絕或取消後不送下一區塊。
+- 完成工作校正以獨立 parent/child job 保存；只重合成受影響片段，若來源 WAV 不足以安全重用則先確認完整範圍。真實 API 與聽感驗收仍須另外明確核准。

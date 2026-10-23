@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, is_dataclass
+import hashlib
+import json
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
+import re
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+PRONUNCIATION_TRANSFORM_VERSION = "1"
 DEFAULT_VOICE_ID = "zh-TW-HsiaoChenNeural"
 
 
@@ -265,6 +269,247 @@ class StoryResult:
         )
 
 
+
+class PronunciationCandidateState(StrEnum):
+    LOCATABLE = "locatable"
+    NEEDS_MANUAL_LOCATION = "needs_manual_location"
+    IGNORED = "ignored"
+    ADOPTED = "adopted"
+
+
+class PronunciationOverrideSource(StrEnum):
+    MANUAL = "manual"
+    ADOPTED_CANDIDATE = "adopted_candidate"
+
+
+class PronunciationChunkState(StrEnum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+_BOPOMOFO_RE = re.compile(r"^[\u3105-\u3129\u02ca\u02c7\u02cb\u02d9]+(?:\s+[\u3105-\u3129\u02ca\u02c7\u02cb\u02d9]+)*$")
+_HAN_WORD_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f]+$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_sha256(value: str, field_name: str) -> None:
+    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+        raise ContractError(f"{field_name} must be a lowercase SHA-256 digest")
+
+
+@dataclass(frozen=True)
+class PronunciationOverride:
+    """One user-confirmed reading bound to an exact Unicode code-point range."""
+
+    start: int
+    end: int
+    matched_text: str
+    reading_bopomofo: str
+    source_text_sha256: str
+    source: PronunciationOverrideSource = PronunciationOverrideSource.MANUAL
+    active: bool = True
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.start, bool) or not isinstance(self.start, int)
+            or isinstance(self.end, bool) or not isinstance(self.end, int)
+            or self.start < 0 or self.end <= self.start
+        ):
+            raise ContractError("pronunciation override range must be a nonempty half-open range")
+        if not isinstance(self.matched_text, str) or len(self.matched_text) != self.end - self.start:
+            raise ContractError("pronunciation override text must match its code-point range")
+        if _HAN_WORD_RE.fullmatch(self.matched_text) is None:
+            raise ContractError("pronunciation override text must contain only Chinese characters")
+        if not isinstance(self.reading_bopomofo, str) or _BOPOMOFO_RE.fullmatch(self.reading_bopomofo) is None:
+            raise ContractError("reading_bopomofo must contain only Taiwan Bopomofo symbols")
+        _validate_sha256(self.source_text_sha256, "source_text_sha256")
+        try:
+            object.__setattr__(self, "source", PronunciationOverrideSource(self.source))
+        except ValueError as exc:
+            raise ContractError("unsupported pronunciation override source") from exc
+        if not isinstance(self.active, bool):
+            raise ContractError("pronunciation override active flag must be boolean")
+
+
+@dataclass(frozen=True)
+class PronunciationCandidate:
+    """Untrusted model suggestion plus a server-verified optional source position."""
+
+    quote: str
+    target_character: str
+    reading_bopomofo: str
+    reason: str
+    chunk_id: str
+    source_text_sha256: str
+    start: int | None = None
+    end: int | None = None
+    state: PronunciationCandidateState = PronunciationCandidateState.NEEDS_MANUAL_LOCATION
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.quote, str) or not self.quote.strip():
+            raise ContractError("pronunciation candidate quote is required")
+        if not isinstance(self.target_character, str) or len(self.target_character) != 1 or _HAN_WORD_RE.fullmatch(self.target_character) is None:
+            raise ContractError("pronunciation candidate target must be one Chinese character")
+        if not isinstance(self.reading_bopomofo, str) or _BOPOMOFO_RE.fullmatch(self.reading_bopomofo) is None:
+            raise ContractError("reading_bopomofo must contain only Taiwan Bopomofo symbols")
+        if not isinstance(self.reason, str) or not self.reason.strip() or not self.chunk_id:
+            raise ContractError("pronunciation candidate reason and chunk_id are required")
+        _validate_sha256(self.source_text_sha256, "source_text_sha256")
+        try:
+            state = PronunciationCandidateState(self.state)
+        except ValueError as exc:
+            raise ContractError("unsupported pronunciation candidate state") from exc
+        object.__setattr__(self, "state", state)
+        if (self.start is None) != (self.end is None):
+            raise ContractError("candidate start and end must be specified together")
+        if self.start is not None:
+            if (
+                isinstance(self.start, bool) or not isinstance(self.start, int)
+                or isinstance(self.end, bool) or not isinstance(self.end, int)
+                or self.start < 0 or self.end != self.start + 1
+            ):
+                raise ContractError("located candidate range must identify one code point")
+            if state is PronunciationCandidateState.NEEDS_MANUAL_LOCATION:
+                raise ContractError("located candidate cannot require manual location")
+        elif state in {PronunciationCandidateState.LOCATABLE, PronunciationCandidateState.ADOPTED}:
+            raise ContractError("locatable candidate requires a verified source range")
+
+
+@dataclass(frozen=True)
+class PronunciationAnalysisChunk:
+    """A context slice with an unambiguous core range, all in code-point offsets."""
+
+    chunk_id: str
+    text: str
+    context_start: int
+    context_end: int
+    core_start: int
+    core_end: int
+
+    def __post_init__(self) -> None:
+        if not self.chunk_id or not isinstance(self.text, str) or not self.text:
+            raise ContractError("analysis chunk id and text are required")
+        if min(self.context_start, self.core_start) < 0 or self.context_end <= self.context_start:
+            raise ContractError("analysis chunk ranges must be nonempty and nonnegative")
+        if self.context_end - self.context_start != len(self.text):
+            raise ContractError("analysis context range must match text code-point length")
+        if not self.context_start <= self.core_start < self.core_end <= self.context_end:
+            raise ContractError("analysis core range must be inside its context range")
+
+
+@dataclass(frozen=True)
+class PronunciationChunkRecord:
+    """Persisted completion state for one pronunciation-analysis core range."""
+
+    chunk_id: str
+    core_start: int
+    core_end: int
+    state: PronunciationChunkState = PronunciationChunkState.PENDING
+    error_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.chunk_id or self.core_start < 0 or self.core_end <= self.core_start:
+            raise ContractError("analysis chunk record requires a valid core range")
+        try:
+            object.__setattr__(self, "state", PronunciationChunkState(self.state))
+        except ValueError as exc:
+            raise ContractError("unsupported pronunciation chunk state") from exc
+
+
+def canonical_pronunciation_digest(
+    overrides: tuple[PronunciationOverride, ...] | list[PronunciationOverride],
+    transform_version: str = PRONUNCIATION_TRANSFORM_VERSION,
+) -> str | None:
+    """Hash effective local overrides identically for provider and cache keys."""
+    active = sorted(
+        (item for item in overrides if item.active),
+        key=lambda item: (item.start, item.end, item.reading_bopomofo),
+    )
+    if not active:
+        return None
+    if not transform_version or not transform_version.strip():
+        raise ContractError("pronunciation transform version is required")
+    payload = {
+        "transform_version": transform_version,
+        "overrides": [
+            {
+                "start": item.start,
+                "end": item.end,
+                "matched_text": item.matched_text,
+                "reading_bopomofo": item.reading_bopomofo,
+            }
+            for item in active
+        ],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class PronunciationAnalysisResult:
+    """Combined analysis output, including partial chunk outcomes and candidate hints."""
+
+    source_text_sha256: str
+    candidates: tuple[PronunciationCandidate, ...] = ()
+    chunks: tuple[PronunciationChunkRecord, ...] = ()
+    partial: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_sha256(self.source_text_sha256, "source_text_sha256")
+        candidates = tuple(self.candidates)
+        chunks = tuple(self.chunks)
+        if any(item.source_text_sha256 != self.source_text_sha256 for item in candidates):
+            raise ContractError("candidate snapshot hash does not match analysis result")
+        if not isinstance(self.partial, bool):
+            raise ContractError("analysis partial flag must be boolean")
+        object.__setattr__(self, "candidates", candidates)
+        object.__setattr__(self, "chunks", chunks)
+
+
+@dataclass(frozen=True)
+class PronunciationRevisionPlan:
+    """Side-effect-free preview of the audio work required for a pronunciation revision."""
+
+    parent_job_id: str
+    revision_number: int
+    total_segments: int
+    reused_segment_indices: tuple[int, ...]
+    regenerate_segment_indices: tuple[int, ...]
+    requires_full_regeneration: bool
+    requires_resegmentation: bool = False
+    reason: str | None = None
+    estimated_azure_calls: int = 0
+    estimated_cost_ntd: float | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            UUID(self.parent_job_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ContractError("revision plan parent_job_id must be a UUID") from exc
+        if self.revision_number < 1 or self.total_segments < 0 or self.estimated_azure_calls < 0:
+            raise ContractError("revision plan counts are invalid")
+        reused = tuple(self.reused_segment_indices)
+        regenerate = tuple(self.regenerate_segment_indices)
+        if any(index < 0 or index >= self.total_segments for index in reused + regenerate):
+            raise ContractError("revision plan segment index is out of range")
+        if set(reused).intersection(regenerate):
+            raise ContractError("revision plan cannot reuse and regenerate the same segment")
+        if set(reused).union(regenerate) != set(range(self.total_segments)):
+            raise ContractError("revision plan must account for every segment")
+        if self.requires_full_regeneration and (reused or len(regenerate) != self.total_segments):
+            raise ContractError("full regeneration plan must regenerate every segment")
+        if not isinstance(self.requires_full_regeneration, bool) or not isinstance(self.requires_resegmentation, bool):
+            raise ContractError("revision regeneration flags must be boolean")
+        if self.requires_resegmentation and not self.requires_full_regeneration:
+            raise ContractError("resegmentation requires a full regeneration")
+        if self.estimated_cost_ntd is not None and self.estimated_cost_ntd < 0:
+            raise ContractError("estimated cost cannot be negative")
+        object.__setattr__(self, "reused_segment_indices", reused)
+        object.__setattr__(self, "regenerate_segment_indices", regenerate)
+
+
 @dataclass(frozen=True)
 class TTSRequest:
     text: str
@@ -274,6 +519,8 @@ class TTSRequest:
     output_format: str = "wav"
     provider: TTSProvider = TTSProvider.MOCK
     provider_options: Mapping[str, Any] = field(default_factory=dict)
+    pronunciation_overrides: tuple[PronunciationOverride, ...] = ()
+    pronunciation_transform_version: str = "1"
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or not self.text:
@@ -288,6 +535,18 @@ class TTSRequest:
             raise ContractError("rate must be between 0.80 and 1.00")
         if self.output_format.lower() not in {"wav", "mp3"}:
             raise ContractError("TTS output_format must be wav or mp3")
+        if not self.pronunciation_transform_version.strip():
+            raise ContractError("pronunciation_transform_version is required")
+        overrides = tuple(self.pronunciation_overrides)
+        if any(not isinstance(item, PronunciationOverride) for item in overrides):
+            raise ContractError("TTS pronunciation overrides must use the shared contract")
+        active = sorted((item for item in overrides if item.active), key=lambda item: (item.start, item.end))
+        for item in active:
+            if item.end > len(self.text) or self.text[item.start:item.end] != item.matched_text:
+                raise ContractError("TTS pronunciation override does not match request text")
+        if any(left.end > right.start for left, right in zip(active, active[1:])):
+            raise ContractError("TTS pronunciation overrides cannot overlap")
+        object.__setattr__(self, "pronunciation_overrides", overrides)
 
 
 @dataclass(frozen=True)
@@ -340,6 +599,14 @@ class JobManifest:
     duration_sec: float | None = None
     error_code: str | None = None
     schema_version: int = SCHEMA_VERSION
+    source_text_sha256: str | None = None
+    pronunciation_candidates: tuple[PronunciationCandidate, ...] = ()
+    pronunciation_overrides: tuple[PronunciationOverride, ...] = ()
+    pronunciation_chunks: tuple[PronunciationChunkRecord, ...] = ()
+    parent_job_id: str | None = None
+    revision_number: int = 0
+    tts_provider: str | None = None
+    tts_region: str | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -349,10 +616,45 @@ class JobManifest:
             raise ContractError("job_id or state is invalid") from exc
         if self.schema_version != SCHEMA_VERSION:
             raise ContractError("unsupported manifest schema_version")
+        if self.source_text_sha256 is not None:
+            _validate_sha256(self.source_text_sha256, "source_text_sha256")
+        if self.parent_job_id is not None:
+            try:
+                UUID(self.parent_job_id)
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ContractError("parent_job_id must be a UUID") from exc
+            if self.parent_job_id == self.job_id:
+                raise ContractError("a job cannot be its own parent")
+        if isinstance(self.revision_number, bool) or not isinstance(self.revision_number, int) or self.revision_number < 0:
+            raise ContractError("revision_number must be nonnegative")
+        if self.tts_provider is not None:
+            try:
+                object.__setattr__(self, "tts_provider", TTSProvider(self.tts_provider).value)
+            except ValueError as exc:
+                raise ContractError("unsupported manifest TTS provider") from exc
+        if self.tts_region is not None and (not isinstance(self.tts_region, str) or not self.tts_region.strip()):
+            raise ContractError("manifest TTS region must be a nonempty string when provided")
         if self.created_at.tzinfo is None or self.updated_at.tzinfo is None:
             raise ContractError("manifest timestamps must be timezone-aware")
         records = tuple(self.segments)
         object.__setattr__(self, "segments", records)
+        candidates = tuple(self.pronunciation_candidates)
+        overrides = tuple(self.pronunciation_overrides)
+        chunks = tuple(self.pronunciation_chunks)
+        if any(not isinstance(item, PronunciationCandidate) for item in candidates):
+            raise ContractError("manifest pronunciation candidates are invalid")
+        if any(not isinstance(item, PronunciationOverride) for item in overrides):
+            raise ContractError("manifest pronunciation overrides are invalid")
+        if any(not isinstance(item, PronunciationChunkRecord) for item in chunks):
+            raise ContractError("manifest pronunciation chunk records are invalid")
+        if self.source_text_sha256 and any(item.source_text_sha256 != self.source_text_sha256 for item in overrides if item.active):
+            raise ContractError("active pronunciation override belongs to a different text snapshot")
+        active_overrides = sorted((item for item in overrides if item.active), key=lambda item: (item.start, item.end))
+        if any(left.end > right.start for left, right in zip(active_overrides, active_overrides[1:])):
+            raise ContractError("active pronunciation overrides cannot overlap")
+        object.__setattr__(self, "pronunciation_candidates", candidates)
+        object.__setattr__(self, "pronunciation_overrides", overrides)
+        object.__setattr__(self, "pronunciation_chunks", chunks)
         if [item.index for item in records] != list(range(len(records))):
             raise ContractError("manifest segment indexes must be contiguous")
         if self.duration_sec is not None and self.duration_sec <= 0:
@@ -372,10 +674,21 @@ class JobManifest:
             "output_path": self.output_path,
             "duration_sec": self.duration_sec,
             "error_code": self.error_code,
+            "source_text_sha256": self.source_text_sha256,
+            "pronunciation_candidates": to_primitive(self.pronunciation_candidates),
+            "pronunciation_overrides": to_primitive(self.pronunciation_overrides),
+            "pronunciation_chunks": to_primitive(self.pronunciation_chunks),
+            "parent_job_id": self.parent_job_id,
+            "revision_number": self.revision_number,
+            "tts_provider": self.tts_provider,
+            "tts_region": self.tts_region,
         }
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> JobManifest:
+        input_version = value.get("schema_version", 1)
+        if input_version not in (1, 2):
+            raise ContractError("unsupported manifest schema_version")
         story_value = value.get("story")
         return cls(
             job_id=value["job_id"],
@@ -389,7 +702,15 @@ class JobManifest:
             output_path=value.get("output_path"),
             duration_sec=value.get("duration_sec"),
             error_code=value.get("error_code"),
-            schema_version=value.get("schema_version", SCHEMA_VERSION),
+            schema_version=SCHEMA_VERSION,
+            source_text_sha256=value.get("source_text_sha256"),
+            pronunciation_candidates=tuple(PronunciationCandidate(**item) for item in value.get("pronunciation_candidates", ())),
+            pronunciation_overrides=tuple(PronunciationOverride(**item) for item in value.get("pronunciation_overrides", ())),
+            pronunciation_chunks=tuple(PronunciationChunkRecord(**item) for item in value.get("pronunciation_chunks", ())),
+            parent_job_id=value.get("parent_job_id"),
+            revision_number=value.get("revision_number", 0),
+            tts_provider=value.get("tts_provider"),
+            tts_region=value.get("tts_region"),
         )
 
 

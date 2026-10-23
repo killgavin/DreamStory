@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import queue
-import random
 import socket
 import threading
 import time
@@ -19,7 +18,13 @@ from typing import Callable, Protocol
 from uuid import uuid4
 
 from app.config.settings import LLMSettings
-from app.models import StoryRequest, StoryResult
+from app.models import (
+    PronunciationAnalysisChunk,
+    PronunciationCandidate,
+    PronunciationCandidateState,
+    StoryRequest,
+    StoryResult,
+)
 from app.security.llm_credentials import LLMCredentialResolver
 from app.story.validation import StoryQualityError, StoryValidationError, StoryValidator, story_generation_prompt
 
@@ -116,7 +121,7 @@ class OpenAICompatibleAdapter:
         settings: LLMSettings,
         *,
         sleep: Callable[[float], None] = time.sleep,
-        random_value: Callable[[], float] = random.random,
+        random_value: Callable[[], float] | None = None,
         opener: urllib.request.OpenerDirector | None = None,
         temperature: float = 0.7,
         credential_resolver: LLMCredentialResolver | None = None,
@@ -181,13 +186,83 @@ class OpenAICompatibleAdapter:
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "polish response was invalid") from None
 
+    def analyze_pronunciation_chunk(
+        self,
+        chunk: PronunciationAnalysisChunk,
+        source_text_sha256: str,
+        *,
+        authorization: RemoteAuthorization,
+        cancel_event: object | None = None,
+    ) -> tuple[PronunciationCandidate, ...]:
+        """Ask the model for readings, then locate each suggestion against source text."""
+        if not isinstance(chunk, PronunciationAnalysisChunk):
+            raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "analysis chunk is invalid")
+        if not isinstance(source_text_sha256, str) or len(source_text_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in source_text_sha256
+        ):
+            raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "source text hash is invalid")
+        self._require_authorization(authorization)
+        self._check_cancelled(cancel_event)
+        api_key = self._read_key()
+        from app.story.prompts import load_prompt
+
+        user_payload = {
+            "chunk_id": chunk.chunk_id,
+            "text": chunk.text,
+            "core_start_in_context": chunk.core_start - chunk.context_start,
+            "core_end_in_context": chunk.core_end - chunk.context_start,
+        }
+        body = json.dumps({
+            "model": self.settings.model,
+            "messages": [
+                {"role": "system", "content": load_prompt("pronunciation_review_v1.txt")},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+            "temperature": min(self.temperature, 0.2),
+        }, ensure_ascii=False).encode("utf-8")
+        content = self._complete(body, api_key, authorization=authorization, cancel_event=cancel_event)
+        try:
+            value = json.loads(content)
+            if not isinstance(value, dict) or set(value) != {"candidates"} or not isinstance(value["candidates"], list):
+                raise ValueError("invalid response shape")
+            candidates = []
+            core_start = chunk.core_start - chunk.context_start
+            core_end = chunk.core_end - chunk.context_start
+            core = chunk.text[core_start:core_end]
+            for item in value["candidates"]:
+                if not isinstance(item, dict) or set(item) != {"quote", "target_character", "reading_bopomofo", "reason"}:
+                    raise ValueError("invalid candidate shape")
+                quote = item["quote"]
+                target = item["target_character"]
+                reading = item["reading_bopomofo"]
+                reason = item["reason"]
+                if not all(isinstance(field, str) for field in (quote, target, reading, reason)):
+                    raise ValueError("candidate fields must be strings")
+                quote_at = core.find(quote)
+                quote_unique = bool(quote) and quote_at >= 0 and core.find(quote, quote_at + 1) < 0
+                target_at = quote.find(target) if quote_unique and len(target) == 1 else -1
+                target_unique = target_at >= 0 and quote.find(target, target_at + 1) < 0
+                if quote_unique and target_unique:
+                    offset = chunk.context_start + core_start + quote_at + target_at
+                    candidates.append(PronunciationCandidate(
+                        quote, target, reading, reason, chunk.chunk_id, source_text_sha256,
+                        start=offset, end=offset + 1, state=PronunciationCandidateState.LOCATABLE,
+                    ))
+                else:
+                    candidates.append(PronunciationCandidate(
+                        quote, target, reading, reason, chunk.chunk_id, source_text_sha256,
+                    ))
+            return tuple(candidates)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "pronunciation response was invalid") from None
+
     def _complete(self, body: bytes, api_key: str, *, authorization: RemoteAuthorization | None = None,
                   cancel_event: object | None = None) -> str:
         """Perform bounded retries for one completion request."""
         last_error: LLMError | None = None
         self.last_usage = None
         self.last_request_id = str(uuid4())
-        for attempt in range(4):
+        for attempt in range(3):
             try:
                 if authorization is not None:
                     self._require_authorization(authorization)
@@ -196,23 +271,23 @@ class OpenAICompatibleAdapter:
                 self.last_usage = _extract_usage(raw)
                 return _extract_content(raw)
             except _HTTPFailure as failure:
-                mapped, retry_after, retryable = _classify_http_failure(failure)
-                if not retryable or attempt == 3:
+                mapped, _retry_after_value, retryable = _classify_http_failure(failure)
+                if not retryable or attempt == 2:
                     raise mapped from None
-                delay = retry_after if retry_after is not None else min(2 ** attempt, 8) + self._random()
-                self._sleep(max(0.0, delay))
+                # Keep the contract's bounded 2s/5s backoff independent of provider headers.
+                self._sleep(2.0 if attempt == 0 else 5.0)
                 last_error = mapped
             except TimeoutError:
                 last_error = LLMError(LLMErrorCode.TIMEOUT, "LLM request timed out")
-                if attempt == 3:
+                if attempt == 2:
                     raise last_error from None
-                self._sleep(min(2 ** attempt, 8) + self._random())
+                self._sleep(2.0 if attempt == 0 else 5.0)
             except (urllib.error.URLError, socket.timeout, OSError) as exc:
                 reason_type = type(exc.reason).__name__ if isinstance(exc, urllib.error.URLError) else type(exc).__name__
                 last_error = LLMError(LLMErrorCode.NETWORK_ERROR, f"LLM network request failed ({reason_type})")
-                if attempt == 3:
+                if attempt == 2:
                     raise last_error from None
-                self._sleep(min(2 ** attempt, 8) + self._random())
+                self._sleep(2.0 if attempt == 0 else 5.0)
         raise last_error or LLMError(LLMErrorCode.API_ERROR, "LLM request failed")
 
     @staticmethod

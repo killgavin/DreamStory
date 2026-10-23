@@ -30,6 +30,7 @@ def test_segment_state_machine_supports_retry_and_recovery():
 
 
 def test_draft_ready_waits_for_explicit_synthesis():
+    assert transition_job(JobState.CREATED, JobState.DRAFT_READY) is JobState.DRAFT_READY
     assert transition_job(JobState.VALIDATING, JobState.DRAFT_READY) is JobState.DRAFT_READY
     assert transition_job(JobState.DRAFT_READY, JobState.SEGMENTING) is JobState.SEGMENTING
     with pytest.raises(ValueError):
