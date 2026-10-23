@@ -26,7 +26,7 @@ Implementation: A–D 本機 Mock 已實作；M5 本機建置及 AT-15 EXE 啟�
 
 1. 使用 Python 3.12、Tkinter、`dataclasses` 與標準庫 JSON/檔案/執行緒元件；以明確驗證器檢查 LLM JSON，不在模型層同時混用 dataclass 與 Pydantic。
 2. OpenAI-compatible HTTP adapter 使用 Python 標準庫 `urllib`，便於控制 TLS、timeout、redirect 及日誌遮罩；只傳送規格必要欄位，不預設 `response_format`、`seed` 或 `max_tokens`。用本機 stub server 測契約。
-3. 金鑰透過 `keyring` 存 Windows Credential Manager；若 Windows backend 不可用則明確失敗，不回退到明文檔案。Key 不進設定、例外、日誌、快照或打包內容。
+3. 持久化憑證透過 `keyring` 存 Windows Credential Manager；LLM 執行期另優先讀取非空 `LLMSHARE_API_KEY`，再 fallback 到 Credential Manager，設定頁 LLM 欄位只供單次測試。Credential Manager 不可用時明確失敗，不回退到明文檔案。Key 不進設定、例外、日誌、快照或打包內容。
 4. A–D 的 TTS provider 是可注入的 Mock adapter；以標準庫 `wave` 產生可解碼、時間可控的 WAV。提供 Azure adapter/SSML 結構與單元測試，但 A–D 不送出 Azure 請求；不實作 edge-tts 或 Ollama 專用支援。
 5. FFmpeg/ffprobe 由 audio adapter 以 argv（不經 shell）呼叫，設定單次逾時；以暫存輸出、格式/時長驗證、同磁碟 `os.replace()` 完成原子輸出。先支援使用者指定/建置環境提供的二進位；onedir 隨附版要在確認來源與授權後才封裝。
 6. 採用 Gate #2 已核准的狀態流程：依 `specs/12-phased-delivery.md` 使用 `CREATED → GENERATING → VALIDATING → SEGMENTING → SYNTHESIZING → POSTPROCESSING → VERIFYING → COMPLETED`，另有 `FAILED`、`CANCEL_REQUESTED`、`CANCELLED`；取代 `specs/02-architecture.md` 的 `NEW → GENERATING → VALIDATING → SYNTHESIZING → PROCESSING → VERIFYING → COMPLETED` 圖。segment 使用 `pending|running|done|failed`。manifest 版本化，舊/損毀資料不得假定可復用。
@@ -116,7 +116,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 - Mock TTS 使用可控 sample WAV；測試 voice_id/rate 傳遞與每段 90 秒 timeout。FFmpeg 測試須確認可解碼、單聲道/44.1 kHz/128 kbps、loudnorm 目標 -19 LUFS/峰值不高於 -2 dBTP、4 秒尾端 fade（不截字）、靜音超過 8 秒只警告不刪停頓、ffprobe 時長與中文字/空白路徑。AT-13 使用可控假時長，不當作真實語速證據。
 - GUI 測試確認耗時工作不在 Tk 主執行緒、UI event 僅由主執行緒消費、取消保留已完成片段、輸出資料夾及錯誤提示正確；對主題長度錯誤與 LLM invalid JSON/重試耗盡，主代理的 Tkinter 測試須斷言使用者可見且對應錯誤代碼的提示。
 - Story 測試驗證 1/100 字界線、時長預設 15 分鐘及 manifest 一致、voice/rate 設定傳遞；phase 次序及 20/40/25/15 時長佔比目標、2–4 角色 prompt/人工抽查清單、正體中文/TW 用語規則、敏感情節 reviewer 最多重生 2 次後停止。
-- GUI/本機功能測試驗證歷史清單與開啟輸出資料夾、Mock 可用時的 API 連線測試面板（Stub only）、成本估算顯示與 NT$0 政策（估價明確為 0 時確認、正值/未知時阻擋且無繼續按鈕）、匯入前使用權確認步驟、既有 MP3 離線重新播放；不得以確認按鈕突破上限或宣稱未知費用為零。
+- GUI/本機功能測試驗證歷史清單與開啟輸出資料夾、API 連線測試面板（本機 Stub 可測；遠端 HTTPS 只測 `/models`，逐次確認主機及已核實的 NT$0 費用/額度，取消或未知時零請求）、成本估算顯示與 NT$0 政策（估價明確為 0 時確認，正值/未知時阻擋且無繼續按鈕）、匯入前使用權確認步驟、既有 MP3 離線重新播放；不得以確認按鈕突破上限或宣稱未知費用為零。
 - Live contract/聲線測試只能由使用者另行操作與授權；Gate #2 不是該測試授權。不將 credentials 放 CI，不計入離線通過率。AT-14 要求三個聲線以相同 2 分鐘內容合成，保存試聽音檔、記錄實際時長/成本並由使用者聽感確認。
 - M5 build script 順序必須為檢查環境 → 安裝鎖定依賴 → 執行測試 → 建置 onedir → 驗證目錄/DLL/資源/啟動入口；任一步失敗即非通過。所有步驟直接在目前 Windows x64 開發環境執行；以 `DreamStory.exe --self-check` 驗證封裝，並啟動 GUI 至少 8 秒確認程序存活。無 Key Mock E2E、重啟恢復與含中文/空白路徑由本機測試套件及本機 GUI 驗收覆蓋。乾淨 Windows 部署驗證是正式發布前選用測試，未執行不得阻擋開發或宣稱為必備缺項。不得自行啟用 Sandbox、Hyper-V、WSL 或建立 VM。
 
@@ -137,7 +137,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 | FR-07 | M3 / Worker C | 可解碼、非空 MP3；ffprobe 顯示 mono/44.1 kHz/128 kbps；測量目標時長 ±15%；確認 loudnorm、4 秒 fade 及原檔不被失敗結果覆蓋。 |
 | FR-08 | M4 / 主代理 | UI integration 測試顯示進度/取消/錯誤/重試；工作期間 UI event 可處理，取消後狀態與已完成片段正確。 |
 | FR-09 (P1) | M2/M4 / Worker B + 主代理 | 歷史只列出 manifest 對應工作與正確狀態；輸出存在時開啟正確資料夾，不存在時顯示錯誤而不假稱成功；匯入流程需記錄使用者已確認適當使用權。 |
-| FR-10 | M1/M4 / Worker A + 主代理 | 無 Key 可完整執行 Mock；Key 儲存/清除不回顯、不入 JSON/log；連線測試對 Stub 可成功，Live 只可由使用者另行操作。 |
+| FR-10 | M1/M4 / Worker A + 主代理 | 無 Key 可完整執行 Mock；Key 儲存/清除不回顯、不入 JSON/log；連線測試對 Stub 可成功；遠端 HTTPS 僅在使用者明確操作並逐次確認已核實 NT$0 費用/額度後查詢 `/models`，不呼叫故事生成。 |
 | FR-11 (V1不做) | 排除 | 不建立背景自然聲控制項或播放混音；GUI測試斷言此開關未出現。 |
 
 #### 非功能需求（NFR）
@@ -165,7 +165,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 | AT-06 | M1/M2 / Worker A+B | 改 `prompt_version` 後故事 cache miss，舊版本產物仍可追溯。 |
 | AT-07 | M2/M3/M4 / Worker B+C+主代理 | 合成中取消進入 `CANCELLED`；完成片段保留、未完成不記 done。 |
 | AT-08 | M3/M5 / Worker C+主代理 | 中文及空格輸出路徑轉檔成功，MP3 可解碼。 |
-| AT-09 | M1/M4 / Worker A+主代理 | Key 存入 Credential Manager；設定檔、日誌、異常及測試快照均無 Key 明文。 |
+| AT-09 | M1/M4 / Worker A+主代理 | 明確儲存的 Key 存入 Credential Manager；測試欄位 Key 僅用於單次 `/models`、不讀寫 Credential Manager；設定檔、日誌、異常及測試快照均無 Key 明文。 |
 | AT-10 | M1 / Worker A | Stub 401 對應 AUTH_ERROR/AUTH_FAILED；呼叫一次，不重試。 |
 | AT-11 | M1 / Worker A | Stub 429：解析 Retry-After/供應商碼；Gate #2 已核准本計畫 HOW 定義「3 次重試」為初次請求後最多再試 3 次（最多 4 次總呼叫），以計數器斷言；辨識額度不足/未知限制後立即停止。來源措辭未明確區分重試與總呼叫數。 |
 | AT-12 | M2 / Worker B | 強制程序中斷後重啟，hash/檔案驗證通過片段不重做，失敗/缺少片段才補做。 |
@@ -185,6 +185,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 | LLM-06 | M1 / Worker A | remote 未明確啟用或成本/額度未知時，stub 收到 0 個請求。 |
 | LLM-07 | M1 / Worker A | `/models` stub 失敗後可手動輸入 model ID 並用 stub chat completion。 |
 | LLM-08 | M0/M1 / 主代理+Worker A | contract 測試只連 loopback stub；CI 網路隔離且不呼叫真實服務。 |
+| LLM-09 | M1/M4 / Worker A+主代理 | 連線測試欄位 Key 只供一次 `/models` 且不讀寫 Credential Manager；欄位空白才回退已儲存 Key。 |
 
 #### 既有故事匯入/長篇
 
@@ -225,7 +226,7 @@ Worker A/B/C 的測試合併後必須覆蓋每項 P0 驗收；每位 worker 需�
 | FR-06 分段重試/cache | Worker B + Worker C | `test_resume_failed_segment_only`：前兩段完成、第三段失敗後只補第三段；cache 參數變更只失效相依項。 |
 | FR-07 音訊合併/驗證 | Worker C | `test_audio_output_contract`：驗證可解碼、mono/44.1 kHz/128 kbps、時長、-19 LUFS/-2 dBTP、4 秒 fade；失敗不覆蓋既有檔。 |
 | FR-08 UI 進度/取消/失敗重試 | 主代理 | `test_gui_job_lifecycle`：UI 可回應，取消狀態及已完成片段正確，失敗原因可見且可重試。 |
-| FR-10 金鑰/Stub 連線/Mock | Worker A + 主代理 | `test_credentials_redaction_and_stub_connection`：無 Key 可跑 Mock，連線測試只連 loopback Stub，Key 不回顯/落盤/入 log。 |
+| FR-10 金鑰/LLM 連線測試/Mock | Worker A + 主代理 | `test_credentials_redaction_and_stub_connection`：欄位 Key 單次使用且不寫入 Credential Manager；欄位空白時依序用非空環境 Key、儲存 Key；一般設定保存不寫入 LLM Key；無 Key 可跑 Mock；loopback Stub 可測；遠端 HTTPS 經確認後僅查詢 `/models`，取消或未知政策時零請求；Key 不回顯/落盤/入 log，redirect 不轉送 Key。 |
 
 AT-02 的錯誤提示責任明確分開：Worker A 交付輸入/LLM 驗證、錯誤分類及可測 error code；主代理持有 GUI，負責 Tkinter 呈現與 UI 自動測試。跨模組錯誤提示不可只由 Worker A 的 core 測試代替。
 
@@ -250,4 +251,53 @@ FR-09 為 P1，FR-11 明確排除 V1。上表測試名稱是待實作命名提�
 - 每個 A–D milestone 達成相應測試及變更清單後，主代理審閱 diff，更新 `docs/validation/` 及本規格對照矩陣，再進下一階段。
 - A–D 完成可標示 Mock 原型；正式 v1 仍待 E 的 Azure/聲線/費用/聽感證據。未執行的 VM 或 live 驗收不得標為通過。
 - Gate #2 已通過；本計畫授權依核准範圍進行本機實作、安裝依賴與離線驗證。Live API、付費/額度消耗、Azure 資源建立、E 階段測試及發行仍不在本次核准內。
+
+## 8. 2026-10-22 S2 修訂案：LLM 測試採用欄位 Key
+
+**修訂狀態：Specification 與本修訂 Plan 均已核准；使用者於 2026-10-22 明確核准 Gate #2。** 原 Gate #2 與既有日期的驗證紀錄保留原狀；本修訂僅授權下列本機實作與離線驗證。
+
+**後續修訂：** 第 9 節取代本節在 Key 來源及「儲存」行為上的描述；本節其餘內容與既有驗證結果保留作前次修訂紀錄。
+
+### 已核准需求（WHAT）
+
+- 使用者在設定頁「LLM API Key」欄位輸入或貼上的非空值，可作為當次連線測試憑證，只用於該次 `GET /models`，測試流程不得呼叫 `set_secret` 或寫入設定檔。
+- 欄位為空時沿用 Windows Credential Manager 已儲存的 Key；Credential Manager 無法使用時維持明確失敗。
+- 程式不自動讀取 `LLMSHARE_API_KEY`；故事生成憑證來源、設定欄位、公開 API、遠端授權範圍與成本政策不變。
+
+### Gate #2 實作計畫草案（HOW）
+
+- 修改 `app/gui/settings_dialog.py`：測試開始時擷取欄位值；非空則直接傳遞至這次模型清單測試，空白才讀取 Credential Manager。遠端確認提示依實際來源描述 Key 將送往哪個主機，不顯示 Key 值；欄位附近說明測試使用及明確儲存的差異；拒絕確認時不建立請求。維持 Tk 主執行緒不執行網路工作。
+- 修改 `app/llm/adapter.py`：為 `list_models` 提供僅限該方法的可選 Key 輸入，供一次性 `GET /models` 使用；未提供時維持 Credential Manager 讀取。不得將此輸入接到故事生成或 `POST /chat/completions`。
+- 更新 `tests/unit/test_settings_dialog_llm_connection.py` 與 `tests/integration/test_llm_adapter.py`：驗證欄位 Key 優先且不觸碰/寫入 Credential Manager、空欄位使用儲存 Key、Credential Manager 不可用時的行為、Key 不出現在 UI 狀態/錯誤/日誌、確認取消零請求、僅一筆 `/models`、redirect 不轉送 Bearer Key，以及測試維持背景執行緒。所有網路測試使用 Stub 或假 adapter，不呼叫真實服務。
+- 驗證：執行相關 unit/integration 測試與完整 `pytest` 套件；再執行 Python compile check。不得把此驗證記為 Live 服務驗證。
+- 風險控制：欄位 Key 在該次操作期間只存在程序記憶體；網路仍受既有 HTTPS/TLS、禁止 redirect、逐次遠端主機與 NT$0 確認保護。明確的「儲存」操作既有 Credential Manager 流程不變。
+- 回復：只回退本修訂涉及的 adapter、設定頁、對應測試與規格差異；無資料遷移或外部副作用。
+- 實作與驗證：已完成；`tests/unit/test_settings_dialog_llm_connection.py` 8 passed、`tests/integration/test_llm_adapter.py` 15 passed、完整 `pytest -q` 為 131 passed / 2 skipped，`compileall -q app tests` exit code 0。紀錄見 `docs/validation/2026-10-22-llm-one-shot-key.md`；略過項目為執行環境缺少 Tcl/Tk 的 Azure Speech GUI 測試。
+
+## 9. S2 修訂案：LLM 執行期環境 Key 與設定儲存
+
+**修訂狀態：Specification 已於 2026-10-22 通過 Gate #1；使用者已核准本修訂的 Plan Gate #2，依核准範圍實作與離線驗證。** 本節修訂 `specs/09`、`specs/10` 的 Key 來源契約，並明確更新第 8 節中與本修訂衝突的既有 HOW 描述；第 8 節歷史核准與驗證紀錄保留原文。
+
+### 已核准需求（WHAT）
+
+- LLM 執行期 Key 來源依序為非空的 `LLMSHARE_API_KEY`、Windows Credential Manager。環境變數只讀取，不由程式建立或修改。
+- 設定頁 Key 欄位仍只供該次連線測試；該值覆蓋本次來源解析，僅傳給一次 `GET /models`，不由「儲存」流程寫入 Credential Manager 或設定檔。
+- 設定頁「儲存」保存一般設定時，不因 LLM Key 的 Credential Manager 寫入失敗而回報整體設定未完成；它不保存欄位 Key。沒有可用執行期 Key 時仍明確回報未設定/不可用。
+- 不新增設定欄位、公開 HTTP API，不開啟故事生成的遠端呼叫。GUI `JobRunner` 維持目前 Fake LLM 預設。
+
+### 已核准實作計畫（HOW）
+
+- 新增 `app/security/llm_credentials.py`，提供可注入環境映射的 LLM Key resolver，回傳來源狀態但 repr/錯誤不含 Key。環境變數每次解析時讀取；空白環境值採 Credential Manager fallback。Credential Manager 在無環境值時不可用，仍回報安全且不含 Key 的錯誤。
+- 修改 `app/llm/adapter.py` 讓 `_read_key()` 使用共用 resolver；涵蓋 `generate`、`polish_text` 及未傳單次 override 的 `list_models`。保持 `RemoteAuthorization`、HTTP/TLS、redirect 及 Mock/`JobRunner` 路由不變。
+- 修改 `app/gui/settings_dialog.py`：連線測試解析順序為欄位目前輸入值、環境變數、Credential Manager；確認提示說明 Key 來源但不顯示值。一般設定儲存完全不呼叫 LLM `set_secret`，欄位值維持測試用途；來源狀態標示環境變數、Credential Manager 或未設定。清除按鈕只清除 Credential Manager，環境變數仍會生效且須在畫面說明。
+- 新增 resolver 單元測試，涵蓋 env 優先、空白 env fallback、Credential Manager fallback/不可用與 repr 遮罩；更新 adapter Stub 測試，驗證 `generate`/`polish_text`/`list_models` 一致使用 env Key；更新 GUI 測試，驗證 env 可在 Credential Manager 不可用時測試、一般設定可保存且欄位 Key 不持久化、來源提示及清除語意正確。另檢查所有 LLM Key 讀取/寫入與呼叫入口，確認 GUI 故事工作仍使用 Fake adapter。所有測試使用假環境/假 adapter/loopback Stub，不呼叫真實服務。
+- 驗證：執行相關 unit/integration 測試、完整 `pytest` 與 `compileall -q app tests`。另外檢查設定檔快照、GUI 狀態、錯誤及日誌無 Key；不得把 Mock 驗證稱為 Live 驗收。
+- 回復：回退 resolver、adapter、設定頁、對應測試及本節規格差異；無資料遷移或外部副作用。原有 Credential Manager Key 保持可讀，不清除或搬移既有值。
+
+### 實作與離線驗證（2026-10-22）
+
+- 已新增 `app/security/llm_credentials.py`，讓 LLM adapter 的 `generate`、`polish_text` 與未帶單次 override 的 `list_models` 使用非空 `LLMSHARE_API_KEY` 優先、Credential Manager fallback；來源物件 repr 與錯誤文字不含 Key。
+- 設定頁欄位 Key 只作單次連線測試；一般設定儲存不再呼叫 LLM `set_secret`。來源標籤顯示環境變數、Credential Manager、未設定或 Credential Manager 不可用；清除提示保留環境變數優先的說明。GUI 故事工作仍由 `FakeLLMAdapter` 執行。
+- 新增 resolver、設定儲存測試並擴充 Stub adapter/GUI 測試。定向 resolver/GUI 測試為 17 passed，adapter Stub 測試為 18 passed；完整 `.venv` pytest 為 143 passed、2 skipped；`compileall -q app tests` 成功。兩個 skip 是執行環境缺少可用 Tcl/Tk 的 Azure GUI 測試。
+- 測試只使用假 Key、假環境、假 Credential Manager、假 adapter 及 loopback Stub；沒有呼叫真實 LLM 服務。測試紀錄見 `docs/validation/2026-10-22-llm-env-key.md`。既有 `2026-10-22-llm-one-shot-key.md` 保持原狀。
 
