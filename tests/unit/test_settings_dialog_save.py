@@ -41,7 +41,7 @@ def make_dialog(tmp_path):
     dialog.llm_key_env_name = FakeVar("CUSTOM_LLM_KEY")
     dialog.llm_key = FakeVar("never-persist-this-sentinel")
     dialog.azure_region = FakeVar("eastus")
-    dialog.azure_provider = FakeVar("mock")
+    dialog.azure_provider = FakeVar("azure")
     dialog.azure_key_env_name = FakeVar("CUSTOM_AZURE_KEY")
     dialog.azure_key = FakeVar("another-secret-sentinel")
     dialog.candidate_voice_list = FakeList(("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"))
@@ -63,10 +63,12 @@ def test_save_nonsecret_settings_without_persisting_key_fields(tmp_path):
     assert len(saved) == 1
     assert persisted.llm.model == "test-model"
     assert persisted.llm.api_key_env_var == "CUSTOM_LLM_KEY"
+    assert persisted.tts.provider == "azure"
     assert persisted.tts.api_key_env_var == "CUSTOM_AZURE_KEY"
     assert persisted.tts.voice_candidates == ("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural")
     assert persisted.story.duration_options_min == (10, 15, 20)
     payload = dialog.paths.settings_file.read_text(encoding="utf-8")
+    assert "mock_mode" not in payload
     assert "never-persist-this-sentinel" not in payload
     assert "another-secret-sentinel" not in payload
     assert "api_key_storage" not in payload

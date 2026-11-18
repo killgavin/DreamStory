@@ -41,7 +41,7 @@ def test_codepoint_offsets_and_candidate_context_keep_emoji_and_combining_marks(
 
 def test_chunk_authorization_requires_current_host_and_verified_zero_cost() -> None:
     """Reject authorization when the host or NT$0 quota facts do not match."""
-    settings = replace(AppSettings().llm, base_url="https://llm.example/v1", mock_mode=False, allow_remote=True)
+    settings = replace(AppSettings().llm, base_url="https://llm.example/v1", allow_remote=True)
 
     allowed = make_chunk_authorization(settings, "llm.example", confirmed=True)
     denied = make_chunk_authorization(settings, "other.example", confirmed=True)

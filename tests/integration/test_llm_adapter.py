@@ -117,7 +117,6 @@ def stub_server():
 def make_adapter(base_url, sleep_calls, *, environ=None):
     settings = LLMSettings(
         base_url=base_url,
-        mock_mode=False,
         allow_remote=True,
         timeout_sec=120,
         connect_timeout_sec=10,
@@ -346,7 +345,7 @@ def test_list_models_uses_configured_environment_variable(stub_server):
     state.expected_model_key = key
     resolver = LLMCredentialResolver(environment_variable_name="CUSTOM_LLM_KEY", environ={"CUSTOM_LLM_KEY": key})
     adapter = OpenAICompatibleAdapter(
-        LLMSettings(base_url=base_url, mock_mode=False, allow_remote=True, api_key_env_var="CUSTOM_LLM_KEY"),
+        LLMSettings(base_url=base_url, allow_remote=True, api_key_env_var="CUSTOM_LLM_KEY"),
         credential_resolver=resolver,
     )
 

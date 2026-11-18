@@ -47,7 +47,7 @@ def _runner(
         tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
         default_output_dir=output,
     )
-    settings = replace(AppSettings(), output_dir=str(output))
+    settings = replace(AppSettings(), tts=replace(AppSettings().tts, provider="mock"), output_dir=str(output))
     return JobRunner(
         paths,
         settings,

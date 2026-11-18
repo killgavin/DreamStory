@@ -66,8 +66,7 @@ class RemoteAuthorization:
         """Allow a request only when all remote and NT$0 checks are explicit."""
         host = urllib.parse.urlsplit(settings.base_url).hostname
         return bool(
-            not settings.mock_mode
-            and settings.allow_remote
+            settings.allow_remote
             and settings.provider == "openai-compatible"
             and self.user_enabled
             and host

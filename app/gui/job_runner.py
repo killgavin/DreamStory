@@ -288,7 +288,7 @@ class JobRunner:
         provider = getattr(self.story_service, "provider", None)
         if callable(getattr(provider, "analyze_pronunciation_chunk", None)):
             return provider  # type: ignore[return-value]
-        remote_settings = replace(self.settings.llm, mock_mode=False, allow_remote=True)
+        remote_settings = replace(self.settings.llm, allow_remote=True)
         resolver = LLMCredentialResolver(environment_variable_name=self.settings.llm.api_key_env_var)
         return OpenAICompatibleAdapter(remote_settings, credential_resolver=resolver)
 
@@ -311,7 +311,7 @@ class JobRunner:
         text, digest = self.jobs.pronunciation_snapshot(job_id)
         chunks = make_pronunciation_analysis_chunks(text)
         analyzer = self._pronunciation_analyzer()
-        remote_settings = replace(self.settings.llm, mock_mode=False, allow_remote=True)
+        remote_settings = replace(self.settings.llm, allow_remote=True)
         records = [
             PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end)
             for item in chunks
@@ -593,7 +593,7 @@ class JobRunner:
         try:
             service = self._story_service_for(manifest.request.processing_mode)
             if self.story_service is None:
-                remote_settings = replace(self.settings.llm, mock_mode=False, allow_remote=True)
+                remote_settings = replace(self.settings.llm, allow_remote=True)
                 if authorization is None or not authorization.permits(remote_settings):
                     from app.llm.adapter import LLMError, LLMErrorCode
 
@@ -627,7 +627,7 @@ class JobRunner:
         if self.story_service is not None:
             return self.story_service
         if mode is ProcessingMode.GENERATE:
-            remote_settings = replace(self.settings.llm, mock_mode=False, allow_remote=True)
+            remote_settings = replace(self.settings.llm, allow_remote=True)
             resolver = LLMCredentialResolver(
                 environment_variable_name=self.settings.llm.api_key_env_var,
             )

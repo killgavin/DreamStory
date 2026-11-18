@@ -59,10 +59,9 @@ class LLMSettings:
     allow_remote: bool = False
     auth_scheme: str = "bearer"
     api_key_env_var: str = "LLMSHARE_API_KEY"
-    mock_mode: bool = True
 
     def __post_init__(self) -> None:
-        if self.provider not in {"mock", "openai-compatible"}:
+        if self.provider != "openai-compatible":
             raise SettingsError("unsupported LLM provider")
         if not self.model.strip():
             raise SettingsError("LLM model is required")
@@ -77,13 +76,11 @@ class LLMSettings:
             raise SettingsError("base_url must use HTTPS; HTTP is allowed only for loopback stubs")
         if not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
             raise SettingsError("base_url must not contain credentials or a fragment")
-        if self.mock_mode and self.allow_remote:
-            raise SettingsError("mock_mode and allow_remote cannot both be enabled")
 
 
 @dataclass(frozen=True)
 class TTSSettings:
-    provider: str = "mock"
+    provider: str = "azure"
     region: str = ""
     voice_id: str = DEFAULT_VOICE_ID
     api_key_env_var: str = "AZURE_SPEECH_KEY"
@@ -191,8 +188,16 @@ class AppSettings:
         llm_section = dict(value.get("llm", {}))
         tts_section = dict(value.get("tts", {}))
         story_section = dict(value.get("story", {}))
+        # v1 used Credential Manager and older files recorded mock_mode. Both
+        # are unknown fields now and are discarded while all other non-secret
+        # preferences are kept. A retired llm provider "mock" normalizes to the
+        # only supported provider; tts provider "mock" is a legacy value that is
+        # preserved unchanged until its dedicated re-evaluation.
+        llm_section.pop("api_key_storage", None)
+        llm_section.pop("mock_mode", None)
+        if llm_section.get("provider") == "mock":
+            llm_section["provider"] = "openai-compatible"
         if schema_version == 1:
-            llm_section.pop("api_key_storage", None)
             llm_section.setdefault("api_key_env_var", "LLMSHARE_API_KEY")
             tts_section.setdefault("api_key_env_var", "AZURE_SPEECH_KEY")
             tts_section.setdefault("voice_candidates", (tts_section.get("voice_id") or DEFAULT_VOICE_ID,))

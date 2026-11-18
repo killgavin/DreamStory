@@ -16,10 +16,9 @@ def test_defaults_match_approved_mock_profile():
     settings = AppSettings()
     assert settings.schema_version == 2
     assert settings.llm.timeout_sec == 120
-    assert settings.llm.mock_mode is True
     assert settings.llm.allow_remote is False
     assert settings.llm.api_key_env_var == "LLMSHARE_API_KEY"
-    assert settings.tts.provider == "mock"
+    assert settings.tts.provider == "azure"
     assert settings.tts.api_key_env_var == "AZURE_SPEECH_KEY"
     assert settings.tts.voice_candidates == ("zh-TW-HsiaoChenNeural",)
     assert settings.story.duration_min == 15
@@ -37,6 +36,7 @@ def test_v1_settings_migrate_non_secret_preferences_and_drop_credential_manager_
             "model": "retained-model",
             "api_key_storage": "windows-credential-manager",
             "mock_mode": True,
+            "provider": "mock",
             "allow_remote": False,
         },
         "tts": {"provider": "mock", "voice_id": "voice-retained", "region": "eastus"},
@@ -48,12 +48,29 @@ def test_v1_settings_migrate_non_secret_preferences_and_drop_credential_manager_
 
     assert migrated.schema_version == 2
     assert migrated.llm.model == "retained-model"
+    assert migrated.llm.provider == "openai-compatible"
     assert migrated.llm.api_key_env_var == "LLMSHARE_API_KEY"
     assert not hasattr(migrated.llm, "api_key_storage")
+    assert not hasattr(migrated.llm, "mock_mode")
+    assert migrated.tts.provider == "mock"
     assert migrated.tts.voice_candidates == ("voice-retained",)
     assert migrated.story.duration_options_min == (10, 15, 20)
     assert migrated.story.duration_min == 20
     assert migrated.output_dir == "C:/Stories"
+
+
+def test_legacy_mock_fields_are_dropped_or_normalized_on_load(tmp_path):
+    payload = AppSettings().to_dict()
+    payload["llm"]["mock_mode"] = True
+    payload["llm"]["provider"] = "mock"
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_settings(path)
+
+    assert not hasattr(loaded.llm, "mock_mode")
+    assert loaded.llm.provider == "openai-compatible"
+    assert loaded.tts.provider == "azure"
 
 
 def test_settings_save_load_is_utf8_atomic_and_contains_no_secret(tmp_path):
@@ -64,6 +81,7 @@ def test_settings_save_load_is_utf8_atomic_and_contains_no_secret(tmp_path):
     payload = path.read_text(encoding="utf-8")
     assert '"api_key_env_var": "LLMSHARE_API_KEY"' in payload
     assert "api_key_storage" not in payload
+    assert "mock_mode" not in payload
     assert '"api_key":' not in payload
     assert '"secret":' not in payload
     assert not list(tmp_path.glob("*.tmp"))
@@ -122,6 +140,5 @@ def test_example_settings_is_loadable():
 
     example = json.loads(Path("config/settings.example.json").read_text(encoding="utf-8"))
     settings = AppSettings.from_dict(example)
-    assert settings.tts.provider == "mock"
     assert settings.llm.timeout_sec == 120
     assert settings.schema_version == 2

@@ -88,15 +88,14 @@ def test_remote_test_requires_confirmation_and_only_calls_models(monkeypatch):
     calls = install_fake_adapter(monkeypatch)
     ui_thread = threading.get_ident()
 
-    dialog._test_llm_connection()
+    dialog._get_llm_models()
 
     kind, result = dialog.test_events.get(timeout=2)
     settings, authorization, worker_thread = calls[0]
-    assert kind == "llm-test-ok"
+    assert kind == "llm-models-ok"
     assert len(calls) == 1
     assert settings.base_url == "https://llm.example/v1"
     assert settings.api_key_env_var == "CUSTOM_LLM_KEY"
-    assert settings.allow_remote is True and settings.mock_mode is False
     assert authorization.target_host == "llm.example"
     assert authorization.estimated_cost_twd == 0
     assert authorization.per_story_budget_twd == 0
@@ -150,7 +149,7 @@ def test_missing_environment_key_stops_before_consent_or_request(monkeypatch):
     monkeypatch.setattr("app.gui.settings_dialog.messagebox.askyesno", lambda *a, **k: prompts.append(True))
     calls = install_fake_adapter(monkeypatch)
 
-    dialog._test_llm_connection()
+    dialog._get_llm_models()
 
     assert prompts == []
     assert calls == []
@@ -164,7 +163,7 @@ def test_declining_remote_test_sends_no_request(monkeypatch):
     monkeypatch.setattr("app.gui.settings_dialog.messagebox.askyesno", lambda *args, **kwargs: False)
     calls = install_fake_adapter(monkeypatch)
 
-    dialog._test_llm_connection()
+    dialog._get_llm_models()
 
     assert calls == []
     assert dialog.testing is False
@@ -178,7 +177,7 @@ def test_remote_http_url_is_rejected_without_prompt_or_request(monkeypatch):
     monkeypatch.setattr("app.gui.settings_dialog.messagebox.askyesno", lambda *a, **k: prompts.append(True))
     calls = install_fake_adapter(monkeypatch)
 
-    dialog._test_llm_connection()
+    dialog._get_llm_models()
 
     assert prompts == []
     assert calls == []
@@ -190,8 +189,8 @@ def test_loopback_stub_does_not_require_remote_confirmation(monkeypatch):
     monkeypatch.setattr("app.gui.settings_dialog.messagebox.askyesno", lambda *a, **k: pytest.fail("unexpected prompt"))
     calls = install_fake_adapter(monkeypatch)
 
-    dialog._test_llm_connection()
+    dialog._get_llm_models()
 
-    assert dialog.test_events.get(timeout=2)[0] == "llm-test-ok"
+    assert dialog.test_events.get(timeout=2)[0] == "llm-models-ok"
     assert len(calls) == 1
     assert calls[0][1].target_host == "127.0.0.1"

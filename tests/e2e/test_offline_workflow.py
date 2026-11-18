@@ -34,7 +34,7 @@ def make_paths(root: Path, output: Path) -> DreamStoryPaths:
 
 
 def make_settings(output: Path) -> AppSettings:
-    return replace(AppSettings(), output_dir=str(output))
+    return replace(AppSettings(), tts=replace(AppSettings().tts, provider="mock"), output_dir=str(output))
 
 
 class StubAudioProcessor:

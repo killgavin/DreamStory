@@ -182,7 +182,7 @@ def test_settings_dialog_manages_environment_key_and_voice_candidates(tmp_path, 
     paths = make_paths(tmp_path)
     settings = replace(
         AppSettings(),
-        tts=replace(AppSettings().tts, api_key_env_var=key_name),
+        tts=replace(AppSettings().tts, provider="mock", api_key_env_var=key_name),
     )
     requests = []
 

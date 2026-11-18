@@ -6,11 +6,10 @@
     "provider": "openai-compatible",
     "allow_remote": false,
     "auth_scheme": "bearer",
-    "api_key_env_var": "LLMSHARE_API_KEY",
-    "mock_mode": true
+    "api_key_env_var": "LLMSHARE_API_KEY"
   },
   "tts": {
-    "provider": "mock",
+    "provider": "azure",
     "region": "",
     "voice_id": "zh-TW-HsiaoChenNeural",
     "api_key_env_var": "AZURE_SPEECH_KEY",

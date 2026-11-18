@@ -135,72 +135,79 @@ class SettingsDialog:
         llm.columnconfigure(1, weight=1)
         ttk.Label(llm, text="API Base URL").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
         ttk.Entry(llm, textvariable=self.base_url).grid(row=0, column=1, columnspan=3, sticky="ew", pady=3)
-        ttk.Label(llm, text="Key 環境變數名稱").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(llm, textvariable=self.llm_key_env_name).grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
-        ttk.Label(llm, text="目前環境變數值").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
-        self.llm_key_entry = ttk.Entry(llm, textvariable=self.llm_key, show="*")
-        self.llm_key_entry.grid(row=2, column=1, sticky="ew", pady=3)
-        self.llm_show_button = ttk.Button(llm, text="顯示", command=lambda: self._toggle_key_visibility("llm"))
-        self.llm_show_button.grid(row=2, column=2, padx=(6, 0))
-        ttk.Button(llm, text="儲存環境變數", command=lambda: self._save_environment_key("llm")).grid(row=2, column=3, padx=(6, 0))
-        ttk.Button(llm, text="清除已儲存 LLM Key", command=lambda: self._clear_environment_key("llm")).grid(
-            row=3, column=1, sticky="w", pady=(3, 6)
-        )
-        ttk.Label(
-            llm,
-            text="Key 以遮罩顯示；只清除使用者層與目前程序值。若 Machine 層有同名值，重啟後仍可能取得。",
-            foreground="#555555",
-            wraplength=680,
-        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(0, 5))
-        llm_actions = ttk.Frame(llm)
-        llm_actions.grid(row=5, column=0, columnspan=4, sticky="w", pady=(2, 4))
-        ttk.Button(llm_actions, text="取得模型清單", command=self._get_llm_models).grid(row=0, column=0, padx=(0, 8))
-        ttk.Button(llm_actions, text="LLM 連線測試", command=self._test_llm_connection).grid(row=0, column=1)
-        ttk.Label(llm, text="Model").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Label(llm, text="Model").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
         self.model_combo = ttk.Combobox(llm, textvariable=self.llm_model, values=(), width=48)
-        self.model_combo.grid(row=6, column=1, columnspan=3, sticky="ew", pady=3)
+        self.model_combo.grid(row=1, column=1, columnspan=2, sticky="ew", pady=3)
+        ttk.Button(llm, text="連線測試並載入模型清單", command=self._get_llm_models).grid(
+            row=1, column=3, padx=(6, 0)
+        )
 
-        tts = ttk.LabelFrame(scroll_frame, text="TTS 與聲線候選", padding=8)
+        tts = ttk.LabelFrame(scroll_frame, text="TTS 連線", padding=8)
         tts.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         tts.columnconfigure(1, weight=1)
         ttk.Label(tts, text="Provider").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Combobox(tts, textvariable=self.azure_provider, state="readonly", values=("mock", "azure"), width=18).grid(
+        ttk.Combobox(tts, textvariable=self.azure_provider, state="readonly", values=("azure",), width=18).grid(
             row=0, column=1, sticky="w", pady=3
         )
         ttk.Label(tts, text="Azure Speech Region").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
         ttk.Entry(tts, textvariable=self.azure_region).grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
-        ttk.Label(tts, text="Key 環境變數名稱").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(tts, textvariable=self.azure_key_env_name).grid(row=2, column=1, columnspan=3, sticky="ew", pady=3)
-        ttk.Label(tts, text="目前環境變數值").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
-        self.azure_key_entry = ttk.Entry(tts, textvariable=self.azure_key, show="*")
-        self.azure_key_entry.grid(row=3, column=1, sticky="ew", pady=3)
-        self.azure_show_button = ttk.Button(tts, text="顯示", command=lambda: self._toggle_key_visibility("azure"))
-        self.azure_show_button.grid(row=3, column=2, padx=(6, 0))
-        ttk.Button(tts, text="儲存環境變數", command=lambda: self._save_environment_key("azure")).grid(row=3, column=3, padx=(6, 0))
-        tts_key_actions = ttk.Frame(tts)
-        tts_key_actions.grid(row=4, column=1, columnspan=3, sticky="w", pady=(3, 5))
-        ttk.Button(tts_key_actions, text="清除已儲存 Azure Speech Key", command=lambda: self._clear_environment_key("azure")).grid(
-            row=0, column=0, padx=(0, 8)
+
+        credentials = ttk.LabelFrame(scroll_frame, text="憑證管理（Windows 使用者環境變數）", padding=8)
+        credentials.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        credentials.columnconfigure(2, weight=1)
+        for column, heading in enumerate(("服務", "環境變數名稱", "值", "顯示", "儲存", "清除")):
+            ttk.Label(credentials, text=heading).grid(
+                row=0, column=column, sticky="w", padx=(0, 8), pady=(0, 2)
+            )
+        ttk.Label(credentials, text="LLM").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Entry(credentials, textvariable=self.llm_key_env_name, width=20).grid(row=1, column=1, sticky="ew", pady=3)
+        self.llm_key_entry = ttk.Entry(credentials, textvariable=self.llm_key, show="*")
+        self.llm_key_entry.grid(row=1, column=2, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Checkbutton(
+            credentials,
+            text="",
+            variable=self.llm_key_visible,
+            command=lambda: self._apply_key_visibility("llm"),
+        ).grid(row=1, column=3, padx=(6, 0))
+        ttk.Button(credentials, text="儲存", command=lambda: self._save_environment_key("llm")).grid(
+            row=1, column=4, padx=(6, 0)
         )
-        ttk.Button(tts_key_actions, text="Azure 連線測試", command=self._test_azure_connection).grid(row=0, column=1)
-        ttk.Label(
-            tts,
-            text="Key 以遮罩顯示；只清除使用者層與目前程序值。",
-            foreground="#555555",
-        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=(0, 4))
-        ttk.Button(tts, text="取得 Azure 聲線清單", command=self._get_azure_voices).grid(
-            row=6, column=0, sticky="w", pady=(5, 3)
+        ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("llm")).grid(
+            row=1, column=5, padx=(6, 0)
         )
-        ttk.Label(tts, text="Azure zh-TW 聲線").grid(row=7, column=0, sticky="nw", padx=(0, 8))
-        self.available_voice_list = Listbox(tts, selectmode="extended", height=5, exportselection=False)
-        self.available_voice_list.grid(row=7, column=1, sticky="ew", pady=3)
-        ttk.Button(tts, text="加入候選 →", command=self._add_selected_voices).grid(row=7, column=2, padx=6)
-        ttk.Label(tts, text="已儲存候選").grid(row=8, column=0, sticky="nw", padx=(0, 8))
-        self.candidate_voice_list = Listbox(tts, selectmode="extended", height=4, exportselection=False)
-        self.candidate_voice_list.grid(row=8, column=1, sticky="ew", pady=3)
-        ttk.Button(tts, text="移除選取", command=self._remove_selected_voices).grid(row=8, column=2, padx=6)
-        manual = ttk.Frame(tts)
-        manual.grid(row=9, column=1, sticky="ew", pady=(3, 5))
+        ttk.Label(credentials, text="Azure").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Entry(credentials, textvariable=self.azure_key_env_name, width=20).grid(row=2, column=1, sticky="ew", pady=3)
+        self.azure_key_entry = ttk.Entry(credentials, textvariable=self.azure_key, show="*")
+        self.azure_key_entry.grid(row=2, column=2, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Checkbutton(
+            credentials,
+            text="",
+            variable=self.azure_key_visible,
+            command=lambda: self._apply_key_visibility("azure"),
+        ).grid(row=2, column=3, padx=(6, 0))
+        ttk.Button(credentials, text="儲存", command=lambda: self._save_environment_key("azure")).grid(
+            row=2, column=4, padx=(6, 0)
+        )
+        ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("azure")).grid(
+            row=2, column=5, padx=(6, 0)
+        )
+
+        voices = ttk.LabelFrame(scroll_frame, text="聲線管理", padding=8)
+        voices.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        voices.columnconfigure(1, weight=1)
+        ttk.Button(voices, text="取得 Azure 聲線清單（含連線測試）", command=self._get_azure_voices).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 5)
+        )
+        ttk.Label(voices, text="Azure zh-TW 聲線").grid(row=1, column=0, sticky="nw", padx=(0, 8))
+        self.available_voice_list = Listbox(voices, selectmode="extended", height=5, exportselection=False)
+        self.available_voice_list.grid(row=1, column=1, sticky="ew", pady=3)
+        ttk.Button(voices, text="加入候選 →", command=self._add_selected_voices).grid(row=1, column=2, padx=6)
+        ttk.Label(voices, text="已儲存候選").grid(row=2, column=0, sticky="nw", padx=(0, 8))
+        self.candidate_voice_list = Listbox(voices, selectmode="extended", height=4, exportselection=False)
+        self.candidate_voice_list.grid(row=2, column=1, sticky="ew", pady=3)
+        ttk.Button(voices, text="移除選取", command=self._remove_selected_voices).grid(row=2, column=2, padx=6)
+        manual = ttk.Frame(voices)
+        manual.grid(row=3, column=1, sticky="ew", pady=(3, 5))
         self.manual_voice_id = StringVar()
         ttk.Entry(manual, textvariable=self.manual_voice_id).grid(row=0, column=0, sticky="ew")
         manual.columnconfigure(0, weight=1)
@@ -209,7 +216,7 @@ class SettingsDialog:
             self.candidate_voice_list.insert("end", voice)
 
         story = ttk.LabelFrame(scroll_frame, text="故事輸出設定", padding=8)
-        story.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        story.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         story.columnconfigure(1, weight=1)
         ttk.Label(story, text="時長清單（分鐘，以 | 分隔）").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
         ttk.Entry(story, textvariable=self.duration_options).grid(row=0, column=1, sticky="ew", pady=3)
@@ -220,9 +227,6 @@ class SettingsDialog:
         ttk.Entry(output, textvariable=self.output_dir).grid(row=0, column=0, sticky="ew")
         ttk.Button(output, text="瀏覽…", command=self._choose_output).grid(row=0, column=1, padx=(6, 0))
 
-        ttk.Label(scroll_frame, text="每篇新增 API 費用上限 NT$0；未知或正費用一律阻擋。", foreground="#8a1c1c").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(0, 5)
-        )
         add_scroll_binding(scroll_frame)
 
         footer = ttk.Frame(frame)
@@ -250,16 +254,18 @@ class SettingsDialog:
         key_var.set(os.environ.get(name, ""))
 
     def _toggle_key_visibility(self, service: str) -> None:
+        """Toggle one key's visibility; kept for tests and programmatic use."""
         if service == "llm":
-            visible = not self.llm_key_visible.get()
-            self.llm_key_visible.set(visible)
-            self.llm_key_entry.configure(show="" if visible else "*")
-            self.llm_show_button.configure(text="隱藏" if visible else "顯示")
+            self.llm_key_visible.set(not self.llm_key_visible.get())
         else:
-            visible = not self.azure_key_visible.get()
-            self.azure_key_visible.set(visible)
-            self.azure_key_entry.configure(show="" if visible else "*")
-            self.azure_show_button.configure(text="隱藏" if visible else "顯示")
+            self.azure_key_visible.set(not self.azure_key_visible.get())
+        self._apply_key_visibility(service)
+
+    def _apply_key_visibility(self, service: str) -> None:
+        if service == "llm":
+            self.llm_key_entry.configure(show="" if self.llm_key_visible.get() else "*")
+        else:
+            self.azure_key_entry.configure(show="" if self.azure_key_visible.get() else "*")
 
     def _save_environment_key(self, service: str) -> None:
         name_var, key_var, _default_name = self._set_key_var(service)
@@ -293,7 +299,6 @@ class SettingsDialog:
             base_url=base_url,
             model=self.llm_model.get().strip() or self.settings.llm.model,
             api_key_env_var=name,
-            mock_mode=False,
             allow_remote=True,
         )
         target_host = parsed.hostname or ""
@@ -353,9 +358,6 @@ class SettingsDialog:
     def _get_llm_models(self) -> None:
         self._start_llm_models_request("llm-models")
 
-    def _test_llm_connection(self) -> None:
-        self._start_llm_models_request("llm-test")
-
     def _azure_adapter(self) -> AzureTTSAdapter:
         region = resolve_azure_region(self.azure_region.get())
         name = validate_environment_variable_name(self.azure_key_env_name.get().strip())
@@ -373,31 +375,6 @@ class SettingsDialog:
             raise InterruptedError("cancelled")
         resolver = AzureSpeechCredentialResolver(environment_variable_name=name)
         return AzureTTSAdapter(region, key_provider=resolver.current_key, transport=self.azure_transport)
-
-    def _test_azure_connection(self) -> None:
-        if self.testing:
-            return
-        try:
-            adapter = self._azure_adapter()
-        except InterruptedError:
-            self.status.set("已取消 Azure Speech 測試；未送出請求。")
-            return
-        except Exception:
-            self.status.set("請確認 Azure Speech Region 與環境變數 Key；尚未連線。")
-            return
-        self.testing = True
-        self.status.set("正在背景測試 Azure Speech 聲線清單連線…")
-
-        def check() -> None:
-            try:
-                count = adapter.test_connection()
-                self.test_events.put(("azure-test-ok", count))
-            except (TTSError, OSError, TimeoutError):
-                self.test_events.put(("azure-test-error", None))
-            except Exception:
-                self.test_events.put(("azure-test-error", None))
-
-        threading.Thread(target=check, name="dreamstory-azure-connection-test", daemon=True).start()
 
     def _get_azure_voices(self) -> None:
         if self.testing:
@@ -460,28 +437,18 @@ class SettingsDialog:
                     models, host, _is_remote = value
                     self.model_options = tuple(models)
                     self.model_combo.configure(values=self.model_options)
-                    self.status.set(f"已取得 {len(models)} 個 LLM 模型選項（{host}）；目前模型選擇未變更。")
+                    self.status.set(f"LLM 連線成功（{host}）；已取得 {len(models)} 個模型選項，目前模型選擇未變更。")
                 elif kind == "llm-models-error":
                     host, _is_remote = value
-                    self.status.set(f"無法取得 {host} 的模型清單；原模型選項與選擇已保留。")
-                elif kind == "llm-test-ok":
-                    models, host, _is_remote = value
-                    self.status.set(f"LLM 連線成功（{host}）；/models 回傳 {len(models)} 個模型，未呼叫故事生成。")
-                elif kind == "llm-test-error":
-                    host, _is_remote = value
-                    self.status.set(f"LLM 連線測試失敗（{host}）；未呼叫故事生成。")
-                elif kind == "azure-test-ok":
-                    self.status.set(f"Azure Speech 連線成功；聲線端點回傳 {int(value)} 個項目，未送出合成文字。")
-                elif kind == "azure-test-error":
-                    self.status.set("Azure Speech 連線測試失敗；未送出合成文字。")
+                    self.status.set(f"LLM 連線測試失敗（{host}）；原模型選項與選擇已保留。")
                 elif kind == "azure-voices-ok":
                     self._available_voices = tuple(value)
                     self.available_voice_list.delete(0, "end")
                     for voice in self._available_voices:
                         self.available_voice_list.insert("end", f"{voice.short_name} — {voice.local_name}")
-                    self.status.set(f"已取得 {len(self._available_voices)} 個 Azure zh-TW 聲線；選取後加入候選。")
+                    self.status.set(f"Azure Speech 連線成功；已取得 {len(self._available_voices)} 個 zh-TW 聲線，選取後加入候選。")
                 elif kind == "azure-voices-error":
-                    self.status.set("Azure zh-TW 聲線清單取得失敗；既有候選清單保留。")
+                    self.status.set("Azure Speech 連線測試或聲線清單取得失敗；既有候選清單保留。")
         except queue.Empty:
             pass
         try:
@@ -513,7 +480,6 @@ class SettingsDialog:
                     base_url=self.base_url.get().strip(),
                     model=self.llm_model.get().strip(),
                     api_key_env_var=llm_env_name,
-                    mock_mode=True,
                     allow_remote=False,
                 ),
                 tts=replace(

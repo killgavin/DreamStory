@@ -46,7 +46,7 @@ def test_gui_progress_is_applied_on_tk_main_thread(tmp_path: Path) -> None:
         tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
         default_output_dir=output,
     )
-    settings = replace(AppSettings(), output_dir=str(output))
+    settings = replace(AppSettings(), tts=replace(AppSettings().tts, provider="mock"), output_dir=str(output))
     work_thread_ids: list[int] = []
 
     class ThreadRecordingMock:
@@ -124,7 +124,12 @@ def test_prompt_gui_separates_story_generation_from_voice_and_uses_saved_edits(
         tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
         default_output_dir=output,
     )
-    settings = replace(AppSettings(), output_dir=str(output), llm=replace(AppSettings().llm, base_url="http://localhost:11434/v1"))
+    settings = replace(
+        AppSettings(),
+        tts=replace(AppSettings().tts, provider="mock"),
+        output_dir=str(output),
+        llm=replace(AppSettings().llm, base_url="http://localhost:11434/v1"),
+    )
     fake = FakeLLMAdapter()
 
     class StubAudioProcessor:
@@ -207,7 +212,12 @@ def test_close_waits_for_active_worker_cleanup(tmp_path: Path) -> None:
         def _error_code(_error):
             return "CANCELLED"
 
-    window = MainWindow(root, paths=paths, settings=AppSettings(), runner=BlockingRunner())
+    window = MainWindow(
+        root,
+        paths=paths,
+        settings=replace(AppSettings(), tts=replace(AppSettings().tts, provider="mock")),
+        runner=BlockingRunner(),
+    )
     request = JobRequest(
         source_type=SourceType.PASTE,
         processing_mode=ProcessingMode.DIRECT,
@@ -253,7 +263,7 @@ def _create_history_window(tmp_path: Path, monkeypatch):
         tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
         default_output_dir=output,
     )
-    settings = replace(AppSettings(), output_dir=str(output))
+    settings = replace(AppSettings(), tts=replace(AppSettings().tts, provider="mock"), output_dir=str(output))
     runner = JobRunner(paths, settings)
     window = MainWindow(root, paths=paths, settings=settings, runner=runner)
     return root, paths, runner, window
