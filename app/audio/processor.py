@@ -89,8 +89,7 @@ class AudioProcessor:
                 raise AudioValidationError(f"invalid WAV segment: {path}") from exc
         target = Path(output_path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        expected_total = expected_duration_sec if expected_duration_sec is not None else sum(durations)
-        if expected_total <= 0 or duration_tolerance < 0:
+        if (expected_duration_sec is not None and expected_duration_sec <= 0) or duration_tolerance < 0:
             raise ValueError("expected duration must be positive and tolerance non-negative")
 
         with tempfile.TemporaryDirectory(prefix=".dreamstory-audio-", dir=target.parent) as temp_name:
@@ -100,7 +99,7 @@ class AudioProcessor:
                 staged_mp3 = work_dir / "verified-output.mp3"
                 duration = self._encode_mp3(merged_wav, staged_mp3, durations)
                 info = self._probe(staged_mp3)
-                self._validate_mp3(info, staged_mp3, expected_total, duration_tolerance)
+                self._validate_mp3(info, staged_mp3)
                 actual_duration = float(info["format"]["duration"])
                 warnings = self._silence_warnings(staged_mp3)
                 # This is the only operation touching the destination; source survives failures.
@@ -176,7 +175,7 @@ class AudioProcessor:
             raise AudioValidationError("ffprobe returned incomplete audio metadata") from exc
 
     @staticmethod
-    def _validate_mp3(info: dict, path: Path, expected: float, tolerance: float) -> None:
+    def _validate_mp3(info: dict, path: Path) -> None:
         stream = info["stream"]
         container = info["format"]
         if not path.is_file() or path.stat().st_size <= 0 or "mp3" not in container.get("format_name", ""):
@@ -191,10 +190,8 @@ class AudioProcessor:
             duration = float(container["duration"])
         except (KeyError, TypeError, ValueError) as exc:
             raise AudioValidationError("ffprobe did not report a valid duration") from exc
-        if duration <= 0 or abs(duration - expected) > expected * tolerance:
-            raise AudioValidationError(
-                f"MP3 duration {duration:.3f}s is outside target {expected:.3f}s ±{tolerance:.0%}"
-            )
+        if duration <= 0:
+            raise AudioValidationError("MP3 duration must be positive")
 
     def _silence_warnings(self, path: Path) -> list[str]:
         result = self._run(

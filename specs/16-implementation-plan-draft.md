@@ -134,7 +134,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 | FR-04 | M3 + M4 / Worker C + 主代理 | rate 預設 0.90；0.80、1.00 邊界可用，低於/高於邊界拒絕；所選值與 manifest/TTS adapter request 一致。 |
 | FR-05 | M1 / Worker A | JSON/StoryResult schema、index 連續、4 個 phase 順序、phase 估算時長比例、2–4 角色、繁體/TW 用語、不直接命令孩子睡著、不要求複製已知著作全文、既有摘要/標題 hash 降低重複規則；無效輸出有限次重生後回報，語意品質保留人工審查。 |
 | FR-06 | M2/M3 / Worker B+C | 片段成功後保存；模擬第三段失敗再執行，只合成第三段；cache key 改變時只使相依產物失效。 |
-| FR-07 | M3 / Worker C | 可解碼、非空 MP3；ffprobe 顯示 mono/44.1 kHz/128 kbps；測量目標時長 ±15%；確認 loudnorm、4 秒 fade 及原檔不被失敗結果覆蓋。 |
+| FR-07 | M3 / Worker C | 可解碼、非空 MP3；ffprobe 顯示 mono/44.1 kHz/128 kbps 且實測時長為正；目標時長 ±15% 僅供提示，不得阻擋輸出；確認 loudnorm、4 秒 fade 及原檔不被失敗結果覆蓋。 |
 | FR-08 | M4 / 主代理 | UI integration 測試顯示進度/取消/錯誤/重試；工作期間 UI event 可處理，取消後狀態與已完成片段正確。 |
 | FR-09 (P1) | M2/M4 / Worker B + 主代理 | 歷史只列出 manifest 對應工作與正確狀態；輸出存在時開啟正確資料夾，不存在時顯示錯誤而不假稱成功；匯入流程需記錄使用者已確認適當使用權。 |
 | FR-10 | M1/M4 / Worker A + 主代理 | 無 Key 可完整執行 Mock；Key 儲存/清除不回顯、不入 JSON/log；連線測試對 Stub 可成功；遠端 HTTPS 僅在使用者明確操作並逐次確認已核實 NT$0 費用/額度後查詢 `/models`，不呼叫故事生成。 |
@@ -169,7 +169,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 | AT-10 | M1 / Worker A | Stub 401 對應 AUTH_ERROR/AUTH_FAILED；呼叫一次，不重試。 |
 | AT-11 | M1 / Worker A | Stub 429：解析 Retry-After/供應商碼；Gate #2 已核准本計畫 HOW 定義「3 次重試」為初次請求後最多再試 3 次（最多 4 次總呼叫），以計數器斷言；辨識額度不足/未知限制後立即停止。來源措辭未明確區分重試與總呼叫數。 |
 | AT-12 | M2 / Worker B | 強制程序中斷後重啟，hash/檔案驗證通過片段不重做，失敗/缺少片段才補做。 |
-| AT-13 | M3 / Worker C | Mock 10/15/20 分鐘各測一次，ffprobe 長度 ±15% 或達校正上限後明確回報未達標；假語音時長不是實際語速證據。 |
+| AT-13 | M3 / Worker C | Mock 驗證實際時長分別短於及長於目標 ±15% 時均可輸出有效 MP3，並以 ffprobe 記錄實測時長；假語音時長不是實際語速證據。 |
 | AT-14 (Live) | E / 使用者另行操作 | 三個聲線各用相同 2 分鐘內容合成；保存試聽檔，逐項記錄真實時長、費用與人工聽感；缺 Key/資源/Live授權即標未執行。 |
 | AT-15 (Local Windows EXE) | M5 / 主代理 | 目前 Windows x64 開發環境的打包 EXE `--self-check` exit code 0，GUI 程序存活至少 8 秒；Mock E2E 與單元／整合測試在本機測試套件通過。 |
 

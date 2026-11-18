@@ -31,6 +31,30 @@ def test_error_code_has_user_visible_message_without_exception_text() -> None:
     assert "authorization" not in message.lower()
 
 
+def test_duration_confirmation_says_target_difference_does_not_block_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    captured: dict[str, str] = {}
+
+    def askyesno(_title: str, message: str, **_kwargs: object) -> bool:
+        captured["message"] = message
+        return True
+
+    monkeypatch.setattr("app.gui.main_window.messagebox.askyesno", askyesno)
+    window = SimpleNamespace(
+        rate_var=SimpleNamespace(get=lambda: "0.9"),
+        duration_var=SimpleNamespace(get=lambda: "10"),
+        root=None,
+        _format_mmss=MainWindow._format_mmss,
+    )
+
+    assert MainWindow._confirm_duration_match(window, "很短的故事")
+    assert "不會阻擋有效 MP3 輸出" in captured["message"]
+    assert "會在最後驗證時被拒絕發布" not in captured["message"]
+
+
 def test_gui_progress_is_applied_on_tk_main_thread(tmp_path: Path) -> None:
     tkinter = pytest.importorskip("tkinter")
     try:

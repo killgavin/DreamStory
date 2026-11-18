@@ -48,16 +48,20 @@ def test_invalid_later_segment_does_not_replace_existing_mp3(tmp_path):
     assert output.read_bytes() == b"known-good-original"
 
 
-def test_duration_outside_tolerance_is_rejected_without_replacing_output(tmp_path):
+@pytest.mark.parametrize("expected_duration_sec", [0.1, 10.0])
+def test_duration_outside_target_still_publishes_valid_audio(tmp_path, expected_duration_sec):
     adapter = MockTTSAdapter(duration_sec=1.0)
     wav_result = adapter.synthesize(TTSRequest("固定一秒"), tmp_path / "one-second.wav")
     output = tmp_path / "existing.mp3"
     output.write_bytes(b"existing file")
 
-    with pytest.raises(AudioValidationError, match="outside target"):
-        AudioProcessor().process_segments([wav_result.path], output, expected_duration_sec=10.0)
+    result = AudioProcessor().process_segments(
+        [wav_result.path], output, expected_duration_sec=expected_duration_sec
+    )
 
-    assert output.read_bytes() == b"existing file"
+    assert output.is_file()
+    assert output.read_bytes() != b"existing file"
+    assert result.duration_sec == pytest.approx(1.0, abs=0.15)
 
 
 def test_long_segment_list_uses_batch_merge_and_fades_ending(tmp_path):

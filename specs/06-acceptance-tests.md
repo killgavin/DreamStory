@@ -20,7 +20,7 @@
 | AT-10 | Mock | 模擬 401 | 不重試，顯示金鑰錯誤 |
 | AT-11 | Mock | 模擬 429 | 尊重退避、最多 3 次 |
 | AT-12 | Mock | 模擬程序意外終止後重啟 | 從最後有效 checkpoint 恢復 |
-| AT-13 | Mock | 10/15/20 分鐘各一次 | 時長在目標 ±15% 或依校正上限明確回報未達標 |
+| AT-13 | Mock | 目標設定與實際音檔時長分別測試短於及長於 ±15% 範圍 | 兩種情況均可產生有效 MP3，manifest 記錄 ffprobe 實測時長；時長差異只提示，不阻擋輸出 |
 | AT-14 | Live | 三聲線各合成相同 2 分鐘內容 | 保存試聽檔、紀錄真實時長與成本 |
 | AT-15 | 目前 Windows 開發環境；PyInstaller onedir | 執行 `DreamStory.exe --self-check` 並啟動 GUI；Mock 端到端由本機自動化測試套件驗證 | self-check exit code 0、GUI 程序存活至少 8 秒；Mock E2E、單元與整合測試通過，且無外部 API 呼叫 |
 

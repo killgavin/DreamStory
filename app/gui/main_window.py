@@ -22,6 +22,7 @@ from app.gui.pronunciation_review_dialog import PronunciationReviewDialog
 from app.models import JobRequest, JobState, ProcessingMode, SourceType
 from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
 from app.llm.adapter import RemoteAuthorization
+from app.tts.duration import chars_for_seconds, count_speech_chars, duration_gap, estimate_speech_seconds
 from app.imports.text_source import read_txt
 from app.story.validation import StoryValidationError, validate_topic
 
@@ -160,6 +161,8 @@ class MainWindow:
         self.rate_var = StringVar(value="0.90")
         self.rate_combo = ttk.Combobox(options, textvariable=self.rate_var, state="readonly", values=("0.80", "0.85", "0.90", "0.95", "1.00"), width=8)
         self.rate_combo.grid(row=0, column=5, sticky="w", padx=(4, 0))
+        self.duration_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
+        self.rate_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
 
         self.mode_frame = ttk.LabelFrame(tab, text="既有故事處理方式", padding=8)
         self.mode_frame.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 8))
@@ -192,6 +195,11 @@ class MainWindow:
         scrollbar = ttk.Scrollbar(text_frame, orient="vertical", command=self.input_text.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.input_text.configure(yscrollcommand=scrollbar.set)
+        self.estimate_var = StringVar(value="字數 0｜預估朗讀 0 分 0 秒")
+        self.estimate_label = ttk.Label(
+            text_frame, textvariable=self.estimate_var, foreground="#555555", wraplength=900
+        )
+        self.estimate_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         self.mock_warning = StringVar()
         ttk.Label(tab, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=900).grid(
@@ -295,6 +303,7 @@ class MainWindow:
             if imported:
                 self._set_story_editor_text("")
         self._refresh_tts_mode_text()
+        self._refresh_duration_estimate()
 
     def _set_story_editor_text(self, text: str, *, editable: bool = True) -> None:
         self._suppress_draft_change = True
@@ -308,6 +317,7 @@ class MainWindow:
                 self.input_text.configure(state="disabled")
         finally:
             self._suppress_draft_change = False
+        self._refresh_duration_estimate()
 
     def _draft_text_changed(self, _event=None) -> None:
         try:
@@ -315,12 +325,95 @@ class MainWindow:
             self.input_text.edit_modified(False)
         except Exception:
             return
-        if not modified or self._suppress_draft_change or self.source_var.get() != "主題生成":
+        if not modified or self._suppress_draft_change:
+            return
+        self._refresh_duration_estimate()
+        if self.source_var.get() != "主題生成":
             return
         if not self._current_draft_job_id:
             return
         self._draft_dirty = True
         self.save_draft_button.configure(state="normal")
+
+    @staticmethod
+    def _format_mmss(seconds: float) -> str:
+        minutes, rest = divmod(int(round(seconds)), 60)
+        return f"{minutes} 分 {rest} 秒"
+
+    def _refresh_duration_estimate(self, _event=None) -> None:
+        """Show live char count and estimated speech length under the story editor.
+
+        Core logic: estimate = chars * 60 / (250 * rate); compare against the
+        selected duration with an advisory ±15% warning band.
+        Key risk: estimation is advisory only and must never gate output validity.
+        """
+        text = self.input_text.get("1.0", "end-1c")
+        chars = count_speech_chars(text)
+        if chars == 0:
+            self.estimate_var.set("字數 0｜預估朗讀 0 分 0 秒")
+            self.estimate_label.configure(foreground="#555555")
+            return
+        try:
+            rate = float(self.rate_var.get())
+            target_sec = int(self.duration_var.get()) * 60
+        except (ValueError, TypeError):
+            self.estimate_var.set(f"字數 {chars}｜預估朗讀 {self._format_mmss(estimate_speech_seconds(text))}")
+            self.estimate_label.configure(foreground="#555555")
+            return
+        estimate = estimate_speech_seconds(text, rate)
+        target_min = target_sec // 60
+        summary = f"字數 {chars}｜預估朗讀 {self._format_mmss(estimate)}"
+        gap = duration_gap(estimate, target_sec)
+        if gap is None:
+            self.estimate_var.set(f"{summary}｜與目標 {target_min} 分鐘相符（±15%）")
+            self.estimate_label.configure(foreground="#555555")
+            return
+        kind, gap_sec = gap
+        if kind == "short":
+            extra = max(1, chars_for_seconds(target_sec, rate) - chars)
+            detail = f"比目標 {target_min} 分鐘短約 {round(gap_sec)} 秒，建議補足約 {extra} 字"
+        else:
+            excess = max(1, chars - chars_for_seconds(target_sec, rate))
+            detail = f"比目標 {target_min} 分鐘長約 {round(gap_sec)} 秒，建議刪減約 {excess} 字"
+        self.estimate_var.set(f"{summary}｜{detail}")
+        self.estimate_label.configure(foreground="#8a1c1c")
+
+    def _confirm_duration_match(self, text: str) -> bool:
+        """Warn when the estimate leaves the target ±15% band; the user may continue.
+
+        Core logic: askyesno once before any job, TTS or LLM work; "no" aborts
+        with nothing created and the existing draft untouched.
+        Key risk: advisory only — returning True must keep the normal flow intact.
+        """
+        chars = count_speech_chars(text)
+        if chars == 0:
+            return True  # Blank input is reported by the existing required-field errors.
+        try:
+            rate = float(self.rate_var.get())
+            target_sec = int(self.duration_var.get()) * 60
+        except (ValueError, TypeError):
+            return True
+        estimate = estimate_speech_seconds(text, rate)
+        gap = duration_gap(estimate, target_sec)
+        if gap is None:
+            return True
+        kind, gap_sec = gap
+        target_min = target_sec // 60
+        if kind == "short":
+            extra = max(1, chars_for_seconds(target_sec, rate) - chars)
+            message = (
+                f"目前文字預估朗讀 {self._format_mmss(estimate)}，比目標 {target_min} 分鐘短約 {round(gap_sec)} 秒；"
+                f"建議補足約 {extra} 字。\n"
+                "此時長差異提醒不會阻擋有效 MP3 輸出。\n仍要繼續產生語音嗎？"
+            )
+        else:
+            excess = max(1, chars - chars_for_seconds(target_sec, rate))
+            message = (
+                f"目前文字預估朗讀 {self._format_mmss(estimate)}，比目標 {target_min} 分鐘長約 {round(gap_sec)} 秒；"
+                f"建議刪減約 {excess} 字。\n"
+                "此時長差異提醒不會阻擋有效 MP3 輸出。\n仍要繼續產生語音嗎？"
+            )
+        return bool(messagebox.askyesno("預估朗讀時長提醒", message, parent=self.root))
 
     def _persist_draft(self, job_id: str, text: str) -> bool:
         try:
@@ -418,9 +511,12 @@ class MainWindow:
         self.input_text.delete("1.0", "end")
         self.input_text.insert("1.0", content)
         self.input_text.configure(state="disabled")
+        self._refresh_duration_estimate()
 
     def _start_new(self) -> None:
         if self._worker and self._worker.is_alive():
+            return
+        if not self._confirm_duration_match(self.input_text.get("1.0", "end-1c")):
             return
         source_label = self.source_var.get()
         if source_label == "主題生成":
