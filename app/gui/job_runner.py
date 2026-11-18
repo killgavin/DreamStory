@@ -439,7 +439,10 @@ class JobRunner:
                 raise ValueError("Azure preview requires verified NT$0 authorization")
             if azure_key_provider is None:
                 raise ValueError("Azure Speech credentials were not prepared")
-            region = manifest.tts_region or self.settings.tts.region
+            region = manifest.tts_region or resolve_azure_region(
+                self.settings.tts.region,
+                variable_name=self.settings.tts.region_env_var,
+            )
             service = TTSService(AzureTTSAdapter(region=region, key_provider=azure_key_provider, transport=self.azure_transport))
         try:
             if cancelled.is_set():
@@ -716,7 +719,10 @@ class JobRunner:
             manifest = self.jobs.load(job_id)
             selected_provider = TTSProvider(manifest.tts_provider or self.settings.tts.provider)
             selected_region = manifest.tts_region or (
-                resolve_azure_region(self.settings.tts.region)
+                resolve_azure_region(
+                    self.settings.tts.region,
+                    variable_name=self.settings.tts.region_env_var,
+                )
                 if selected_provider is TTSProvider.AZURE
                 else None
             )

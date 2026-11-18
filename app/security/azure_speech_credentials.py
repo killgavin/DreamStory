@@ -80,9 +80,15 @@ class AzureSpeechCredentialResolver:
 _REGION_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
-def resolve_azure_region(configured: str = "", *, environ: Mapping[str, str] | None = None) -> str:
+def resolve_azure_region(
+    configured: str = "",
+    *,
+    environ: Mapping[str, str] | None = None,
+    variable_name: str = "AZURE_SPEECH_REGION",
+) -> str:
     environment = os.environ if environ is None else environ
-    environment_region = environment.get("AZURE_SPEECH_REGION", "").strip().lower()
+    name = validate_environment_variable_name(variable_name)
+    environment_region = environment.get(name, "").strip().lower()
     if environment_region and _REGION_RE.fullmatch(environment_region):
         return environment_region
     region = configured.strip().lower()

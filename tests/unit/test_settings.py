@@ -73,6 +73,22 @@ def test_legacy_mock_fields_are_dropped_or_normalized_on_load(tmp_path):
     assert loaded.tts.provider == "azure"
 
 
+def test_legacy_settings_without_region_env_var_get_default(tmp_path):
+    payload = AppSettings().to_dict()
+    del payload["tts"]["region_env_var"]
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_settings(path)
+
+    assert loaded.tts.region_env_var == "AZURE_SPEECH_REGION"
+
+
+def test_invalid_region_env_var_name_is_rejected():
+    with pytest.raises(SettingsError):
+        AppSettings.from_dict({"tts": {"region_env_var": "BAD-NAME"}})
+
+
 def test_settings_save_load_is_utf8_atomic_and_contains_no_secret(tmp_path):
     path = tmp_path / "settings.json"
     settings = AppSettings()

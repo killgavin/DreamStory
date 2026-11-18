@@ -82,6 +82,7 @@ class LLMSettings:
 class TTSSettings:
     provider: str = "azure"
     region: str = ""
+    region_env_var: str = "AZURE_SPEECH_REGION"
     voice_id: str = DEFAULT_VOICE_ID
     api_key_env_var: str = "AZURE_SPEECH_KEY"
     voice_candidates: tuple[str, ...] = (DEFAULT_VOICE_ID,)
@@ -93,6 +94,7 @@ class TTSSettings:
         if not self.voice_id.strip():
             raise SettingsError("voice_id is required")
         validate_environment_variable_name(self.api_key_env_var)
+        validate_environment_variable_name(self.region_env_var)
         if not isinstance(self.voice_candidates, (list, tuple)) or any(
             not isinstance(item, str) or not item.strip() for item in self.voice_candidates
         ):

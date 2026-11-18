@@ -69,3 +69,15 @@ def test_environment_region_has_priority_over_gui_value():
 
 def test_invalid_environment_region_can_be_corrected_by_gui_value():
     assert resolve_azure_region("eastus", environ={"AZURE_SPEECH_REGION": "bad.region"}) == "eastus"
+
+
+def test_custom_environment_variable_name_is_honoured():
+    assert (
+        resolve_azure_region("eastus", environ={"CUSTOM_REGION": "westus2"}, variable_name="CUSTOM_REGION")
+        == "westus2"
+    )
+    assert resolve_azure_region("eastus", environ={}, variable_name="CUSTOM_REGION") == "eastus"
+
+
+def test_default_variable_name_keeps_backwards_compatibility():
+    assert resolve_azure_region("", environ={"AZURE_SPEECH_REGION": "japaneast"}) == "japaneast"

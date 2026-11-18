@@ -163,8 +163,11 @@ def test_settings_dialog_manages_environment_key_and_voice_candidates(tmp_path, 
     tkinter = pytest.importorskip("tkinter")
     root = create_root_or_skip(tkinter)
     key_name = "DREAMSTORY_DIALOG_AZURE_KEY"
+    region_name = "DREAMSTORY_DIALOG_REGION"
     sentinel = "settings-environment-key-sentinel"
     monkeypatch.delenv(key_name, raising=False)
+    monkeypatch.delenv(region_name, raising=False)
+    monkeypatch.delenv("AZURE_SPEECH_REGION", raising=False)
     monkeypatch.setattr("app.gui.settings_dialog.messagebox.askyesno", lambda *args, **kwargs: True)
     saved: list[tuple[str, str]] = []
     cleared: list[str] = []
@@ -182,7 +185,7 @@ def test_settings_dialog_manages_environment_key_and_voice_candidates(tmp_path, 
     paths = make_paths(tmp_path)
     settings = replace(
         AppSettings(),
-        tts=replace(AppSettings().tts, provider="mock", api_key_env_var=key_name),
+        tts=replace(AppSettings().tts, provider="mock", api_key_env_var=key_name, region_env_var=region_name),
     )
     requests = []
 
@@ -210,11 +213,14 @@ def test_settings_dialog_manages_environment_key_and_voice_candidates(tmp_path, 
         assert os.environ[key_name] == sentinel
 
         dialog.azure_region.set("eastus")
+        # A custom region env var (configured in settings) overrides the dropdown
+        # fallback, matching the documented env-first resolution order.
+        os.environ[region_name] = "westus2"
         dialog._get_azure_voices()
         wait_until(root, lambda: dialog.available_voice_list.size() == 1)
         assert requests[0][0] != ui_thread
         assert requests[0][1] == "GET"
-        assert requests[0][2] == "https://eastus.tts.speech.microsoft.com/cognitiveservices/voices/list"
+        assert requests[0][2] == "https://westus2.tts.speech.microsoft.com/cognitiveservices/voices/list"
         assert requests[0][3]["Ocp-Apim-Subscription-Key"] == sentinel
         assert dialog.available_voice_list.get(0).startswith("zh-TW-HsiaoChenNeural")
 
@@ -223,15 +229,22 @@ def test_settings_dialog_manages_environment_key_and_voice_candidates(tmp_path, 
         assert "zh-TW-CustomNeural" in tuple(
             dialog.candidate_voice_list.get(index) for index in range(dialog.candidate_voice_list.size())
         )
+        # Region env save/clear round-trip (non-secret, plain text).
+        dialog.azure_region.set("eastus")
+        dialog._save_environment_region()
+        assert os.environ[region_name] == "eastus"
+        dialog._clear_environment_region()
+        assert region_name not in os.environ
         dialog._save()
         assert paths.settings_file.is_file()
         settings_text = paths.settings_file.read_text(encoding="utf-8")
         assert key_name in settings_text
+        assert region_name in settings_text
         assert sentinel not in settings_text
         assert "zh-TW-CustomNeural" in settings_text
 
         dialog._clear_environment_key("azure")
-        assert cleared == [key_name]
+        assert cleared == [region_name, key_name]
         assert key_name not in os.environ
         assert "Machine" in dialog.status.get()
     finally:

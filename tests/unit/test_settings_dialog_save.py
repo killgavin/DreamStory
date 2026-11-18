@@ -41,6 +41,7 @@ def make_dialog(tmp_path):
     dialog.llm_key_env_name = FakeVar("CUSTOM_LLM_KEY")
     dialog.llm_key = FakeVar("never-persist-this-sentinel")
     dialog.azure_region = FakeVar("eastus")
+    dialog.region_env_name = FakeVar("AZURE_SPEECH_REGION")
     dialog.azure_provider = FakeVar("azure")
     dialog.azure_key_env_name = FakeVar("CUSTOM_AZURE_KEY")
     dialog.azure_key = FakeVar("another-secret-sentinel")
@@ -64,6 +65,8 @@ def test_save_nonsecret_settings_without_persisting_key_fields(tmp_path):
     assert persisted.llm.model == "test-model"
     assert persisted.llm.api_key_env_var == "CUSTOM_LLM_KEY"
     assert persisted.tts.provider == "azure"
+    assert persisted.tts.region == "eastus"
+    assert persisted.tts.region_env_var == "AZURE_SPEECH_REGION"
     assert persisted.tts.api_key_env_var == "CUSTOM_AZURE_KEY"
     assert persisted.tts.voice_candidates == ("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural")
     assert persisted.story.duration_options_min == (10, 15, 20)
