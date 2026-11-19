@@ -44,9 +44,9 @@ _ERROR_MESSAGES = {
     "TIMEOUT": "LLM 請求逾時；不會自動改連其他服務。",
     "API_ERROR": "LLM 請求失敗；錯誤細節已隱藏以保護憑證。",
     "AUDIO_TOOL_MISSING": "找不到 FFmpeg 或 ffprobe；請安裝並加入 PATH 後重試。",
-    "AUDIO_OUTPUT_INVALID": "音訊檢查失敗；未發布不完整 MP3。",
+    "AUDIO_OUTPUT_INVALID": "音訊輸出未通過檢查（格式、聲道、取樣率、位元率或時長不符）；未發布不完整 MP3，詳細數據請見下方說明。",
     "AUDIO_PROCESS_TIMEOUT": "音訊處理逾時；可從歷史工作重試。",
-    "AUDIO_PROCESSING_FAILED": "音訊處理失敗；可從歷史工作重試。",
+    "AUDIO_PROCESSING_FAILED": "音訊處理失敗（FFmpeg/ffprobe 執行錯誤）；可從歷史工作重試，錯誤細節請見下方說明。",
     "TTS_TIMEOUT": "片段音訊處理逾時；已完成片段會保留。",
     "TTS_QUOTA_ERROR": "語音服務回報額度限制；工作已停止。",
     "TTS_AUTH_ERROR": "Azure Speech 認證失敗或替代輸入已取消；工作已停止。",
@@ -668,7 +668,12 @@ class MainWindow:
                 )
                 self._events.put(("pronunciation_prepared", (operation, manifest)))
             except Exception as exc:
-                self._events.put(("pronunciation_prepare_error", (operation, self.runner._error_code(exc))))
+                self._events.put(
+                    (
+                        "pronunciation_prepare_error",
+                        (operation, self.runner._error_code(exc), self.runner._error_detail(exc)),
+                    )
+                )
 
         self._worker = threading.Thread(target=work, name="dreamstory-pronunciation-prepare", daemon=True)
         self._worker.start()
@@ -822,8 +827,9 @@ class MainWindow:
                     raise RuntimeError("request or job_id is required")
                 self._events.put(("done", outcome))
             except Exception as exc:
-                code = self.runner._error_code(exc)
-                self._events.put(("error", (worker_job_id[0], code)))
+                self._events.put(
+                    ("error", (worker_job_id[0], self.runner._error_code(exc), self.runner._error_detail(exc)))
+                )
             finally:
                 if self.settings.tts.provider == "azure":
                     self.azure_credentials.end_operation()
@@ -864,7 +870,7 @@ class MainWindow:
                         )
                     self._finish_job()
                 elif kind == "error" and isinstance(payload, tuple):
-                    job_id, code = payload
+                    job_id, code, detail = payload
                     if job_id:
                         self._active_job_id = str(job_id)
                         try:
@@ -889,11 +895,11 @@ class MainWindow:
                     self._finish_job()
                     self._open_pronunciation_dialog(manifest.job_id, revision_mode=False)
                 elif kind == "pronunciation_prepare_error" and isinstance(payload, tuple):
-                    operation, code = payload
+                    operation, code, detail = payload
                     if operation != self._pronunciation_prepare_operation:
                         self.status_var.set("修飾稿準備已取消；沒有開啟校正。")
                     else:
-                        self._show_error(str(code))
+                        self._show_error(str(code), str(detail) if detail else None)
                     self._finish_job()
         except queue.Empty:
             pass
@@ -936,9 +942,21 @@ class MainWindow:
         self._active_action = None
         self._refresh_tts_mode_text()
 
-    def _show_error(self, code: str) -> None:
+    def _show_error(self, code: str, detail: str | None = None) -> None:
+        """Show the failure immediately in a modal dialog and mirror it in the status bar.
+
+        Core logic: the popup pairs the stable code with its Chinese explanation plus the
+        sanitized diagnostic detail (measured values, tool output tail) so the user can act.
+        Key risk: details are already sanitized upstream and never contain credential values.
+        """
         message = self.error_message(code)
-        self.status_var.set(f"{code}：{message}")
+        status = f"{code}：{message}"
+        popup = f"錯誤代碼：{code}\n\n{message}"
+        if detail:
+            status = f"{status}\n詳細：{detail}"
+            popup = f"{popup}\n\n詳細：{detail}"
+        self.status_var.set(status)
+        messagebox.showerror("工作失敗", popup, parent=self.root)
 
     def refresh_history(self) -> None:
         """Reload history and insert revision children beneath their source jobs."""

@@ -438,7 +438,9 @@ class PronunciationReviewDialog:
             try:
                 self.events.put((name, (operation, action(self.cancel_event))))
             except Exception as exc:
-                self.events.put(("error", (operation, str(exc))))
+                self.events.put(
+                    ("error", (operation, self.runner._error_code(exc), self.runner._error_detail(exc)))
+                )
             finally:
                 if self._azure_active:
                     self.azure_finish()
@@ -648,9 +650,13 @@ class PronunciationReviewDialog:
                     else:
                         self.status_var.set("試聽已完成。")
                 elif kind == "error":
-                    operation, error = payload
+                    operation, code, detail = payload
                     if operation == self.operation_id:
-                        self.status_var.set(f"操作失敗（{type(error).__name__}）；未公開服務端錯誤細節。")
+                        message = f"操作失敗（{code}）；錯誤細節已過濾敏感資訊。"
+                        if detail:
+                            message = f"{message}\n詳細：{detail}"
+                        self.status_var.set(message)
+                        messagebox.showerror("發音工作失敗", message, parent=self.window)
         except queue.Empty:
             pass
         if self.window.winfo_exists():

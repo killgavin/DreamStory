@@ -49,6 +49,8 @@ class LLMError(RuntimeError):
 
     def __init__(self, code: LLMErrorCode, message: str) -> None:
         self.code = code
+        # The detail is the provider-neutral explanation only; request/response payloads stay out.
+        self.detail = message
         super().__init__(f"{code.value}: {message}")
 
 

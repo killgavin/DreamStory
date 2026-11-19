@@ -208,6 +208,109 @@ def test_prompt_gui_separates_story_generation_from_voice_and_uses_saved_edits(
         window._close()
 
 
+def test_estimate_label_updates_live_and_flags_duration_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep char count and estimated speech length in sync with text and options."""
+    root, _paths, _runner, window = _create_history_window(tmp_path, monkeypatch)
+    try:
+        window.source_var.set("貼上故事")
+        window._source_changed()
+        window.duration_var.set("10")
+
+        window.input_text.insert("1.0", "字" * 2500)
+        root.update()
+        assert "字數 2500" in window.estimate_var.get()
+        assert "相符" in window.estimate_var.get()
+        assert str(window.estimate_label.cget("foreground")) == "#555555"
+
+        window.rate_var.set("0.80")
+        window._refresh_duration_estimate()
+        assert "12 分 30 秒" in window.estimate_var.get()
+        assert "長約" in window.estimate_var.get()
+        assert str(window.estimate_label.cget("foreground")) == "#8a1c1c"
+
+        window.duration_var.set("20")
+        window._refresh_duration_estimate()
+        assert "短約" in window.estimate_var.get()
+
+        window._set_story_editor_text("")
+        assert window.estimate_var.get() == "字數 0｜預估朗讀 0 分 0 秒"
+        assert str(window.estimate_label.cget("foreground")) == "#555555"
+    finally:
+        window._close()
+
+
+def test_estimate_label_updates_on_txt_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, _paths, _runner, window = _create_history_window(tmp_path, monkeypatch)
+    source = tmp_path / "story.txt"
+    source.write_text("匯入的文字也會即時估算。", encoding="utf-8")
+    monkeypatch.setattr("app.gui.main_window.filedialog.askopenfilename", lambda **_kwargs: str(source))
+    try:
+        window.source_var.set("匯入 TXT")
+        window._source_changed()
+        window._choose_txt()
+        assert "字數 12" in window.estimate_var.get()
+        assert "預估朗讀" in window.estimate_var.get()
+    finally:
+        window._close()
+
+
+def test_duration_warning_gate_applies_to_all_flows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A declined estimate warning aborts before any job is created for every flow."""
+    root, paths, _runner, window = _create_history_window(tmp_path, monkeypatch)
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        "app.gui.main_window.messagebox.askyesno",
+        lambda _title, message, **_kwargs: prompts.append(message) or False,
+    )
+    launched: list[dict] = []
+    monkeypatch.setattr(window, "_launch_job", lambda **kwargs: launched.append(kwargs))
+    try:
+        window.source_var.set("貼上故事")
+        window._source_changed()
+        window.rights_var.set(True)
+        window.input_text.insert("1.0", "太短")
+        window._start_new()
+        assert len(prompts) == 1 and "短約" in prompts[0]
+        assert launched == []
+        assert window._worker is None
+        assert not paths.jobs_dir.exists() or not any(paths.jobs_dir.iterdir())
+
+        source = tmp_path / "import.txt"
+        source.write_text("匯入但字數不足的內容。", encoding="utf-8")
+        window.source_var.set("匯入 TXT")
+        window._source_changed()
+        window._source_file = source
+        window.rights_var.set(True)
+        window._start_new()
+        assert len(prompts) == 2 and "短約" in prompts[1]
+        assert launched == []
+
+        window.source_var.set("主題生成")
+        window._source_changed()
+        window.input_text.insert("1.0", "主題草稿字數不足。")
+        status_before = window.status_var.get()
+        window._start_new()
+        assert len(prompts) == 3
+        assert launched == []
+        assert window.status_var.get() == status_before
+
+        monkeypatch.setattr("app.gui.main_window.messagebox.askyesno", lambda *args, **kwargs: True)
+        window._start_new()
+        assert window.status_var.get().startswith("請先生成故事文字")
+
+        window.source_var.set("貼上故事")
+        window._source_changed()
+        window.rights_var.set(True)
+        window.input_text.insert("1.0", "確認後可繼續的貼上內容。")
+        window._start_new()
+        assert len(launched) == 1
+        assert launched[0]["request"].source_type is SourceType.PASTE
+    finally:
+        window._close()
+
+
 def test_close_waits_for_active_worker_cleanup(tmp_path: Path) -> None:
     tkinter = pytest.importorskip("tkinter")
     try:
@@ -235,6 +338,10 @@ def test_close_waits_for_active_worker_cleanup(tmp_path: Path) -> None:
         @staticmethod
         def _error_code(_error):
             return "CANCELLED"
+
+        @staticmethod
+        def _error_detail(_error):
+            return ""
 
     window = MainWindow(
         root,

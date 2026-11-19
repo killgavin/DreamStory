@@ -107,6 +107,19 @@ def to_primitive(value: Any) -> Any:
     return value
 
 
+def safe_error_detail(value: object, limit: int = 400) -> str:
+    """Return a printable single-line diagnostic string that is safe to persist and show.
+
+    Core logic: drop control characters, collapse whitespace, and bound the length so a
+    provider/tool failure can be recorded without corrupting JSON or the UI layout.
+    Key risk: callers must pass already-sanitized text; this helper never sees raw headers.
+    """
+    text = str(value) if value is not None else ""
+    printable = "".join(character if character.isprintable() else " " for character in text)
+    collapsed = re.sub(r"\s+", " ", printable).strip()
+    return collapsed[:limit]
+
+
 @dataclass(frozen=True)
 class StoryRequest:
     topic: str
@@ -408,6 +421,7 @@ class PronunciationChunkRecord:
     core_end: int
     state: PronunciationChunkState = PronunciationChunkState.PENDING
     error_code: str | None = None
+    error_detail: str | None = None
 
     def __post_init__(self) -> None:
         if not self.chunk_id or self.core_start < 0 or self.core_end <= self.core_start:
@@ -416,6 +430,8 @@ class PronunciationChunkRecord:
             object.__setattr__(self, "state", PronunciationChunkState(self.state))
         except ValueError as exc:
             raise ContractError("unsupported pronunciation chunk state") from exc
+        if self.error_detail is not None and (not isinstance(self.error_detail, str) or not self.error_detail.strip()):
+            raise ContractError("chunk error_detail must be a nonempty string when provided")
 
 
 def canonical_pronunciation_digest(
@@ -571,6 +587,7 @@ class SegmentRecord:
     source_start: int | None = None
     source_end: int | None = None
     error_code: str | None = None
+    error_detail: str | None = None
 
     def __post_init__(self) -> None:
         if self.index < 0:
@@ -583,6 +600,8 @@ class SegmentRecord:
             raise ContractError("source_start and source_end must be specified together")
         if self.source_start is not None and not 0 <= self.source_start <= self.source_end:
             raise ContractError("invalid source offsets")
+        if self.error_detail is not None and (not isinstance(self.error_detail, str) or not self.error_detail.strip()):
+            raise ContractError("segment error_detail must be a nonempty string when provided")
 
 
 @dataclass(frozen=True)
@@ -598,6 +617,7 @@ class JobManifest:
     output_path: str | None = None
     duration_sec: float | None = None
     error_code: str | None = None
+    error_detail: str | None = None
     schema_version: int = SCHEMA_VERSION
     source_text_sha256: str | None = None
     pronunciation_candidates: tuple[PronunciationCandidate, ...] = ()
@@ -659,6 +679,8 @@ class JobManifest:
             raise ContractError("manifest segment indexes must be contiguous")
         if self.duration_sec is not None and self.duration_sec <= 0:
             raise ContractError("duration_sec must be positive when provided")
+        if self.error_detail is not None and (not isinstance(self.error_detail, str) or not self.error_detail.strip()):
+            raise ContractError("error_detail must be a nonempty string when provided")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -674,6 +696,7 @@ class JobManifest:
             "output_path": self.output_path,
             "duration_sec": self.duration_sec,
             "error_code": self.error_code,
+            "error_detail": self.error_detail,
             "source_text_sha256": self.source_text_sha256,
             "pronunciation_candidates": to_primitive(self.pronunciation_candidates),
             "pronunciation_overrides": to_primitive(self.pronunciation_overrides),
@@ -702,6 +725,7 @@ class JobManifest:
             output_path=value.get("output_path"),
             duration_sec=value.get("duration_sec"),
             error_code=value.get("error_code"),
+            error_detail=value.get("error_detail"),
             schema_version=SCHEMA_VERSION,
             source_text_sha256=value.get("source_text_sha256"),
             pronunciation_candidates=tuple(PronunciationCandidate(**item) for item in value.get("pronunciation_candidates", ())),

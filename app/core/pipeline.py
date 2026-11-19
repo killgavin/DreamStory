@@ -371,6 +371,7 @@ class JobStore:
             output_path=None,
             duration_sec=None,
             error_code=None,
+            error_detail=None,
             updated_at=utc_now(),
         )
         write_manifest(updated, self.manifest_path(job_id))
@@ -398,7 +399,7 @@ class JobStore:
 
     def set_segment_state(
         self, job_id: str, index: int, target: SegmentState | str, *, cache_key: str | None = None,
-        file_path: str | None = None, error_code: str | None = None,
+        file_path: str | None = None, error_code: str | None = None, error_detail: str | None = None,
     ) -> JobManifest:
         manifest = self.load(job_id)
         records = list(manifest.segments)
@@ -408,6 +409,7 @@ class JobStore:
             current, state=state, cache_key=cache_key if cache_key is not None else current.cache_key,
             file_path=file_path if file_path is not None else current.file_path,
             error_code=error_code if state is SegmentState.FAILED else None,
+            error_detail=error_detail if state is SegmentState.FAILED else None,
         )
         updated = replace(manifest, segments=tuple(records), updated_at=utc_now())
         write_manifest(updated, self.manifest_path(job_id))
@@ -449,7 +451,8 @@ class JobStore:
                     expected = None
                 if not validated_cache_file(artifact, expected):
                     state = SegmentState.PENDING
-            records.append(replace(record, state=state, error_code=None if state is SegmentState.PENDING else record.error_code))
+            records.append(replace(record, state=state, error_code=None if state is SegmentState.PENDING else record.error_code,
+                               error_detail=None if state is SegmentState.PENDING else record.error_detail))
         job_state = JobState.CANCELLED if manifest.state is JobState.CANCEL_REQUESTED else manifest.state
         updated = replace(manifest, state=job_state, segments=tuple(records), updated_at=utc_now())
         write_manifest(updated, self.manifest_path(job_id))
@@ -663,6 +666,7 @@ class JobStore:
                         cache_key=None,
                         file_path=None,
                         error_code=None,
+                        error_detail=None,
                     )
                     for item in parent.segments
                 )
@@ -721,6 +725,7 @@ class JobStore:
                         failed,
                         state=JobState.FAILED,
                         error_code="REVISION_PREPARATION_FAILED",
+                        error_detail=safe_error_detail("revision preparation failed before the child job was usable"),
                         updated_at=utc_now(),
                     )
                     write_manifest(failed, self.manifest_path(child_id))

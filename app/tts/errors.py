@@ -5,6 +5,16 @@ class TTSError(RuntimeError):
     error_code = "TTS_ERROR"
     retryable = False
 
+    def __init__(self, message: str = "", *, detail: str | None = None) -> None:
+        """Keep the stable code plus a secret-free diagnostic detail for UI/manifest use.
+
+        Core logic: the detail defaults to the message so callers that raise with a
+        single safe sentence still produce a diagnosable record.
+        Key risk: messages must never carry credentials or raw provider payloads.
+        """
+        super().__init__(message)
+        self.detail = detail if detail is not None else message
+
 
 class TTSAuthError(TTSError):
     error_code = "TTS_AUTH_ERROR"

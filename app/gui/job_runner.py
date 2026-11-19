@@ -45,6 +45,7 @@ from app.models import (
     TTSProvider,
     TTSResult,
     canonical_pronunciation_digest,
+    safe_error_detail,
     to_primitive,
     utc_now,
 )
@@ -245,7 +246,7 @@ class JobRunner:
             self._mark_cancelled(manifest.job_id, None)
             return self.jobs.load(manifest.job_id)
         except Exception as exc:
-            self._mark_failed(manifest.job_id, None, self._error_code(exc))
+            self._mark_failed(manifest.job_id, None, self._error_code(exc), self._error_detail(exc))
             raise
 
     def synthesize_prepared_job(
@@ -366,9 +367,10 @@ class JobRunner:
                 )
             except Exception as exc:
                 code = self._error_code(exc)
+                detail = self._error_detail(exc)
                 state = PronunciationChunkState.CANCELLED if cancelled.is_set() else PronunciationChunkState.FAILED
                 records[index] = PronunciationChunkRecord(
-                    chunk.chunk_id, chunk.core_start, chunk.core_end, state, error_code=code
+                    chunk.chunk_id, chunk.core_start, chunk.core_end, state, error_code=code, error_detail=detail,
                 )
                 records[index + 1:] = [
                     PronunciationChunkRecord(item.chunk_id, item.core_start, item.core_end, PronunciationChunkState.CANCELLED)
@@ -623,7 +625,7 @@ class JobRunner:
             self._mark_cancelled(job_id, None)
             return self._draft_outcome(self.jobs.load(job_id))
         except Exception as exc:
-            self._mark_failed(job_id, None, self._error_code(exc))
+            self._mark_failed(job_id, None, self._error_code(exc), self._error_detail(exc))
             raise
 
     def _story_service_for(self, mode: ProcessingMode) -> LLMGenerationService:
@@ -869,7 +871,8 @@ class JobRunner:
             manifest = self.jobs.load(job_id)
             return JobOutcome(job_id, manifest.state, self._title(manifest), None, None)
         except Exception as exc:
-            self._mark_failed(job_id, current_segment, self._error_code(exc))
+            code = self._error_code(exc)
+            self._mark_failed(job_id, current_segment, code, self._error_detail(exc))
             raise
 
     def _resolve_story(
@@ -951,14 +954,21 @@ class JobRunner:
         except (OSError, ValueError, IndexError):
             return
 
-    def _mark_failed(self, job_id: str, segment_index: int | None, code: str) -> None:
+    def _mark_failed(self, job_id: str, segment_index: int | None, code: str, detail: str | None = None) -> None:
+        """Persist the stable code plus a sanitized diagnostic detail on the failed job."""
         try:
             manifest = self.jobs.load(job_id)
             if segment_index is not None and manifest.segments[segment_index].state is SegmentState.RUNNING:
-                self.jobs.set_segment_state(job_id, segment_index, SegmentState.FAILED, error_code=code)
+                self.jobs.set_segment_state(job_id, segment_index, SegmentState.FAILED, error_code=code, error_detail=detail)
             manifest = self.jobs.load(job_id)
             if manifest.state not in {JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED}:
-                failed = replace(manifest, state=transition_job(manifest.state, JobState.FAILED), error_code=code, updated_at=utc_now())
+                failed = replace(
+                    manifest,
+                    state=transition_job(manifest.state, JobState.FAILED),
+                    error_code=code,
+                    error_detail=detail,
+                    updated_at=utc_now(),
+                )
                 write_manifest(failed, self.jobs.manifest_path(job_id))
         except (OSError, ValueError, IndexError):
             return
@@ -972,6 +982,23 @@ class JobRunner:
         if getattr(code, "value", None):
             return str(code.value)
         return type(exc).__name__.upper()
+
+    @staticmethod
+    def _error_detail(exc: BaseException) -> str:
+        """Return one sanitized, secret-free line describing the actual failure.
+
+        Core logic: prefer an explicit ``detail`` attribute (audio/tool/provider errors carry
+        measured values), then the exception message, then the exception type name.
+        Key risk: the detail is persisted to manifest.json and shown in the UI, so it must
+        never include credential values (all current raisers emit sanitized text only).
+        """
+        detail = getattr(exc, "detail", None)
+        if isinstance(detail, str) and detail.strip():
+            return safe_error_detail(detail)
+        message = str(exc).strip()
+        if message:
+            return safe_error_detail(message)
+        return type(exc).__name__
 
     @staticmethod
     def _title(manifest: JobManifest) -> str:

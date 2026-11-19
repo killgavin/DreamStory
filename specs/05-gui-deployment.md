@@ -6,6 +6,8 @@
 
 ## 狀態與 UI
 - 啟動時檢查 ffmpeg/ffprobe、可寫資料夾、API 設定；缺失提供修復說明。
+- 工作或發音流程失敗時，除狀態列外必須以 `messagebox.showerror` 彈窗顯示錯誤代碼、繁中說明與已消毒的診斷細節（如 MP3 實測時長與預期時長差距、工具 exit code 與 stderr 尾段）；細節不得包含金鑰或完整服務端回應。
+- manifest 的 job／segment／pronunciation chunk 失敗記錄除 `error_code` 外需保存 `error_detail`（schema v2；v1 讀取相容），供歷史工作診斷。
 - 產生中禁止重複提交相同工作；進度百分比按階段權重估算並明示非精確 ETA。
 - 背景 worker 透過 thread-safe queue 傳送事件，Tkinter 只能由主執行緒更新。
 - Cancel 設置 token；進行中的遠端請求可能不能即時取消。

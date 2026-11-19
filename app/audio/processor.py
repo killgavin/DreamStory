@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from app.models import safe_error_detail
 from app.tts.errors import TTSValidationError
 from app.tts.providers import _validate_wav
 
@@ -29,6 +30,15 @@ class AudioProcessingError(RuntimeError):
     """Audio processing failure with a stable code for job/UI mapping."""
 
     error_code = "AUDIO_PROCESSING_FAILED"
+
+    def __init__(self, message: str = "", *, detail: str | None = None) -> None:
+        """Carry a printable diagnostic detail alongside the stable error code.
+
+        Core logic: the detail defaults to the message so simple failures stay self-describing.
+        Key risk: callers must pass sanitized text only; tool output must never contain credentials.
+        """
+        super().__init__(message)
+        self.detail = detail if detail is not None else message
 
 
 class AudioToolUnavailableError(AudioProcessingError):
@@ -72,7 +82,13 @@ class AudioProcessor:
         expected_duration_sec: float | None = None,
         duration_tolerance: float = 0.15,
     ) -> AudioOutput:
-        """Merge WAV segments and atomically replace output only after validation."""
+        """Merge WAV segments and atomically replace output only after validation.
+
+        Core logic: validate every source WAV first, then merge/encode/probe and validate the
+        published MP3 format and positive measured duration. The requested duration is advisory.
+        Key risk: only the final os.replace touches the destination, so failures never leave
+        a partial MP3 behind.
+        """
         if not self.ffmpeg or not self.ffprobe:
             missing = "ffmpeg" if not self.ffmpeg else "ffprobe"
             raise AudioToolUnavailableError(f"{missing} executable was not found on PATH")
@@ -82,11 +98,17 @@ class AudioProcessor:
         durations: list[float] = []
         for path in inputs:
             if not path.is_file():
-                raise AudioValidationError(f"WAV segment does not exist: {path}")
+                raise AudioValidationError(
+                    f"WAV segment does not exist: {path}",
+                    detail=f"missing segment file: {path}",
+                )
             try:
                 durations.append(_validate_wav(path))
             except TTSValidationError as exc:
-                raise AudioValidationError(f"invalid WAV segment: {path}") from exc
+                raise AudioValidationError(
+                    f"invalid WAV segment: {path}",
+                    detail=f"{path}: {safe_error_detail(exc)}",
+                ) from exc
         target = Path(output_path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         if (expected_duration_sec is not None and expected_duration_sec <= 0) or duration_tolerance < 0:
@@ -169,29 +191,48 @@ class AudioProcessor:
             data = json.loads(result.stdout)
             streams = data["streams"]
             if len(streams) != 1:
-                raise AudioValidationError("final MP3 must contain exactly one audio stream")
+                raise AudioValidationError(
+                    "final MP3 must contain exactly one audio stream",
+                    detail=f"ffprobe reported {len(streams)} streams",
+                )
             return {"format": data["format"], "stream": streams[0]}
         except (json.JSONDecodeError, KeyError, TypeError) as exc:
             raise AudioValidationError("ffprobe returned incomplete audio metadata") from exc
 
     @staticmethod
     def _validate_mp3(info: dict, path: Path) -> None:
+        """Verify MP3 format and that ffprobe reports a positive measured duration.
+
+        Requested/estimated duration is not an output constraint; actual duration is reported.
+        """
         stream = info["stream"]
         container = info["format"]
         if not path.is_file() or path.stat().st_size <= 0 or "mp3" not in container.get("format_name", ""):
-            raise AudioValidationError("output is not a non-empty MP3")
+            raise AudioValidationError(
+                "output is not a non-empty MP3",
+                detail=f"format={container.get('format_name', 'unknown')} size={path.stat().st_size if path.is_file() else 0}B",
+            )
         if stream.get("codec_name") != "mp3":
-            raise AudioValidationError("output codec is not MP3")
+            raise AudioValidationError(
+                "output codec is not MP3",
+                detail=f"stream codec={stream.get('codec_name', 'unknown')}",
+            )
         if int(stream.get("channels", 0)) != 1 or int(stream.get("sample_rate", 0)) != SAMPLE_RATE:
-            raise AudioValidationError("MP3 must be mono at 44.1 kHz")
+            raise AudioValidationError(
+                f"MP3 must be mono at {SAMPLE_RATE // 1000} kHz",
+                detail=f"channels={stream.get('channels', 'unknown')} sample_rate={stream.get('sample_rate', 'unknown')}",
+            )
         if int(stream.get("bit_rate", 0)) != 128_000:
-            raise AudioValidationError("MP3 must use 128 kbps CBR")
+            raise AudioValidationError(
+                "MP3 must use 128 kbps CBR",
+                detail=f"bit_rate={stream.get('bit_rate', 'unknown')}",
+            )
         try:
             duration = float(container["duration"])
         except (KeyError, TypeError, ValueError) as exc:
             raise AudioValidationError("ffprobe did not report a valid duration") from exc
         if duration <= 0:
-            raise AudioValidationError("MP3 duration must be positive")
+            raise AudioValidationError("MP3 duration must be positive", detail=f"MP3 duration {duration:.3f}s")
 
     def _silence_warnings(self, path: Path) -> list[str]:
         result = self._run(
@@ -203,10 +244,21 @@ class AudioProcessor:
         return []
 
     def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run one audio tool and report failures with tool name, exit code and stderr tail.
+
+        Core logic: keep argv[0] as the tool name plus the last 500 characters of stderr so
+        FFmpeg/ffprobe failures stay diagnosable without dumping whole transcripts.
+        Key risk: tool output may contain local paths; it must never contain credentials.
+        """
+        tool_name = Path(argv[0]).name
         try:
             result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=self.timeout_sec, check=False)
         except FileNotFoundError as exc:
             raise AudioToolUnavailableError(f"required audio tool is unavailable: {argv[0]}") from exc
         if result.returncode != 0:
-            raise AudioProcessingError(f"audio tool failed with exit code {result.returncode}: {result.stderr[-1000:]}")
+            stderr_tail = (result.stderr or "")[-500:].strip()
+            raise AudioProcessingError(
+                f"audio tool failed with exit code {result.returncode}: {stderr_tail}",
+                detail=f"tool={tool_name} exit={result.returncode} stderr={stderr_tail}",
+            )
         return result
