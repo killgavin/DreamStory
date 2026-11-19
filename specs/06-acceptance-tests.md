@@ -21,7 +21,7 @@
 | AT-10 | Mock | 模擬 401 | 不重試，顯示金鑰錯誤 |
 | AT-11 | Mock | 模擬 429 | 尊重退避、最多 3 次 |
 | AT-12 | Mock | 模擬程序意外終止後重啟 | 從最後有效 checkpoint 恢復 |
-| AT-13 | Mock | 目標設定與實際音檔時長分別測試短於及長於 ±15% 範圍 | 兩種情況均可產生有效 MP3，manifest 記錄 ffprobe 實測時長；時長差異只提示，不阻擋輸出 |
+| AT-13 | Mock | 實際音檔時長分別短於及長於目標 15% | 兩種情況均可產生有效 MP3，manifest 記錄 ffprobe 實測時長；不因時長偏差顯示提示或阻擋輸出 |
 | AT-14 | Live | 三聲線各合成相同 2 分鐘內容 | 保存試聽檔、紀錄真實時長與成本 |
 | AT-15 | 目前 Windows 開發環境；PyInstaller onedir | 執行 `DreamStory.exe --self-check` 並啟動 GUI；Mock 端到端由本機自動化測試套件驗證 | self-check exit code 0、GUI 程序存活至少 8 秒；Mock E2E、單元與整合測試通過，且無外部 API 呼叫 |
 
@@ -66,3 +66,17 @@
 | DS-13 | 刪除安全與部分失敗 | 注入路徑外、symlink/reparse、共享快取及刪除失敗 | 不刪不安全目標或共用快取；部分失敗顯示失敗路徑並保留可重試的歷史 manifest |
 
 以上測試以 stub、假環境變數及 fake HTTP transport 執行，不呼叫真實 LLM/Azure API；完整驗證需另新增日期化報告，不覆寫既有報告。
+
+## LLM 失敗診斷補充驗收（2026-11-19）
+
+| Case ID | 情境 | 預期 |
+|---|---|---|
+| LDIAG-01 | 模擬 401/403、429 速率/額度、5xx、模型不支援 | UI/manifest 保存安全分類、模型、狀態/允許錯誤碼、request ID、逐次結果與耗時；重試行為維持既有契約 |
+| LDIAG-02 | 模擬網路/TLS、socket/連線階段 timeout、整體 deadline timeout；stub 回應延遲超過 connect timeout 但仍在整體 deadline 內 | 分類可辨識且不包含 host、例外原文、憑證內容；不把 socket timeout 宣稱為純 TCP connect timeout；延遲回應仍可成功完成；HTTPS handler 保留標準憑證與主機名稱驗證 |
+| LDIAG-03 | 模擬格式錯誤、finish_reason refusal/content_filter、message.refusal | 分別呈現 INVALID_LLM_OUTPUT 與 CONTENT_REJECTED；不保存回應本文 |
+| LDIAG-04 | provider message/header 注入 fake API Key、prompt、故事文字 sentinel | 原始 message/body/headers 不進 manifest、UI 或 exception；僅 allowlist provider code/request ID 可保存 |
+| LDIAG-05 | 載入 schema v1/v2 舊 manifest 及新診斷 manifest round-trip | 舊工作 diagnostics 缺省且照常讀取；新診斷欄位受 schema 驗證 |
+| LDIAG-06 | UI 顯示有/無診斷的工作錯誤 | 有診斷顯示安全純量；舊 manifest 沿用既有錯誤文案，不顯示 provider 原始訊息 |
+| LDIAG-07 | 失敗生成工作重試成功 | 重試前清除舊錯誤診斷；成功草稿不殘留前次失敗資訊 |
+
+以上案例只使用 loopback stub、假 opener 與 fake credentials，不呼叫真實 LLM/Azure API。

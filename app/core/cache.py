@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from app.models import JobManifest, JobRequest, SourceType
+from app.models import JobManifest, JobRequest, ProcessingMode, SourceType
 
 
 def canonical_hash(value: Mapping[str, Any] | list[Any] | tuple[Any, ...]) -> str:
@@ -67,21 +67,29 @@ class CrossJobCache:
         model_version: str = "",
         processor_version: str = "v1",
     ) -> str:
-        """Story identity excludes voice/rate so TTS settings do not evict it."""
+        """Build story identity, including rate only when it changes generation guidance."""
         if input_sha256 is None:
             if request.source_type is not SourceType.PROMPT and not request.content:
                 raise ValueError("input_sha256 is required for persisted imported sources")
             input_sha256 = hashlib.sha256(request.content.encode("utf-8")).hexdigest()
-        return canonical_hash({
+        selected_prompt_version = prompt_version or request.prompt_version
+        identity = {
             "source_type": request.source_type.value,
             "processing_mode": request.processing_mode.value,
             "input_sha256": input_sha256,
             "duration_min": request.duration_min,
             "locale": request.locale,
-            "prompt_version": prompt_version or request.prompt_version,
+            "prompt_version": selected_prompt_version,
             "model_version": model_version,
             "processor_version": processor_version,
-        })
+        }
+        if (
+            request.source_type is SourceType.PROMPT
+            and request.processing_mode is ProcessingMode.GENERATE
+            and selected_prompt_version == "v2"
+        ):
+            identity["generation_rate"] = request.rate
+        return canonical_hash(identity)
 
     @classmethod
     def story_key_for_manifest(

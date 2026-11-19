@@ -9,6 +9,7 @@ from app.tts.duration import (
     count_speech_chars,
     duration_gap,
     estimate_speech_seconds,
+    story_generation_char_targets,
 )
 
 
@@ -49,3 +50,31 @@ def test_chars_for_seconds_rounds_up_and_validates() -> None:
         chars_for_seconds(-1.0)
     with pytest.raises(ValueError):
         chars_for_seconds(10.0, rate=0.0)
+
+
+@pytest.mark.parametrize(
+    ("duration_min", "rate", "expected"),
+    [
+        (1, 1.0, (180, 153, 207)),
+        (15, 0.9, (2430, 2065, 2795)),
+        (20, 0.8, (2880, 2448, 3312)),
+        (10000, 1.0, (1800000, 1530000, 2070000)),
+    ],
+)
+def test_story_generation_targets_reuse_rate_aware_duration_conversion(
+    duration_min: int, rate: float, expected: tuple[int, int, int]
+) -> None:
+    """Calculate target and advisory bounds using the shared conversion."""
+    assert story_generation_char_targets(duration_min, rate) == expected
+
+
+def test_story_generation_bounds_round_outward_and_do_not_add_duration_cap() -> None:
+    """Round the soft bounds outward and accept large positive durations."""
+    assert story_generation_char_targets(7, 0.83) == (1046, 889, 1203)
+    assert story_generation_char_targets(5, 0.8, chars_per_minute=200) == (800, 680, 920)
+    target, lower, upper = story_generation_char_targets(1_000_000)
+    assert target == 180_000_000
+    assert lower <= target <= upper
+    for invalid_duration in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            story_generation_char_targets(invalid_duration)  # type: ignore[arg-type]

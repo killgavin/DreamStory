@@ -30,6 +30,7 @@ def self_check() -> int:
         from app.story.prompts import load_prompt
 
         load_prompt("story_v1.txt")
+        load_prompt("story_v2.txt")
         load_prompt("review_v1.txt")
         load_prompt("polish_v1.txt")
     except Exception:

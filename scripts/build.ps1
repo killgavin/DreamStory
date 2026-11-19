@@ -59,7 +59,7 @@ try {
         $packagedRuntimeFile = Join-Path $internalDir $runtimeFile
         if (-not (Test-Path -LiteralPath $packagedRuntimeFile -PathType Leaf)) { throw "Packaged runtime file is missing: $runtimeFile" }
     }
-    foreach ($promptName in @("story_v1.txt", "review_v1.txt", "polish_v1.txt")) {
+    foreach ($promptName in @("story_v1.txt", "story_v2.txt", "review_v1.txt", "polish_v1.txt")) {
         $packagedPrompt = Join-Path $internalDir "prompts\$promptName"
         if (-not (Test-Path -LiteralPath $packagedPrompt -PathType Leaf)) { throw "Packaged resource is missing: $promptName" }
     }

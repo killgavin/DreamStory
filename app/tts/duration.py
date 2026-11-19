@@ -12,6 +12,8 @@ import math
 
 DEFAULT_CHARS_PER_MINUTE = 250.0
 DEFAULT_DURATION_TOLERANCE = 0.15
+STORY_GENERATION_CHARS_PER_MINUTE = 180.0
+STORY_GENERATION_CHAR_TOLERANCE = 0.15
 
 
 def count_speech_chars(text: str) -> int:
@@ -62,3 +64,32 @@ def chars_for_seconds(
     if rate <= 0 or chars_per_minute <= 0:
         raise ValueError("rate and chars_per_minute must be positive")
     return math.ceil(seconds * chars_per_minute * rate / 60.0)
+
+
+def story_generation_char_targets(
+    duration_min: int,
+    rate: float = 1.0,
+    tolerance: float = STORY_GENERATION_CHAR_TOLERANCE,
+    chars_per_minute: float = STORY_GENERATION_CHARS_PER_MINUTE,
+) -> tuple[int, int, int]:
+    """Return target, inclusive lower, and inclusive upper story character guidance.
+
+    Core logic: reuse ``chars_for_seconds`` at the generation baseline of 180
+    characters per minute by default, then round advisory tolerance bounds
+    outward. The explicit pace parameter leaves room for future voice calibration.
+    Key risk: these values guide generation only; they are not a story length
+    limit or an output validation rule.
+    """
+    if isinstance(duration_min, bool) or not isinstance(duration_min, int) or duration_min <= 0:
+        raise ValueError("duration_min must be a positive integer")
+    if tolerance < 0 or tolerance >= 1:
+        raise ValueError("tolerance must be in the range [0, 1)")
+
+    target = chars_for_seconds(
+        duration_min * 60,
+        rate=rate,
+        chars_per_minute=chars_per_minute,
+    )
+    lower = math.floor(target * (1 - tolerance))
+    upper = math.ceil(target * (1 + tolerance))
+    return target, lower, upper

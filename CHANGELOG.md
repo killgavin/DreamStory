@@ -4,10 +4,15 @@
 
 ### Added
 
+- Added duration-based target character guidance to new topic-story prompts: 180 characters per minute at TTS rate 1.0, adjusted by the selected rate, with a soft ±15% range. Length deviation does not reject drafts, block valid audio, or trigger regeneration. Existing 250-character-per-minute draft estimates, editable drafts, resume/history, TTS, and ffprobe duration recording remain in place; measured-audio ±15% notices are not used. Idiom-story mode is deferred.
 - Added a live speech-length estimate under the story editor (`app/tts/duration.py`): character count and estimated reading time (chars × 60 ÷ (250 × rate)) update as text, rate or target duration change, for prompt, paste and TXT sources. When the estimate leaves the target's ±15% advisory band the label turns red with the gap and suggested character count to add or cut, and pressing 產生語音／開始工作 shows a confirmation dialog (warning but user-continuable; declining creates no job and calls no TTS/LLM). This warning does not block valid MP3 output; MP3 validation checks the actual file, not its difference from the target.
 - Added source-bound pronunciation candidates and manually confirmed Bopomofo overrides, with manifest schema v2 and v1 read compatibility.
 - Added chunked, per-request-authorized LLM pronunciation analysis, Azure SAPI phoneme SSML, disposable sentence previews, and child-job pronunciation revisions.
 - Added pronunciation-aware provider, segment, and cross-job cache identities while retaining the prior cache key for empty overrides.
+
+### Fixed
+
+- Fixed LLM requests timing out after the connect timeout while waiting for a slower model response. The urllib transport now applies the configured overall timeout to response reads while retaining the shorter connection timeout and overall wall-clock deadline. Its HTTPS handler also uses the standard verified SSL context without depending on a nonexistent urllib attribute.
 
 ### Changed
 

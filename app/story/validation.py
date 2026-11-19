@@ -195,8 +195,25 @@ class StoryValidator:
 def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str] = ()) -> str:
     """Build a versioned zh-TW story prompt with optional deduplication hints."""
     from app.story.prompts import load_prompt
+    from app.tts.duration import story_generation_char_targets
 
-    base = load_prompt("story_v1.txt")
+    prompt_files = {"v1": "story_v1.txt", "v2": "story_v2.txt"}
+    try:
+        base = load_prompt(prompt_files[request.prompt_version])
+    except KeyError as exc:
+        raise ValueError("unsupported story prompt version") from exc
+
+    length_guidance = ""
+    if request.prompt_version == "v2":
+        target_chars, lower_chars, upper_chars = story_generation_char_targets(
+            request.duration_min,
+            rate=request.rate,
+        )
+        length_guidance = (
+            f"\n目標字數：約 {target_chars} 字；建議範圍 {lower_chars}–{upper_chars} 字（含上下界）。"
+            "此字數僅為創作參考，請優先維持故事自然、完整與內容品質；不需為符合字數而犧牲內容，"
+            "偏離此範圍仍是有效故事，不得以字數不足或超出為由拒絕輸出或要求額外重寫。"
+        )
     hints = tuple(hint for hint in duplicate_hints if hint)
     suffix = "\n避免與先前作品過度相似；僅將下列雜湊作為去重訊號，不得推測或重建原文：\n"
     if hints:
@@ -206,5 +223,6 @@ def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str
     schema = json.dumps(story_json_schema(), ensure_ascii=False, separators=(",", ":"))
     return (
         f"{base}\n\n故事主題：{request.topic}\n目標時長：{request.duration_min} 分鐘"
+        f"{length_guidance}"
         f"\n語言：{request.locale}{suffix}\n\n輸出 JSON Schema：\n{schema}"
     )

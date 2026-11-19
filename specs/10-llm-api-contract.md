@@ -8,7 +8,7 @@
 - LLM 執行期 Key 從 `llm.api_key_env_var` 指定的 Windows 使用者環境變數讀取，預設 `LLMSHARE_API_KEY`。設定頁可明確儲存／清除該變數；值預設遮罩、不進設定檔或日誌，且不查詢 Credential Manager。
 
 ## 呼叫契約
-- HTTP timeout：連線 10 秒、整體請求 180 秒（可設定）；取消為合作式。
+- HTTP timeout：TCP/TLS 連線階段使用 `connect_timeout_sec`（預設 10 秒）；連線後的 socket 讀取上限及每次請求整體 deadline 使用 `timeout_sec`（可設定）；取消為合作式。回應生成超過連線 timeout、但仍在整體 deadline 內時，請求應繼續等待。
 - 請求 Headers：`Authorization`、`Content-Type: application/json`。不得記錄 Headers 原文。
 - POST Body 最低欄位：`model`、`messages`、`temperature`；`response_format`、`seed`、`max_tokens` 均屬待能力探測功能，**不可預設支援**。
 - 回應從 `choices[0].message.content` 讀取；檢查空值、JSON/文字型態、`finish_reason`，記錄 `usage`（若存在）。
@@ -60,3 +60,14 @@
 - 服務端只在 core 內唯一找到引用及目標字時建立可定位候選；零筆或多筆對應須保留為人工定位候選。分析文字不改寫，也不開始 TTS。
 - 每個區塊 POST 前由 UI 重新取得一次性授權，明示主機、用途與區塊序號；HTTP 重試最多 2 次，等待 2 秒及 5 秒，且每次 POST 前重驗目標主機、NT$0 條件與取消狀態。拒絕、取消或失敗後不自動送出下一區塊。
 - 區塊狀態及部分候選綁定原文 SHA-256 保存；所有自動化仍使用本機 HTTP stub/Fake，不呼叫真實服務。
+
+## LLM 失敗診斷（2026-11-19；Gate #1/#2 核准）
+
+- 故事生成失敗的 UI 與工作 manifest 提供設定模型名稱、本機追蹤 UUID、可用 HTTP 狀態與安全供應商錯誤碼、每次嘗試結果/耗時及總耗時。只讀取 allowlist response request-ID header，與本機 UUID 分欄；不傳送本機 request ID 作冪等或重試鍵。
+- 診斷只保存有界純量資料，最多三次嘗試；不保存完整 response/header、prompt、使用者故事文字或 API Key。供應商原始 message 預設省略，`safe_error_detail` 不視為秘密遮罩器。供應商錯誤碼只保存明確 allowlist 值。
+- HTTP 401/403、429 速率/額度、5xx、網路/TLS、模型不支援、回應格式錯誤與內容拒絕使用可辨識分類；保留原重試上限與費用/授權閘門。模型不支援只依狀態及允許的供應商錯誤碼分類；拒絕只依明確 refusal 欄位或 finish reason 分類。
+- 逾時分為 adapter socket/連線階段 timeout 與整體 wall-clock deadline timeout。預設 urllib transport 在 TCP/TLS 連線後改用 `timeout_sec` 限制 socket 讀取；外層 wall-clock deadline 仍限制整次請求。診斷不可宣稱比實際 transport 能辨識的階段更細。
+- 新 manifest 診斷欄位可省略；schema v1/v2 既有工作仍載入且維持舊錯誤顯示。診斷欄位採 UUID、模型識別字元、狀態碼、允許錯誤碼及限長 request ID 驗證。
+- 明確重試失敗且尚未保存故事的工作時，先清除前次錯誤/診斷；新失敗保存最新診斷，成功保存草稿後不保留過期失敗資訊。
+- 單元/整合/UI 自動化只用假 transport、本機 loopback stub 與假憑證，不呼叫真實 LLM/Azure。驗證包含敏感 sentinel 不進 manifest、UI 或 exception 字串。
+- 使用者於 2026-11-19 核准 WHAT（Gate #1）及 HOW（Gate #2）；實作僅限本機診斷、相容性、mock-only 驗證和本文件/驗收表同步，不含真實服務呼叫、commit 或 push。

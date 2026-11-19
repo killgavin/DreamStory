@@ -29,6 +29,7 @@ from app.models import (
     JobManifest,
     JobRequest,
     JobState,
+    LLMDiagnostics,
     PronunciationAnalysisChunk,
     PronunciationAnalysisResult,
     PronunciationCandidate,
@@ -246,7 +247,7 @@ class JobRunner:
             self._mark_cancelled(manifest.job_id, None)
             return self.jobs.load(manifest.job_id)
         except Exception as exc:
-            self._mark_failed(manifest.job_id, None, self._error_code(exc), self._error_detail(exc))
+            self._mark_failed(manifest.job_id, None, self._error_code(exc), self._error_detail(exc), self._error_diagnostics(exc))
             raise
 
     def synthesize_prepared_job(
@@ -625,7 +626,7 @@ class JobRunner:
             self._mark_cancelled(job_id, None)
             return self._draft_outcome(self.jobs.load(job_id))
         except Exception as exc:
-            self._mark_failed(job_id, None, self._error_code(exc), self._error_detail(exc))
+            self._mark_failed(job_id, None, self._error_code(exc), self._error_detail(exc), self._error_diagnostics(exc))
             raise
 
     def _story_service_for(self, mode: ProcessingMode) -> LLMGenerationService:
@@ -872,7 +873,7 @@ class JobRunner:
             return JobOutcome(job_id, manifest.state, self._title(manifest), None, None)
         except Exception as exc:
             code = self._error_code(exc)
-            self._mark_failed(job_id, current_segment, code, self._error_detail(exc))
+            self._mark_failed(job_id, current_segment, code, self._error_detail(exc), self._error_diagnostics(exc))
             raise
 
     def _resolve_story(
@@ -901,6 +902,7 @@ class JobRunner:
                     duration_min=manifest.request.duration_min,
                     locale=manifest.request.locale,
                     prompt_version=manifest.request.prompt_version,
+                    rate=manifest.request.rate,
                 )
                 story = story_service.generate(request, authorization=authorization)
                 story.validate_generated_phases()
@@ -938,6 +940,15 @@ class JobRunner:
     def _move_to_generation(self, manifest: JobManifest) -> JobManifest:
         state = manifest.state
         if state in {JobState.CREATED, JobState.FAILED, JobState.CANCELLED}:
+            if manifest.error_code is not None or manifest.error_detail is not None or manifest.llm_diagnostics is not None:
+                manifest = replace(
+                    manifest,
+                    error_code=None,
+                    error_detail=None,
+                    llm_diagnostics=None,
+                    updated_at=utc_now(),
+                )
+                write_manifest(manifest, self.jobs.manifest_path(manifest.job_id))
             return self.jobs.transition(manifest.job_id, JobState.GENERATING)
         return manifest
 
@@ -954,7 +965,10 @@ class JobRunner:
         except (OSError, ValueError, IndexError):
             return
 
-    def _mark_failed(self, job_id: str, segment_index: int | None, code: str, detail: str | None = None) -> None:
+    def _mark_failed(
+        self, job_id: str, segment_index: int | None, code: str, detail: str | None = None,
+        diagnostics: LLMDiagnostics | None = None,
+    ) -> None:
         """Persist the stable code plus a sanitized diagnostic detail on the failed job."""
         try:
             manifest = self.jobs.load(job_id)
@@ -967,6 +981,7 @@ class JobRunner:
                     state=transition_job(manifest.state, JobState.FAILED),
                     error_code=code,
                     error_detail=detail,
+                    llm_diagnostics=diagnostics,
                     updated_at=utc_now(),
                 )
                 write_manifest(failed, self.jobs.manifest_path(job_id))
@@ -999,6 +1014,11 @@ class JobRunner:
         if message:
             return safe_error_detail(message)
         return type(exc).__name__
+
+    @staticmethod
+    def _error_diagnostics(exc: BaseException) -> LLMDiagnostics | None:
+        diagnostics = getattr(exc, "diagnostics", None)
+        return diagnostics if isinstance(diagnostics, LLMDiagnostics) else None
 
     @staticmethod
     def _title(manifest: JobManifest) -> str:

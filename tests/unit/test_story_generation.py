@@ -3,7 +3,14 @@ import pytest
 from app.llm import FakeLLMAdapter, LLMGenerationService, LLMError, LLMErrorCode
 from app.models import StoryRequest
 from app.story.dedup import content_hash, duplicate_hints
-from app.story.validation import StoryQualityError, StoryValidationError, StoryValidator, validate_topic
+from app.story.validation import (
+    StoryQualityError,
+    StoryValidationError,
+    StoryValidator,
+    story_generation_prompt,
+    validate_topic,
+)
+from app.tts.duration import count_speech_chars, story_generation_char_targets
 
 
 def test_topic_length_and_whitespace_boundaries_have_ui_error_codes():
@@ -22,6 +29,44 @@ def test_fake_provider_returns_valid_original_story_without_network():
     assert story.language == "zh-TW"
     assert len(story.segments) == 4
     assert story.metadata["manual_review_required"] is True
+
+
+def test_story_prompt_v2_contains_target_chars_and_inclusive_suggested_bounds() -> None:
+    """Send the calculated target and inclusive tolerance range to the LLM."""
+    prompt = story_generation_prompt(StoryRequest(
+        topic="星星旅行", duration_min=10, locale="zh-TW", prompt_version="v2", rate=0.9
+    ))
+    assert "目標字數：約 1620 字" in prompt
+    assert "建議範圍 1377–1863 字（含上下界）" in prompt
+    assert "僅為創作參考" in prompt
+    assert "故事主題：星星旅行" in prompt
+    assert "目標時長：10 分鐘" in prompt
+
+
+def test_story_prompt_version_selects_v1_compatibly_and_v2_guidance() -> None:
+    """Keep v1 prompts readable and add length guidance only to v2."""
+    legacy = story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v1"))
+    current = story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v2", rate=1.0))
+    assert "原創睡前故事寫作助手" in legacy
+    assert "目標字數" not in legacy
+    assert "原創睡前故事寫作助手" in current
+    assert "目標字數：約 2700 字" in current
+    with pytest.raises(ValueError, match="unsupported story prompt version"):
+        story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v3"))
+
+
+def test_story_length_guidance_neither_rejects_short_story_nor_causes_retry() -> None:
+    """Allow an otherwise valid short story without length-based retries."""
+    request = StoryRequest("森林", duration_min=60, prompt_version="v2")
+    _, lower_chars, _ = story_generation_char_targets(request.duration_min, request.rate)
+    prompt = story_generation_prompt(request)
+    fake = FakeLLMAdapter()
+    story = LLMGenerationService(fake).generate(request)
+    generated_chars = count_speech_chars(story.title + "".join(segment.text for segment in story.segments))
+    assert f"建議範圍 {lower_chars}–" in prompt
+    assert generated_chars < lower_chars
+    assert story.title == "星星和山谷的夜航"
+    assert len(fake.calls) == 1
 
 
 def test_invalid_json_schema_and_unsafe_content_are_rejected():

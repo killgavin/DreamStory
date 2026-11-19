@@ -22,6 +22,73 @@ class ContractError(ValueError):
     """Raised when persisted or submitted data violates a shared contract."""
 
 
+@dataclass(frozen=True)
+class LLMAttemptDiagnostic:
+    """Bounded, content-free metadata for one remote LLM attempt."""
+
+    attempt: int
+    elapsed_ms: int
+    outcome: str
+    http_status: int | None = None
+    provider_error_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or not 1 <= self.attempt <= 3:
+            raise ContractError("LLM diagnostic attempt must be positive")
+        if isinstance(self.elapsed_ms, bool) or not isinstance(self.elapsed_ms, int) or self.elapsed_ms < 0:
+            raise ContractError("LLM diagnostic elapsed_ms must be nonnegative")
+        allowed_outcomes = {
+            "success", "AUTH_FAILED", "ACCESS_DENIED", "INVALID_LLM_OUTPUT", "RATE_LIMITED",
+            "QUOTA_EXHAUSTED", "UNKNOWN_LIMIT", "COST_POLICY_BLOCKED", "NETWORK_ERROR", "TIMEOUT",
+            "CONNECT_TIMEOUT", "REQUEST_TIMEOUT", "TLS_ERROR", "MODEL_UNSUPPORTED", "CONTENT_REJECTED",
+            "PROVIDER_SERVER_ERROR", "API_ERROR", "STORY_QUALITY_REJECTED", "CANCELLED",
+        }
+        if not isinstance(self.outcome, str) or self.outcome not in allowed_outcomes:
+            raise ContractError("LLM diagnostic outcome is invalid")
+        if self.http_status is not None and (
+            isinstance(self.http_status, bool) or not isinstance(self.http_status, int)
+            or not 100 <= self.http_status <= 599
+        ):
+            raise ContractError("LLM diagnostic HTTP status is invalid")
+        if self.provider_error_code is not None and (
+            not isinstance(self.provider_error_code, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", self.provider_error_code)
+        ):
+            raise ContractError("LLM diagnostic provider error code is invalid")
+
+
+@dataclass(frozen=True)
+class LLMDiagnostics:
+    """Safe summary for one model operation; never contains request/response text."""
+
+    request_id: str
+    model: str
+    elapsed_ms: int
+    attempts: tuple[LLMAttemptDiagnostic, ...]
+    provider_request_id: str | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            UUID(self.request_id)
+        except (ValueError, TypeError, AttributeError):
+            raise ContractError("LLM diagnostic request_id must be a UUID") from None
+        if not isinstance(self.model, str) or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", self.model):
+            raise ContractError("LLM diagnostic model is invalid")
+        if isinstance(self.elapsed_ms, bool) or not isinstance(self.elapsed_ms, int) or self.elapsed_ms < 0:
+            raise ContractError("LLM diagnostic elapsed_ms must be nonnegative")
+        attempts = tuple(self.attempts)
+        if not 1 <= len(attempts) <= 3 or any(not isinstance(item, LLMAttemptDiagnostic) for item in attempts):
+            raise ContractError("LLM diagnostic attempts are invalid")
+        if tuple(item.attempt for item in attempts) != tuple(range(1, len(attempts) + 1)):
+            raise ContractError("LLM diagnostic attempts must be sequential")
+        object.__setattr__(self, "attempts", attempts)
+        if self.provider_request_id is not None and (
+            not isinstance(self.provider_request_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", self.provider_request_id)
+        ):
+            raise ContractError("LLM provider request id is invalid")
+
+
 class JobState(StrEnum):
     CREATED = "CREATED"
     GENERATING = "GENERATING"
@@ -125,8 +192,9 @@ class StoryRequest:
     topic: str
     duration_min: int = 15
     locale: str = "zh-TW"
-    prompt_version: str = "v1"
+    prompt_version: str = "v2"
     seed: int | None = None
+    rate: float = 1.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not 1 <= len(self.topic.strip()) <= 100:
@@ -137,6 +205,8 @@ class StoryRequest:
             raise ContractError("locale must be zh-TW")
         if not self.prompt_version.strip():
             raise ContractError("prompt_version is required")
+        if isinstance(self.rate, bool) or not 0.8 <= float(self.rate) <= 1.0:
+            raise ContractError("rate must be between 0.80 and 1.00")
 
 
 @dataclass(frozen=True)
@@ -150,7 +220,7 @@ class JobRequest:
     locale: str = "zh-TW"
     source_path: str | None = None
     rights_confirmed: bool = False
-    prompt_version: str = "v1"
+    prompt_version: str = "v2"
     output_format: str = "mp3"
 
     def __post_init__(self) -> None:
@@ -618,6 +688,7 @@ class JobManifest:
     duration_sec: float | None = None
     error_code: str | None = None
     error_detail: str | None = None
+    llm_diagnostics: LLMDiagnostics | None = None
     schema_version: int = SCHEMA_VERSION
     source_text_sha256: str | None = None
     pronunciation_candidates: tuple[PronunciationCandidate, ...] = ()
@@ -681,6 +752,8 @@ class JobManifest:
             raise ContractError("duration_sec must be positive when provided")
         if self.error_detail is not None and (not isinstance(self.error_detail, str) or not self.error_detail.strip()):
             raise ContractError("error_detail must be a nonempty string when provided")
+        if self.llm_diagnostics is not None and not isinstance(self.llm_diagnostics, LLMDiagnostics):
+            raise ContractError("llm_diagnostics must use the safe diagnostics contract")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -697,6 +770,7 @@ class JobManifest:
             "duration_sec": self.duration_sec,
             "error_code": self.error_code,
             "error_detail": self.error_detail,
+            "llm_diagnostics": to_primitive(self.llm_diagnostics),
             "source_text_sha256": self.source_text_sha256,
             "pronunciation_candidates": to_primitive(self.pronunciation_candidates),
             "pronunciation_overrides": to_primitive(self.pronunciation_overrides),
@@ -726,6 +800,16 @@ class JobManifest:
             duration_sec=value.get("duration_sec"),
             error_code=value.get("error_code"),
             error_detail=value.get("error_detail"),
+            llm_diagnostics=(
+                LLMDiagnostics(
+                    request_id=value["llm_diagnostics"]["request_id"],
+                    model=value["llm_diagnostics"]["model"],
+                    elapsed_ms=value["llm_diagnostics"]["elapsed_ms"],
+                    attempts=tuple(LLMAttemptDiagnostic(**item) for item in value["llm_diagnostics"]["attempts"]),
+                    provider_request_id=value["llm_diagnostics"].get("provider_request_id"),
+                )
+                if value.get("llm_diagnostics") else None
+            ),
             schema_version=SCHEMA_VERSION,
             source_text_sha256=value.get("source_text_sha256"),
             pronunciation_candidates=tuple(PronunciationCandidate(**item) for item in value.get("pronunciation_candidates", ())),

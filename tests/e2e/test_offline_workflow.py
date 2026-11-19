@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import threading
 from dataclasses import replace
@@ -16,9 +17,11 @@ from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
 from app.core.pipeline import JobStore
 from app.gui.job_runner import JobRunner
-from app.llm.adapter import LLMGenerationService
+from app.llm.adapter import LLMError, LLMErrorCode, LLMGenerationService
 from app.llm.fake import FakeLLMAdapter
-from app.models import JobRequest, JobState, ProcessingMode, SourceType, TTSResult
+from app.models import LLMAttemptDiagnostic, LLMDiagnostics, JobRequest, JobState, ProcessingMode, SourceType, TTSResult
+from app.story.validation import story_generation_prompt
+from app.tts.duration import chars_for_seconds, count_speech_chars
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
@@ -47,6 +50,7 @@ class StubAudioProcessor:
 
 @pytest.mark.parametrize("duration_min", (10, 15, 20))
 def test_at01_at13_prompt_makes_valid_mock_mp3(tmp_path: Path, duration_min: int) -> None:
+    """Keep short Mock drafts reviewable and complete the ffprobe audio flow."""
     output_dir = tmp_path / "輸出 音檔"
     paths = make_paths(tmp_path / "state", output_dir)
     fake = FakeLLMAdapter()
@@ -64,6 +68,20 @@ def test_at01_at13_prompt_makes_valid_mock_mp3(tmp_path: Path, duration_min: int
     assert draft_manifest.state is JobState.DRAFT_READY
     assert draft_manifest.output_path is None
     assert fake.calls and len(fake.calls) == 1
+    story_request, _duplicate_hints = fake.calls[0]
+    assert story_request.rate == request.rate
+    target_chars = chars_for_seconds(
+        duration_min * 60,
+        rate=request.rate,
+        chars_per_minute=180,
+    )
+    prompt = story_generation_prompt(story_request)
+    assert draft_manifest.story is not None
+    lower_chars = math.floor(target_chars * 0.85)
+    upper_chars = math.ceil(target_chars * 1.15)
+    assert all(str(bound) in prompt for bound in (target_chars, lower_chars, upper_chars))
+    story_chars = count_speech_chars("".join(segment.text for segment in draft_manifest.story.segments))
+    assert story_chars < lower_chars  # A valid short Mock draft remains reviewable.
 
     resumed_draft = runner.resume(draft.job_id)
     assert resumed_draft.state is JobState.DRAFT_READY
@@ -213,6 +231,46 @@ def test_generation_failure_can_retry_before_a_draft_is_saved(tmp_path: Path) ->
     assert retried.state is JobState.DRAFT_READY
     assert runner.jobs.get_job_story(job_id) is not None
     assert provider.calls == 2
+
+
+def test_llm_failure_diagnostics_are_persisted_on_the_job(tmp_path: Path) -> None:
+    output_dir = tmp_path / "audio"
+    paths = make_paths(tmp_path / "state", output_dir)
+    diagnostics = LLMDiagnostics(
+        request_id="12345678-1234-5678-1234-567812345678",
+        model="deepseek-v4.1-flash",
+        elapsed_ms=1200,
+        attempts=(LLMAttemptDiagnostic(1, 1200, "REQUEST_TIMEOUT"),),
+    )
+
+    class FailingProvider:
+        def __init__(self):
+            self.calls = 0
+            self.fake = FakeLLMAdapter()
+
+        def generate(self, request, *, authorization=None, duplicate_hints=()):
+            self.calls += 1
+            if self.calls == 1:
+                raise LLMError(LLMErrorCode.REQUEST_TIMEOUT, "overall request deadline expired", diagnostics)
+            return self.fake.generate(request, authorization=authorization, duplicate_hints=duplicate_hints)
+
+    provider = FailingProvider()
+    runner = JobRunner(paths, make_settings(output_dir), story_service=LLMGenerationService(provider))
+    events: list[dict[str, object]] = []
+    request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "森林晚安")
+    with pytest.raises(LLMError):
+        runner.generate_draft(request, progress=events.append)
+    job_id = str(events[0]["job_id"])
+    failed = runner.jobs.load(job_id)
+    assert failed.state is JobState.FAILED
+    assert failed.llm_diagnostics == diagnostics
+    persisted = json.loads(runner.jobs.manifest_path(job_id).read_text(encoding="utf-8"))
+    diagnostics_json = json.dumps(persisted["llm_diagnostics"], ensure_ascii=False)
+    assert "森林晚安" not in diagnostics_json
+    assert "overall request deadline expired" not in diagnostics_json
+    resumed = runner.resume(job_id)
+    assert resumed.state is JobState.DRAFT_READY
+    assert runner.jobs.load(job_id).llm_diagnostics is None
 
 
 def test_direct_import_never_calls_llm_and_resume_keeps_done_segment(tmp_path: Path) -> None:

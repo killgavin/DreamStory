@@ -19,16 +19,36 @@ from app.core.manifest import write_manifest
 from app.gui.job_runner import JobRunner
 from app.llm.adapter import LLMGenerationService
 from app.llm.fake import FakeLLMAdapter
-from app.models import JobRequest, JobState, ProcessingMode, SourceType
+from app.models import JobRequest, JobState, LLMAttemptDiagnostic, LLMDiagnostics, ProcessingMode, SourceType
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
 
 def test_error_code_has_user_visible_message_without_exception_text() -> None:
     message = MainWindow.error_message("INVALID_LLM_OUTPUT")
-    assert "故事格式驗證失敗" in message
+    assert "格式驗證失敗" in message
     assert "API Key" not in message
     assert "authorization" not in message.lower()
+    assert "模型" in MainWindow.error_message("MODEL_UNSUPPORTED")
+    assert "整體請求" in MainWindow.error_message("REQUEST_TIMEOUT")
+    assert "TLS" in MainWindow.error_message("TLS_ERROR")
+
+
+def test_llm_diagnostic_ui_shows_only_validated_scalars() -> None:
+    diagnostics = LLMDiagnostics(
+        request_id="12345678-1234-5678-1234-567812345678",
+        model="deepseek-v4.1-flash",
+        elapsed_ms=3000,
+        attempts=(LLMAttemptDiagnostic(1, 1000, "RATE_LIMITED", 429, "rate_limit_exceeded"),),
+        provider_request_id="provider-req-1",
+    )
+    formatted = MainWindow._format_llm_diagnostics(diagnostics)
+    assert "deepseek-v4.1-flash" in formatted
+    assert diagnostics.request_id in formatted
+    assert "429" in formatted and "rate_limit_exceeded" in formatted
+    assert "1000 ms" in formatted and "3000 ms" in formatted
+    assert "provider-req-1" in formatted
+    assert MainWindow._format_llm_diagnostics(None) is None
 
 
 def test_duration_confirmation_says_target_difference_does_not_block_output(

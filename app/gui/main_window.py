@@ -19,7 +19,7 @@ from app.core.manifest import read_manifest
 from app.gui.job_runner import JobOutcome, JobRunner
 from app.gui.settings_dialog import SettingsDialog
 from app.gui.pronunciation_review_dialog import PronunciationReviewDialog
-from app.models import JobRequest, JobState, ProcessingMode, SourceType
+from app.models import JobRequest, JobState, LLMDiagnostics, ProcessingMode, SourceType
 from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
 from app.llm.adapter import RemoteAuthorization
 from app.tts.duration import chars_for_seconds, count_speech_chars, duration_gap, estimate_speech_seconds
@@ -31,7 +31,7 @@ _ERROR_MESSAGES = {
     "TOPIC_REQUIRED": "請輸入 1 到 100 個字的故事主題。",
     "TOPIC_TOO_LONG": "故事主題最多 100 個字。",
     "TOPIC_INVALID": "故事主題格式不正確。",
-    "INVALID_LLM_OUTPUT": "本機 Mock 故事格式驗證失敗；可以從歷史工作重試。",
+    "INVALID_LLM_OUTPUT": "故事回應格式驗證失敗；可檢查工作診斷後重試。",
     "STORY_QUALITY_REJECTED": "故事未通過內容檢查；請修改主題後重試。",
     "LLM_RETRIES_EXHAUSTED": "故事產生重試已用完；原始匯入文字仍保留。",
     "AUTH_FAILED": "LLM 驗證失敗；請確認已儲存的環境變數 Key。",
@@ -42,6 +42,12 @@ _ERROR_MESSAGES = {
     "COST_POLICY_BLOCKED": "LLM 請求不符合 NT$0 費用政策；工作已停止。",
     "NETWORK_ERROR": "LLM 網路請求失敗；不會自動改連其他服務。",
     "TIMEOUT": "LLM 請求逾時；不會自動改連其他服務。",
+    "CONNECT_TIMEOUT": "LLM 連線／Socket 階段逾時；請檢查網路與服務可用性。",
+    "REQUEST_TIMEOUT": "LLM 整體請求超過時限；可確認模型服務狀態後再決定是否重試。",
+    "TLS_ERROR": "LLM TLS 憑證或交握失敗；請檢查系統時間、網路與憑證環境。",
+    "MODEL_UNSUPPORTED": "目前供應商不支援所選模型；請確認模型 ID。",
+    "CONTENT_REJECTED": "供應商拒絕或過濾了這次內容；系統未保存供應商原始訊息。",
+    "PROVIDER_SERVER_ERROR": "LLM 供應商回報伺服器錯誤；是否重試依既有有限重試政策處理。",
     "API_ERROR": "LLM 請求失敗；錯誤細節已隱藏以保護憑證。",
     "AUDIO_TOOL_MISSING": "找不到 FFmpeg 或 ffprobe；請安裝並加入 PATH 後重試。",
     "AUDIO_OUTPUT_INVALID": "音訊輸出未通過檢查（格式、聲道、取樣率、位元率或時長不符）；未發布不完整 MP3，詳細數據請見下方說明。",
@@ -871,16 +877,18 @@ class MainWindow:
                     self._finish_job()
                 elif kind == "error" and isinstance(payload, tuple):
                     job_id, code, detail = payload
+                    diagnostic_detail = None
                     if job_id:
                         self._active_job_id = str(job_id)
                         try:
                             manifest = self.runner.jobs.load(str(job_id))
+                            diagnostic_detail = self._format_llm_diagnostics(manifest.llm_diagnostics)
                             if manifest.request.source_type is SourceType.PROMPT and manifest.story is not None:
                                 self._current_draft_job_id = str(job_id)
                                 self._set_story_editor_text(self.runner.get_draft_text(str(job_id)))
                         except (OSError, ValueError, TypeError):
                             pass
-                    self._show_error(str(code))
+                    self._show_error(str(code), diagnostic_detail)
                     self._finish_job()
                 elif kind == "pronunciation_prepared" and isinstance(payload, tuple):
                     operation, manifest = payload
@@ -957,6 +965,25 @@ class MainWindow:
             popup = f"{popup}\n\n詳細：{detail}"
         self.status_var.set(status)
         messagebox.showerror("工作失敗", popup, parent=self.root)
+
+    @staticmethod
+    def _format_llm_diagnostics(diagnostics: LLMDiagnostics | None) -> str | None:
+        """Format only validated scalar diagnostics; provider message text is never shown."""
+        if diagnostics is None:
+            return None
+        attempts = ", ".join(
+            f"#{item.attempt} {item.outcome} {item.elapsed_ms} ms"
+            + (f" HTTP {item.http_status}" if item.http_status is not None else "")
+            + (f" provider code {item.provider_error_code}" if item.provider_error_code else "")
+            for item in diagnostics.attempts
+        )
+        detail = (
+            f"模型：{diagnostics.model}；本機追蹤 ID：{diagnostics.request_id}；"
+            f"總耗時：{diagnostics.elapsed_ms} ms；嘗試：{attempts}"
+        )
+        if diagnostics.provider_request_id:
+            detail += f"；供應商 Request ID：{diagnostics.provider_request_id}"
+        return detail
 
     def refresh_history(self) -> None:
         """Reload history and insert revision children beneath their source jobs."""

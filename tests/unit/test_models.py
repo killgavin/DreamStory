@@ -4,6 +4,8 @@ import pytest
 
 from app.models import (
     ContractError,
+    LLMAttemptDiagnostic,
+    LLMDiagnostics,
     JobManifest,
     PronunciationAnalysisChunk,
     PronunciationCandidate,
@@ -45,6 +47,28 @@ def test_duration_and_tts_rate_contracts():
     for rate in (0.79, 1.01):
         with pytest.raises(ContractError):
             JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic", rate=rate)
+
+
+def test_story_request_rate_and_new_prompt_defaults_are_compatible() -> None:
+    """Keep new generation defaults while accepting the selected TTS rate."""
+    story_request = StoryRequest("topic")
+    assert story_request.rate == 1.0
+    assert story_request.prompt_version == "v2"
+    assert JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic").prompt_version == "v2"
+    for rate in (0.8, 0.9, 1.0):
+        assert StoryRequest("topic", rate=rate).rate == rate
+    for rate in (0.79, 1.01, True):
+        with pytest.raises(ContractError):
+            StoryRequest("topic", rate=rate)
+
+
+def test_missing_legacy_manifest_prompt_version_defaults_to_v1() -> None:
+    """Load pre-versioned manifests with the legacy story prompt version."""
+    manifest = JobManifest(request=JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic"))
+    legacy = manifest.to_dict()
+    legacy["request"].pop("prompt_version")
+    restored = JobManifest.from_dict(legacy)
+    assert restored.request.prompt_version == "v1"
 
 
 def test_import_rights_confirmation_is_required_at_submission():
@@ -89,6 +113,32 @@ def test_manifest_round_trip_is_versioned_and_timezone_aware():
     assert restored.schema_version == 2
     assert restored.created_at == now
     assert restored.segments[0].state is SegmentState.PENDING
+
+
+def test_optional_llm_diagnostics_round_trip_and_old_manifest_compatibility():
+    diagnostic = LLMDiagnostics(
+        request_id="12345678-1234-5678-1234-567812345678",
+        model="deepseek-v4.1-flash",
+        elapsed_ms=1250,
+        attempts=(LLMAttemptDiagnostic(1, 1250, "AUTH_FAILED", 401, "invalid_api_key"),),
+        provider_request_id="provider-req-1",
+    )
+    manifest = JobManifest(llm_diagnostics=diagnostic)
+    restored = JobManifest.from_dict(manifest.to_dict())
+    assert restored.llm_diagnostics == diagnostic
+    legacy = manifest.to_dict()
+    legacy.pop("llm_diagnostics")
+    assert JobManifest.from_dict(legacy).llm_diagnostics is None
+    for invalid in ("key=value", "topic story text", "line\nbreak"):
+        with pytest.raises(ContractError):
+            LLMAttemptDiagnostic(1, 1, "ERROR", provider_error_code=invalid)
+    with pytest.raises(ContractError):
+        LLMDiagnostics(
+            request_id=diagnostic.request_id,
+            model="topic text that should not be persisted",
+            elapsed_ms=1,
+            attempts=(LLMAttemptDiagnostic(1, 1, "ERROR"),),
+        )
 
 
 def test_import_manifest_omits_duplicate_story_text():

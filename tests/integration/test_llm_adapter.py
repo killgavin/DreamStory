@@ -1,5 +1,10 @@
 import json
+import socket
+import ssl
 import threading
+import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -10,6 +15,9 @@ from app.llm.adapter import (
     LLMErrorCode,
     OpenAICompatibleAdapter,
     RemoteAuthorization,
+    _NoRedirect,
+    _TimeoutHTTPHandler,
+    _TimeoutHTTPSHandler,
 )
 from app.models import (
     PronunciationAnalysisChunk,
@@ -32,6 +40,11 @@ class StubState:
         self.invalid_completion = False
         self.finish_reason = "stop"
         self.pronunciation_response = None
+        self.provider_error_code = None
+        self.provider_error_message = "slow down"
+        self.provider_request_id = "provider-request-123"
+        self.completion_refusal = False
+        self.response_delay_sec = 0.0
 
 
 @pytest.fixture
@@ -43,10 +56,13 @@ def stub_server():
             size = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(size)
             state.calls.append((self.path, self.headers.get("Authorization") == f"Bearer {state.expected_api_key}", json.loads(raw)))
+            if state.response_delay_sec:
+                time.sleep(state.response_delay_sec)
             status = state.statuses.pop(0) if state.statuses else 200
             self.send_response(status)
             if status == 429:
                 self.send_header("Retry-After", "3")
+            self.send_header("X-Request-ID", state.provider_request_id)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             if status == 200:
@@ -54,6 +70,10 @@ def stub_server():
                     content = json.dumps(state.pronunciation_response, ensure_ascii=False)
                 elif state.polish_response:
                     content = json.dumps({"text": "這是獨立保存的修飾版本。"}, ensure_ascii=False)
+                elif state.completion_refusal:
+                    payload = {"choices": [{"message": {"content": None, "refusal": "restricted"}, "finish_reason": "stop"}]}
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
+                    return
                 elif state.invalid_completion:
                     content = "not-json"
                 else:
@@ -77,13 +97,15 @@ def stub_server():
                     "usage": {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46},
                 }
             elif status == 429:
-                payload = {"error": {"code": state.limit_code, "message": "slow down"}}
+                payload = {"error": {"code": state.provider_error_code or state.limit_code, "message": state.provider_error_message}}
             elif status == 401:
                 payload = {"error": {"code": "invalid_api_key", "message": "no"}}
             elif status == 403:
                 payload = {"error": {"code": "access_denied"}}
             elif status == 402:
                 payload = {"error": {"code": "insufficient_quota"}}
+            elif state.provider_error_code:
+                payload = {"error": {"code": state.provider_error_code, "message": state.provider_error_message}}
             else:
                 payload = {"choices": [{"message": {"content": ""}}]}
             self.wfile.write(json.dumps(payload).encode("utf-8"))
@@ -114,12 +136,21 @@ def stub_server():
         thread.join(timeout=2)
 
 
-def make_adapter(base_url, sleep_calls, *, environ=None):
+def make_adapter(
+    base_url,
+    sleep_calls,
+    *,
+    environ=None,
+    model="deepseek-v4.1-flash",
+    timeout_sec=120,
+    connect_timeout_sec=10,
+):
     settings = LLMSettings(
         base_url=base_url,
+        model=model,
         allow_remote=True,
-        timeout_sec=120,
-        connect_timeout_sec=10,
+        timeout_sec=timeout_sec,
+        connect_timeout_sec=connect_timeout_sec,
     )
     sleeper = sleep_calls.append if hasattr(sleep_calls, "append") else sleep_calls
     resolver = LLMCredentialResolver(
@@ -151,18 +182,92 @@ def test_default_policy_and_unknown_cost_make_zero_requests(stub_server):
     assert state.calls == []
 
 
+def test_default_opener_keeps_proxy_and_redirect_safety_handlers(monkeypatch):
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    adapter = OpenAICompatibleAdapter(LLMSettings())
+    handlers = adapter._opener.handlers
+
+    assert any(isinstance(handler, urllib.request.ProxyHandler) for handler in handlers)
+    proxy_handler = next(handler for handler in handlers if isinstance(handler, urllib.request.ProxyHandler))
+    assert set(proxy_handler.proxies) == {"https"}
+    assert any(isinstance(handler, _NoRedirect) for handler in handlers)
+    assert any(isinstance(handler, _TimeoutHTTPHandler) for handler in handlers)
+    assert any(isinstance(handler, _TimeoutHTTPSHandler) for handler in handlers)
+
+
+def test_https_timeout_handler_uses_standard_context_without_private_attributes(monkeypatch):
+    handler = _TimeoutHTTPSHandler(connect_timeout_sec=10, read_timeout_sec=120)
+    captured = {}
+
+    def fake_do_open(connection, request, **kwargs):
+        captured.update(connection=connection, request=request, kwargs=kwargs)
+        return "stubbed"
+
+    monkeypatch.setattr(handler, "do_open", fake_do_open)
+    result = handler.https_open(urllib.request.Request("https://example.invalid/v1/models"))
+
+    assert result == "stubbed"
+    assert captured["kwargs"] == {"context": handler._context}
+    assert handler._context.check_hostname is True
+    assert handler._context.verify_mode == ssl.CERT_REQUIRED
+    assert captured["connection"].keywords == {
+        "connect_timeout_sec": 10,
+        "read_timeout_sec": 120,
+    }
+
+
 def test_bearer_header_and_story_json_contract(stub_server):
     state, base_url = stub_server
-    adapter = make_adapter(base_url, lambda seconds: None)
+    adapter = make_adapter(base_url, lambda seconds: None, model="beam")
     result = adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
     assert result.title == "山谷的星光"
+    assert state.calls[0][0] == "/v1/chat/completions"
     assert state.calls[0][1] is True
+    assert set(state.calls[0][2]) == {"model", "messages", "temperature"}
+    assert state.calls[0][2]["model"] == "beam"
+    assert [message["role"] for message in state.calls[0][2]["messages"]] == ["system", "user"]
     assert '"const":"zh-TW"' in state.calls[0][2]["messages"][0]["content"]
     assert "unit-test-secret" not in repr(state.calls)
     assert adapter.settings.connect_timeout_sec == 10
     assert adapter.settings.timeout_sec == 120
     assert adapter.last_usage == {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46}
     assert adapter.last_request_id
+    assert adapter.last_diagnostics is not None
+    assert adapter.last_diagnostics.provider_request_id == "provider-request-123"
+
+
+def test_response_read_timeout_uses_overall_timeout_not_connect_timeout(stub_server):
+    """A delayed local response may exceed connect timeout but remain inside request deadline."""
+    state, base_url = stub_server
+    state.response_delay_sec = 0.15
+    adapter = make_adapter(
+        base_url,
+        lambda _seconds: None,
+        timeout_sec=1,
+        connect_timeout_sec=0.05,
+    )
+
+    result = adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
+
+    assert result.title == "山谷的星光"
+    assert len(state.calls) == 1
+
+
+def test_local_stub_receives_v2_duration_length_guidance(
+    stub_server: tuple[StubState, str],
+) -> None:
+    """Send the calculated duration guidance through the local HTTP stub."""
+    state, base_url = stub_server
+    adapter = make_adapter(base_url, lambda seconds: None)
+    request = StoryRequest("森林", duration_min=5, prompt_version="v2", rate=0.8)
+    result = adapter.generate(request, authorization=authorization(base_url))
+    prompt = state.calls[0][2]["messages"][0]["content"]
+    assert result.title == "山谷的星光"
+    assert "目標字數：約 720 字" in prompt
+    assert "建議範圍 612–828 字（含上下界）" in prompt
+    assert len(state.calls) == 1
 
 
 def test_401_maps_without_retry_or_secret_in_error(stub_server):
@@ -276,6 +381,7 @@ def test_unknown_429_does_not_retry(stub_server):
     assert raised.value.code == LLMErrorCode.UNKNOWN_LIMIT
     assert len(state.calls) == 1
     assert sleep_calls == []
+    assert raised.value.diagnostics.attempts[0].provider_error_code is None
     from app.llm.adapter import _HTTPFailure, _classify_http_failure
     error, delay, retryable = _classify_http_failure(_HTTPFailure(429, {}, b'{"error":{"code":"other"}}'))
     assert error.code == LLMErrorCode.UNKNOWN_LIMIT
@@ -317,6 +423,79 @@ def test_truncated_completion_is_rejected(stub_server):
     with pytest.raises(LLMError) as error:
         adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
     assert error.value.code == LLMErrorCode.INVALID_LLM_OUTPUT
+    assert len(state.calls) == 1
+
+
+def test_failure_diagnostics_are_bounded_and_exclude_provider_message_sentinels(stub_server):
+    state, base_url = stub_server
+    state.statuses = [400]
+    state.provider_error_code = "model_not_found"
+    state.provider_error_message = "key=unit-test-secret prompt=森林 story=小鹿"
+    state.provider_request_id = "foreststory"
+    adapter = make_adapter(base_url, lambda seconds: None)
+    with pytest.raises(LLMError) as raised:
+        adapter.generate(StoryRequest("foreststory"), authorization=authorization(base_url))
+    diagnostic = raised.value.diagnostics
+    assert raised.value.code is LLMErrorCode.MODEL_UNSUPPORTED
+    assert diagnostic.model == "deepseek-v4.1-flash"
+    assert diagnostic.provider_request_id is None
+    assert diagnostic.attempts[0].http_status == 400
+    assert diagnostic.attempts[0].provider_error_code == "model_not_found"
+    assert diagnostic.attempts[0].attempt == 1
+    assert diagnostic.elapsed_ms >= diagnostic.attempts[0].elapsed_ms
+    for secret in ("unit-test-secret", "foreststory", "森林", "小鹿", "prompt=", "story="):
+        assert secret not in str(raised.value)
+        assert secret not in repr(diagnostic)
+
+
+def test_content_refusal_has_distinct_safe_classification(stub_server):
+    state, base_url = stub_server
+    state.completion_refusal = True
+    adapter = make_adapter(base_url, lambda seconds: None)
+    with pytest.raises(LLMError) as raised:
+        adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
+    assert raised.value.code is LLMErrorCode.CONTENT_REJECTED
+    assert raised.value.diagnostics.attempts[0].outcome == "CONTENT_REJECTED"
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (socket.timeout("private detail"), LLMErrorCode.CONNECT_TIMEOUT),
+        (urllib.error.URLError(ssl.SSLCertVerificationError("certificate detail")), LLMErrorCode.TLS_ERROR),
+    ],
+)
+def test_socket_timeout_and_tls_errors_are_classified_without_raw_exception_text(stub_server, failure, expected):
+    _state, base_url = stub_server
+    adapter = make_adapter(base_url, lambda seconds: None)
+    adapter._opener = type("FailingOpener", (), {"open": lambda *_args, **_kwargs: (_ for _ in ()).throw(failure)})()
+    with pytest.raises(LLMError) as raised:
+        adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
+    assert raised.value.code is expected
+    assert str(failure) not in str(raised.value)
+    assert len(raised.value.diagnostics.attempts) == 3
+
+
+def test_total_deadline_timeout_is_distinct_from_socket_timeout(stub_server, monkeypatch):
+    import app.llm.adapter as adapter_module
+
+    _state, base_url = stub_server
+    adapter = make_adapter(base_url, lambda seconds: None)
+    monkeypatch.setattr(adapter_module, "_daemon_call", lambda *_args: (_ for _ in ()).throw(adapter_module._TotalRequestTimeout()))
+    with pytest.raises(LLMError) as raised:
+        adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
+    assert raised.value.code is LLMErrorCode.REQUEST_TIMEOUT
+    assert len(raised.value.diagnostics.attempts) == 3
+
+
+def test_nontransient_5xx_is_classified_without_expanding_retry_policy(stub_server):
+    state, base_url = stub_server
+    state.statuses = [501]
+    adapter = make_adapter(base_url, lambda seconds: pytest.fail("501 must not retry"))
+    with pytest.raises(LLMError) as raised:
+        adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
+    assert raised.value.code is LLMErrorCode.PROVIDER_SERVER_ERROR
+    assert raised.value.diagnostics.attempts[0].http_status == 501
     assert len(state.calls) == 1
 
 

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from app.core.cache import CrossJobCache
 from app.core.pipeline import JobStore
 from app.models import JobRequest, ProcessingMode, SourceType
@@ -31,6 +33,57 @@ def test_cross_job_story_cache_hit_skips_factory_and_ignores_voice(tmp_path):
     assert created.path == reused.path
     assert calls == ["called"]
     assert cache.get_for_job(second.job_id, "story").path == reused.path
+
+
+def test_generated_story_cache_varies_by_rate_but_import_cache_does_not(tmp_path: Path) -> None:
+    """Separate v2 target guidance by rate while preserving legacy cache reuse."""
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    generated_slow = prompt_request()
+    generated_fast = JobRequest(
+        SourceType.PROMPT,
+        ProcessingMode.GENERATE,
+        "quiet forest",
+        voice_id="voice-one",
+        rate=1.0,
+    )
+    assert cache.story_key(generated_slow) != cache.story_key(generated_fast)
+
+    legacy_slow = JobRequest(
+        SourceType.PROMPT,
+        ProcessingMode.GENERATE,
+        "quiet forest",
+        rate=0.8,
+        prompt_version="v1",
+    )
+    legacy_fast = JobRequest(
+        SourceType.PROMPT,
+        ProcessingMode.GENERATE,
+        "quiet forest",
+        rate=1.0,
+        prompt_version="v1",
+    )
+    assert cache.story_key(legacy_slow) == cache.story_key(legacy_fast)
+    assert cache.story_key(legacy_slow, prompt_version="v2") != cache.story_key(
+        legacy_fast, prompt_version="v2"
+    )
+
+    imported_slow = JobRequest(
+        SourceType.PASTE,
+        ProcessingMode.DIRECT,
+        "same story",
+        voice_id="voice-one",
+        rate=0.8,
+        rights_confirmed=True,
+    )
+    imported_fast = JobRequest(
+        SourceType.PASTE,
+        ProcessingMode.DIRECT,
+        "same story",
+        voice_id="voice-two",
+        rate=1.0,
+        rights_confirmed=True,
+    )
+    assert cache.story_key(imported_slow) == cache.story_key(imported_fast)
 
 
 def test_voice_change_reuses_story_but_misses_tts_then_hits_for_same_voice(tmp_path):

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import functools
+import http.client
 import json
 import queue
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -14,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 from app.config.settings import LLMSettings
@@ -22,6 +25,8 @@ from app.models import (
     PronunciationAnalysisChunk,
     PronunciationCandidate,
     PronunciationCandidateState,
+    LLMAttemptDiagnostic,
+    LLMDiagnostics,
     StoryRequest,
     StoryResult,
 )
@@ -39,6 +44,12 @@ class LLMErrorCode(StrEnum):
     COST_POLICY_BLOCKED = "COST_POLICY_BLOCKED"
     NETWORK_ERROR = "NETWORK_ERROR"
     TIMEOUT = "TIMEOUT"
+    CONNECT_TIMEOUT = "CONNECT_TIMEOUT"
+    REQUEST_TIMEOUT = "REQUEST_TIMEOUT"
+    TLS_ERROR = "TLS_ERROR"
+    MODEL_UNSUPPORTED = "MODEL_UNSUPPORTED"
+    CONTENT_REJECTED = "CONTENT_REJECTED"
+    PROVIDER_SERVER_ERROR = "PROVIDER_SERVER_ERROR"
     API_ERROR = "API_ERROR"
     STORY_QUALITY_REJECTED = "STORY_QUALITY_REJECTED"
     CANCELLED = "CANCELLED"
@@ -47,10 +58,11 @@ class LLMErrorCode(StrEnum):
 class LLMError(RuntimeError):
     """Safe, UI-friendly LLM error that never includes request secrets."""
 
-    def __init__(self, code: LLMErrorCode, message: str) -> None:
+    def __init__(self, code: LLMErrorCode, message: str, diagnostics: LLMDiagnostics | None = None) -> None:
         self.code = code
         # The detail is the provider-neutral explanation only; request/response payloads stay out.
         self.detail = message
+        self.diagnostics = diagnostics
         super().__init__(f"{code.value}: {message}")
 
 
@@ -86,7 +98,11 @@ class StoryProvider(Protocol):
                  duplicate_hints: tuple[str, ...] = ()) -> StoryResult: ...
 
 
-def _daemon_call(function: Callable[[], bytes], timeout_sec: float) -> bytes:
+class _TotalRequestTimeout(TimeoutError):
+    pass
+
+
+def _daemon_call(function: Callable[[], object], timeout_sec: float) -> object:
     """Enforce a wall-clock bound around urllib's connect/read socket timeout."""
     results: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
 
@@ -100,7 +116,7 @@ def _daemon_call(function: Callable[[], bytes], timeout_sec: float) -> bytes:
     thread.start()
     thread.join(timeout_sec)
     if thread.is_alive():
-        raise TimeoutError("LLM total timeout exceeded")
+        raise _TotalRequestTimeout("LLM total timeout exceeded")
     ok, value = results.get_nowait()
     if ok:
         return value  # type: ignore[return-value]
@@ -112,6 +128,88 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _TimeoutHTTPConnection(http.client.HTTPConnection):
+    """Keep the configured connect timeout while allowing a bounded response read."""
+
+    def __init__(
+        self,
+        host: str,
+        timeout: float | None = None,
+        *,
+        connect_timeout_sec: float,
+        read_timeout_sec: float,
+        **kwargs: Any,
+    ) -> None:
+        self._read_timeout_sec = read_timeout_sec
+        super().__init__(host, timeout=connect_timeout_sec, **kwargs)
+
+    def connect(self) -> None:
+        """Connect with the short connect timeout, then apply the read timeout."""
+        super().connect()
+        if self.sock is not None:
+            self.sock.settimeout(self._read_timeout_sec)
+
+
+class _TimeoutHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS counterpart that separates connect and response-read timeouts."""
+
+    def __init__(
+        self,
+        host: str,
+        timeout: float | None = None,
+        *,
+        connect_timeout_sec: float,
+        read_timeout_sec: float,
+        **kwargs: Any,
+    ) -> None:
+        self._read_timeout_sec = read_timeout_sec
+        super().__init__(host, timeout=connect_timeout_sec, **kwargs)
+
+    def connect(self) -> None:
+        """Complete TCP/TLS setup under the connect timeout, then bound reads."""
+        super().connect()
+        if self.sock is not None:
+            self.sock.settimeout(self._read_timeout_sec)
+
+
+class _TimeoutHTTPHandler(urllib.request.HTTPHandler):
+    """Build HTTP connections with separate connect and response-read limits."""
+
+    def __init__(self, connect_timeout_sec: float, read_timeout_sec: float) -> None:
+        super().__init__()
+        self._connect_timeout_sec = connect_timeout_sec
+        self._read_timeout_sec = read_timeout_sec
+
+    def http_open(self, request: urllib.request.Request) -> Any:
+        connection = functools.partial(
+            _TimeoutHTTPConnection,
+            connect_timeout_sec=self._connect_timeout_sec,
+            read_timeout_sec=self._read_timeout_sec,
+        )
+        return self.do_open(connection, request)
+
+
+class _TimeoutHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS handler with standard TLS validation and separate socket timeouts."""
+
+    def __init__(self, connect_timeout_sec: float, read_timeout_sec: float) -> None:
+        super().__init__()
+        self._connect_timeout_sec = connect_timeout_sec
+        self._read_timeout_sec = read_timeout_sec
+
+    def https_open(self, request: urllib.request.Request) -> Any:
+        connection = functools.partial(
+            _TimeoutHTTPSConnection,
+            connect_timeout_sec=self._connect_timeout_sec,
+            read_timeout_sec=self._read_timeout_sec,
+        )
+        return self.do_open(
+            connection,
+            request,
+            context=self._context,
+        )
 
 
 class OpenAICompatibleAdapter:
@@ -135,10 +233,15 @@ class OpenAICompatibleAdapter:
         )
         self._sleep = sleep
         self._random = random_value
-        self._opener = opener or urllib.request.build_opener(_NoRedirect())
+        self._opener = opener or urllib.request.build_opener(
+            _NoRedirect(),
+            _TimeoutHTTPHandler(settings.connect_timeout_sec, settings.timeout_sec),
+            _TimeoutHTTPSHandler(settings.connect_timeout_sec, settings.timeout_sec),
+        )
         self.temperature = temperature
         self.last_usage: dict[str, object] | None = None
         self.last_request_id: str | None = None
+        self.last_diagnostics: LLMDiagnostics | None = None
 
     def generate(self, request: StoryRequest, *, authorization: RemoteAuthorization | None = None,
                  duplicate_hints: tuple[str, ...] = ()) -> StoryResult:
@@ -157,7 +260,10 @@ class OpenAICompatibleAdapter:
         try:
             return StoryValidator().parse(content)
         except StoryValidationError:
-            raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "model output did not match the story contract") from None
+            raise LLMError(
+                LLMErrorCode.INVALID_LLM_OUTPUT, "model output did not match the story contract",
+                self.last_diagnostics,
+            ) from None
 
     def polish_text(self, text: str, *, authorization: RemoteAuthorization | None = None,
                     cancel_event: object | None = None) -> str:
@@ -260,36 +366,83 @@ class OpenAICompatibleAdapter:
     def _complete(self, body: bytes, api_key: str, *, authorization: RemoteAuthorization | None = None,
                   cancel_event: object | None = None) -> str:
         """Perform bounded retries for one completion request."""
-        last_error: LLMError | None = None
+        attempts: list[LLMAttemptDiagnostic] = []
+        operation_started = time.monotonic()
         self.last_usage = None
         self.last_request_id = str(uuid4())
+        self.last_diagnostics = None
+        provider_request_id: str | None = None
+        protected_texts = _request_message_texts(body)
+
+        def diagnostics() -> LLMDiagnostics:
+            return LLMDiagnostics(
+                request_id=self.last_request_id or str(uuid4()),
+                model=_safe_model_label(self.settings.model, api_key, protected_texts),
+                elapsed_ms=max(0, round((time.monotonic() - operation_started) * 1000)),
+                attempts=tuple(attempts),
+                provider_request_id=provider_request_id,
+            )
+
+        def fail(error: LLMError) -> LLMError:
+            snapshot = diagnostics()
+            self.last_diagnostics = snapshot
+            return LLMError(error.code, error.detail, snapshot)
+
         for attempt in range(3):
+            attempt_started = time.monotonic()
+            provider_request_id = None
             try:
                 if authorization is not None:
                     self._require_authorization(authorization)
                 self._check_cancelled(cancel_event)
-                raw = self._post(body, api_key)
-                self.last_usage = _extract_usage(raw)
-                return _extract_content(raw)
+                response = self._post(body, api_key)
+                provider_request_id = _provider_request_id(response.headers, api_key, protected_texts)
+                self.last_usage = _extract_usage(response.body)
+                content = _extract_content(response.body)
+                attempts.append(LLMAttemptDiagnostic(attempt + 1, _elapsed_ms(attempt_started), "success", response.status))
+                self.last_diagnostics = diagnostics()
+                return content
             except _HTTPFailure as failure:
+                provider_request_id = _provider_request_id(failure.headers, api_key, protected_texts)
                 mapped, _retry_after_value, retryable = _classify_http_failure(failure)
+                provider_code = _safe_provider_code(failure)
+                attempts.append(LLMAttemptDiagnostic(
+                    attempt + 1, _elapsed_ms(attempt_started), mapped.code.value, failure.status, provider_code,
+                ))
                 if not retryable or attempt == 2:
-                    raise mapped from None
+                    raise fail(mapped) from None
                 # Keep the contract's bounded 2s/5s backoff independent of provider headers.
                 self._sleep(2.0 if attempt == 0 else 5.0)
-                last_error = mapped
-            except TimeoutError:
-                last_error = LLMError(LLMErrorCode.TIMEOUT, "LLM request timed out")
+            except _TotalRequestTimeout:
+                error = LLMError(LLMErrorCode.REQUEST_TIMEOUT, "LLM overall request deadline expired")
+                attempts.append(LLMAttemptDiagnostic(attempt + 1, _elapsed_ms(attempt_started), error.code.value))
                 if attempt == 2:
-                    raise last_error from None
+                    raise fail(error) from None
+                self._sleep(2.0 if attempt == 0 else 5.0)
+            except (socket.timeout, TimeoutError) as exc:
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                code = LLMErrorCode.CONNECT_TIMEOUT if isinstance(reason, (socket.timeout, TimeoutError)) else LLMErrorCode.NETWORK_ERROR
+                error = LLMError(code, "LLM connection/socket request timed out" if code is LLMErrorCode.CONNECT_TIMEOUT else "LLM network request failed")
+                attempts.append(LLMAttemptDiagnostic(attempt + 1, _elapsed_ms(attempt_started), error.code.value))
+                if attempt == 2:
+                    raise fail(error) from None
                 self._sleep(2.0 if attempt == 0 else 5.0)
             except (urllib.error.URLError, socket.timeout, OSError) as exc:
-                reason_type = type(exc.reason).__name__ if isinstance(exc, urllib.error.URLError) else type(exc).__name__
-                last_error = LLMError(LLMErrorCode.NETWORK_ERROR, f"LLM network request failed ({reason_type})")
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                if isinstance(reason, (socket.timeout, TimeoutError)):
+                    error = LLMError(LLMErrorCode.CONNECT_TIMEOUT, "LLM connection/socket request timed out")
+                elif isinstance(reason, ssl.SSLError):
+                    error = LLMError(LLMErrorCode.TLS_ERROR, "LLM TLS certificate or handshake failed")
+                else:
+                    error = LLMError(LLMErrorCode.NETWORK_ERROR, "LLM network request failed")
+                attempts.append(LLMAttemptDiagnostic(attempt + 1, _elapsed_ms(attempt_started), error.code.value))
                 if attempt == 2:
-                    raise last_error from None
+                    raise fail(error) from None
                 self._sleep(2.0 if attempt == 0 else 5.0)
-        raise last_error or LLMError(LLMErrorCode.API_ERROR, "LLM request failed")
+            except LLMError as error:
+                attempts.append(LLMAttemptDiagnostic(attempt + 1, _elapsed_ms(attempt_started), error.code.value))
+                raise fail(error) from None
+        raise fail(LLMError(LLMErrorCode.API_ERROR, "LLM request failed"))
 
     @staticmethod
     def _check_cancelled(cancel_event: object | None) -> None:
@@ -309,7 +462,7 @@ class OpenAICompatibleAdapter:
             raise LLMError(LLMErrorCode.AUTH_FAILED, "API key is not configured")
         url = self.settings.base_url.rstrip("/") + "/models"
         try:
-            raw = self._get(url, api_key)
+            raw = self._get(url, api_key).body
         except _HTTPFailure as failure:
             error, _, _ = _classify_http_failure(failure)
             raise error from None
@@ -336,18 +489,18 @@ class OpenAICompatibleAdapter:
             raise LLMError(LLMErrorCode.AUTH_FAILED, "API key is not configured")
         return resolved.value
 
-    def _post(self, body: bytes, api_key: str) -> bytes:
+    def _post(self, body: bytes, api_key: str) -> _HTTPResponse:
         url = self.settings.base_url.rstrip("/") + "/chat/completions"
         request = urllib.request.Request(url, data=body, method="POST", headers={
             "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
         })
         return self._request(request)
 
-    def _get(self, url: str, api_key: str) -> bytes:
+    def _get(self, url: str, api_key: str) -> _HTTPResponse:
         request = urllib.request.Request(url, method="GET", headers={"Authorization": f"Bearer {api_key}"})
         return self._request(request)
 
-    def _request(self, request: urllib.request.Request) -> bytes:
+    def _request(self, request: urllib.request.Request) -> _HTTPResponse:
         def open_read() -> tuple[int, dict[str, str], bytes]:
             with self._opener.open(request, timeout=self.settings.connect_timeout_sec) as response:
                 return response.status, dict(response.headers.items()), response.read()
@@ -363,7 +516,14 @@ class OpenAICompatibleAdapter:
             raise
         if status < 200 or status >= 300:
             raise _HTTPFailure(status, headers, body)
-        return body
+        return _HTTPResponse(status, headers, body)
+
+
+@dataclass(frozen=True)
+class _HTTPResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
 
 
 class _HTTPFailure(Exception):
@@ -381,13 +541,20 @@ def _extract_content(raw: bytes) -> str:
         payload = json.loads(raw.decode("utf-8"))
         choice = payload["choices"][0]
         finish_reason = choice.get("finish_reason")
+        message = choice.get("message", {})
+        if finish_reason in {"content_filter", "refusal"} or (
+            isinstance(message, dict) and isinstance(message.get("refusal"), str) and message["refusal"].strip()
+        ):
+            raise LLMError(LLMErrorCode.CONTENT_REJECTED, "provider refused or filtered the requested content")
         if finish_reason not in (None, "stop"):
             raise ValueError("completion did not finish normally")
-        content = choice["message"]["content"]
+        content = message["content"]
         if not isinstance(content, str) or not content.strip():
             raise ValueError("empty content")
         return content
-    except (UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError):
+    except LLMError:
+        raise
+    except (UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError, AttributeError):
         raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "completion response was empty or invalid") from None
 
 
@@ -415,9 +582,64 @@ def _classify_http_failure(failure: _HTTPFailure) -> tuple[LLMError, float | Non
         if any(token in f"{code} {message}" for token in ("rate_limit", "rate limit", "too_many_requests")):
             return LLMError(LLMErrorCode.RATE_LIMITED, "provider rate limit reached"), retry_after, True
         return LLMError(LLMErrorCode.UNKNOWN_LIMIT, "provider limit could not be classified"), None, False
-    if failure.status in {500, 502, 503, 504}:
-        return LLMError(LLMErrorCode.API_ERROR, "provider had a temporary server error"), None, True
+    if failure.status in {400, 404} and any(
+        token in code for token in ("model_not_found", "model_not_supported", "unsupported_model", "invalid_model")
+    ):
+        return LLMError(LLMErrorCode.MODEL_UNSUPPORTED, "configured model is not supported by the provider"), None, False
+    if 500 <= failure.status <= 599:
+        retryable = failure.status in {500, 502, 503, 504}
+        return LLMError(LLMErrorCode.PROVIDER_SERVER_ERROR, "provider returned a server error"), None, retryable
     return LLMError(LLMErrorCode.API_ERROR, f"provider returned HTTP {failure.status}"), None, False
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, round((time.monotonic() - started) * 1000))
+
+
+def _safe_model_label(model: str, api_key: str, protected_texts: tuple[str, ...]) -> str:
+    safe = model.isascii() and len(model) <= 200 and all(char.isalnum() or char in "_.:/-" for char in model)
+    echoed = any(len(text) >= 4 and model in text for text in protected_texts)
+    return model if safe and (not api_key or api_key not in model) and not echoed else "unavailable"
+
+
+def _safe_provider_code(failure: _HTTPFailure) -> str | None:
+    error = failure.payload.get("error", {}) if isinstance(failure.payload, dict) else {}
+    value = error.get("code") if isinstance(error, dict) else None
+    if not isinstance(value, str) or not 1 <= len(value) <= 80:
+        return None
+    allowed = {
+        "invalid_api_key", "access_denied", "insufficient_quota", "quota_exceeded",
+        "rate_limit_exceeded", "rate_limited", "too_many_requests", "model_not_found",
+        "model_not_supported", "unsupported_model", "invalid_model",
+    }
+    return value if value.lower() in allowed else None
+
+
+def _provider_request_id(
+    headers: dict[str, str], api_key: str, protected_texts: tuple[str, ...],
+) -> str | None:
+    """Read only bounded request-id headers; never retain arbitrary response headers."""
+    for name, value in headers.items():
+        if name.lower() in {"x-request-id", "request-id"} and isinstance(value, str):
+            candidate = value.strip()
+            if (1 <= len(candidate) <= 100 and all(char.isalnum() or char in "_.:-" for char in candidate)
+                    and (not api_key or api_key not in candidate)
+                    and not any(len(candidate) >= 4 and candidate in text for text in protected_texts)):
+                return candidate
+    return None
+
+
+def _request_message_texts(body: bytes) -> tuple[str, ...]:
+    """Extract request message text only for in-memory echo rejection, never persistence."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+        messages = payload.get("messages", ()) if isinstance(payload, dict) else ()
+        return tuple(
+            item["content"] for item in messages
+            if isinstance(item, dict) and isinstance(item.get("content"), str)
+        )
+    except (UnicodeError, json.JSONDecodeError, AttributeError, TypeError):
+        return ()
 
 
 def _retry_after(headers: dict[str, str]) -> float | None:
