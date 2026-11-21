@@ -90,11 +90,11 @@ def test_static_notes_are_removed_and_request_buttons_are_merged(tmp_path, monke
         # Status feedback (footer) is still present and is not treated as a note.
         assert dialog.status.get()
 
-        # Provider offers azure only.
+        # Provider offers azure for production and mock for offline flow testing.
         combos = [item for item in widgets if item.winfo_class() in {"TCombobox", "Combobox"}]
         provider_values = [item.cget("values") for item in combos]
-        assert ("azure",) in provider_values
-        assert not any("mock" in tuple(values) for values in provider_values)
+        assert ("azure", "mock") in provider_values
+        assert any("mock" in tuple(values) for values in provider_values)
     finally:
         dialog._close()
         root.destroy()

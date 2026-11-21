@@ -236,3 +236,12 @@ couldn't read file ".../tk8.6/ttk/scrollbar.tcl": no such file or directory
 | `test_core_atomic.py` + `test_core_pipeline.py` + `test_core_cache.py` + `test_audio_output.py` | 38 passed |
 
 唯一 skip 為 `tests/integration/test_azure_speech_gui.py:55`：本機 Tk 執行期（venv base 位於 Codex runtime）偶發 `invalid command name "tcl_findLibrary"`，屬環境限制，與本次修改無關，測試本身已有 skip guard。
+
+### 後續調整（2026-11-20）：mock 加回 Provider 選單
+
+使用者需要以 mock 實測流程，因此 `app/gui/settings_dialog.py` 的 Provider 下拉改回 `("azure", "mock")`：
+
+- 選 `mock` 可直接儲存並生效，不再有「已停用」提示或強制改寫為 `azure` 的確認對話框。
+- 改為顯示 `MOCK_PROVIDER_NOTICE`（提示音、無朗讀、不需 Key／Region、不得作為語音品質驗收），切換 Provider 時即時更新。
+- `_save()` 以使用者選擇的 provider 寫入，並驗證必須是 `TTS_PROVIDER_CHOICES` 之一。
+- 對應測試：`test_mock_provider_is_selectable_and_saves_without_extra_prompt`、`test_switching_from_mock_to_azure_persists_azure`，以及 layout 測試改為斷言 `("azure", "mock")`；全套 254 passed。

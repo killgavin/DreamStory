@@ -193,8 +193,8 @@ class AppSettings:
         # v1 used Credential Manager and older files recorded mock_mode. Both
         # are unknown fields now and are discarded while all other non-secret
         # preferences are kept. A retired llm provider "mock" normalizes to the
-        # only supported provider; tts provider "mock" is a legacy value that is
-        # preserved unchanged until its dedicated re-evaluation.
+        # only supported provider; tts provider "mock" remains a first-class
+        # offline test provider and is preserved unchanged.
         llm_section.pop("api_key_storage", None)
         llm_section.pop("mock_mode", None)
         if llm_section.get("provider") == "mock":

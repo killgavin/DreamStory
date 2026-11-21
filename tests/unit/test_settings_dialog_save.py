@@ -1,7 +1,8 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
-from app.config.settings import AppSettings, load_settings
-from app.gui.settings_dialog import SettingsDialog
+from app.config.settings import AppSettings, load_settings, save_settings
+from app.gui.settings_dialog import MOCK_PROVIDER_NOTICE, SettingsDialog
 
 
 class FakeVar:
@@ -43,6 +44,8 @@ def make_dialog(tmp_path):
     dialog.azure_region = FakeVar("eastus")
     dialog.region_env_name = FakeVar("AZURE_SPEECH_REGION")
     dialog.azure_provider = FakeVar("azure")
+    dialog.provider_notice = FakeVar("")
+    dialog.window = None
     dialog.azure_key_env_name = FakeVar("CUSTOM_AZURE_KEY")
     dialog.azure_key = FakeVar("another-secret-sentinel")
     dialog.candidate_voice_list = FakeList(("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"))
@@ -76,6 +79,63 @@ def test_save_nonsecret_settings_without_persisting_key_fields(tmp_path):
     assert "another-secret-sentinel" not in payload
     assert "api_key_storage" not in payload
     assert "Windows 使用者環境變數" in dialog.status.get()
+
+
+def make_mock_dialog(tmp_path):
+    """Build a dialog whose saved provider is the offline mock fixture."""
+    dialog = make_dialog(tmp_path)
+    dialog.settings = replace(AppSettings(), tts=replace(AppSettings().tts, provider="mock"))
+    dialog.azure_provider = FakeVar("mock")
+    dialog.provider_notice = FakeVar(MOCK_PROVIDER_NOTICE)
+    save_settings(dialog.settings, dialog.paths.settings_file)
+    return dialog
+
+
+def test_mock_provider_is_selectable_and_saves_without_extra_prompt(monkeypatch, tmp_path):
+    dialog = make_mock_dialog(tmp_path)
+    saved = []
+    dialog.on_saved = saved.append
+    prompts = []
+    monkeypatch.setattr(
+        "app.gui.settings_dialog.messagebox.askyesno",
+        lambda *args, **kwargs: prompts.append(args) or True,
+    )
+
+    dialog._save()
+
+    assert prompts == []  # mock is a supported provider, not a legacy value.
+    assert len(saved) == 1
+    assert load_settings(dialog.paths.settings_file).tts.provider == "mock"
+    assert "已儲存" in dialog.status.get()
+
+
+def test_switching_from_mock_to_azure_persists_azure(monkeypatch, tmp_path):
+    dialog = make_mock_dialog(tmp_path)
+    saved = []
+    dialog.on_saved = saved.append
+    # Selecting azure in the readonly combobox updates the variable and the notice.
+    dialog.azure_provider.set("azure")
+    dialog._on_provider_changed()
+
+    dialog._save()
+
+    assert dialog.provider_notice.get() == ""
+    assert load_settings(dialog.paths.settings_file).tts.provider == "azure"
+    assert len(saved) == 1
+
+
+def test_azure_provider_save_never_asks_for_confirmation(monkeypatch, tmp_path):
+    dialog = make_dialog(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        "app.gui.settings_dialog.messagebox.askyesno",
+        lambda *args, **kwargs: calls.append(args) or True,
+    )
+
+    dialog._save()
+
+    assert calls == []
+    assert load_settings(dialog.paths.settings_file).tts.provider == "azure"
 
 
 def test_invalid_duration_or_empty_voice_candidates_prevents_save(tmp_path):

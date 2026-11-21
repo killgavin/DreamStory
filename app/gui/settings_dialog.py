@@ -38,6 +38,15 @@ from app.tts.errors import TTSAuthError, TTSError
 from app.tts.providers import AzureTTSAdapter, AzureVoice
 
 
+TTS_PROVIDER_CHOICES = ("azure", "mock")
+
+MOCK_PROVIDER_NOTICE = (
+    "mock 為離線測試用提示音，不含故事朗讀，也不會呼叫 Azure、不需要 Key 與 Region；"
+    "僅供流程測試，不可作為語音品質驗收。"
+)
+AZURE_PROVIDER_NOTICE = ""
+
+
 def is_loopback_url(base_url: str) -> bool:
     try:
         parsed = urlsplit(base_url)
@@ -87,6 +96,12 @@ class SettingsDialog:
         self.azure_key = StringVar(value=os.environ.get(settings.tts.api_key_env_var, ""))
         self.azure_key_visible = BooleanVar(value=False)
         self.azure_provider = StringVar(value=settings.tts.provider)
+        # Both providers stay selectable: "mock" is an offline fixture used for
+        # end-to-end flow testing, "azure" is the production provider. The
+        # notice below the dropdown explains what mock does and does not do.
+        self.provider_notice = StringVar(
+            value=MOCK_PROVIDER_NOTICE if settings.tts.provider == "mock" else AZURE_PROVIDER_NOTICE
+        )
         # Region holds the settings.json fallback slug; the dropdown shows a
         # Chinese label while the env-var column shows the effective override.
         self.azure_region = StringVar(value=settings.tts.region)
@@ -153,8 +168,17 @@ class SettingsDialog:
         tts.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         tts.columnconfigure(1, weight=1)
         ttk.Label(tts, text="Provider").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Combobox(tts, textvariable=self.azure_provider, state="readonly", values=("azure",), width=18).grid(
-            row=0, column=1, sticky="w", pady=3
+        self.provider_combo = ttk.Combobox(
+            tts,
+            textvariable=self.azure_provider,
+            state="readonly",
+            values=TTS_PROVIDER_CHOICES,
+            width=18,
+        )
+        self.provider_combo.grid(row=0, column=1, sticky="w", pady=3)
+        self.provider_combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
+        ttk.Label(tts, textvariable=self.provider_notice, foreground="#b45309", wraplength=420).grid(
+            row=0, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3
         )
         ttk.Label(tts, text="Azure Speech Region").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
         region_row = ttk.Frame(tts)
@@ -523,17 +547,30 @@ class SettingsDialog:
         if selected:
             self.output_dir.set(selected)
 
+    def _on_provider_changed(self, *_args: object) -> None:
+        """Explain the selected provider, especially that mock is a test fixture."""
+        self.provider_notice.set(
+            MOCK_PROVIDER_NOTICE if self.azure_provider.get() == "mock" else AZURE_PROVIDER_NOTICE
+        )
+
     def _save(self) -> None:
         try:
             durations = parse_duration_options(self.duration_options.get())
             llm_env_name = validate_environment_variable_name(self.llm_key_env_name.get().strip())
             azure_env_name = validate_environment_variable_name(self.azure_key_env_name.get().strip())
+            provider = self.azure_provider.get()
+            if provider not in TTS_PROVIDER_CHOICES:
+                raise SettingsError("unsupported TTS provider")
             candidates = tuple(self.candidate_voice_list.get(index) for index in range(self.candidate_voice_list.size()))
             if not candidates:
                 raise SettingsError("at least one voice candidate is required")
             duration_default = self.settings.story.duration_min
             if duration_default not in durations:
                 duration_default = 15 if 15 in durations else durations[0]
+        except (SettingsError, OSError, ValueError, TypeError):
+            self.status.set("設定未儲存；請檢查 TTS Provider、環境變數名稱、時長清單、聲線候選與其他欄位。")
+            return
+        try:
             updated = replace(
                 self.settings,
                 llm=replace(
@@ -547,7 +584,7 @@ class SettingsDialog:
                     self.settings.tts,
                     region=resolve_azure_region(self.azure_region.get(), environ={}),
                     region_env_var=validate_environment_variable_name(self.region_env_name.get().strip()),
-                    provider=self.azure_provider.get(),
+                    provider=provider,
                     api_key_env_var=azure_env_name,
                     voice_candidates=candidates,
                     voice_id=self.settings.tts.voice_id if self.settings.tts.voice_id in candidates else candidates[0],

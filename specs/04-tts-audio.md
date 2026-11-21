@@ -1,6 +1,8 @@
 # TTS 與音訊規格（RC5）
 
-正式 TTS Provider 為 Azure Speech。Mock TTS 維持預設離線 provider；Azure Speech 可由使用者明確選擇及觸發，真實服務、帳務與聲線驗收仍依 13-azure-deferred.md 留在階段 E。
+正式 TTS Provider 為 Azure Speech，也是 `settings.tts.provider` 的預設值；Azure Speech 只能由使用者明確觸發，真實服務、帳務與聲線驗收仍依 13-azure-deferred.md 留在階段 E。
+
+設定畫面的 Provider 欄位同時提供 `mock`，作為**離線測試用 fixture**（`MockTTSAdapter` + `TTSService` 注入）：輸出可解碼的提示音 WAV，不含故事朗讀，不需要 Azure Key／Region，也不會呼叫任何遠端服務。它用於驗證完整工作流程（分段、快取、合併、MP3 輸出），不構成語音品質或聲線驗收，也不得取代 Azure 的真實合成驗證。設定為 `mock` 時畫面會顯示對應說明。
 
 ## 快取
 - 故事快取鍵：SHA256(canonical JSON(topic, duration, locale, model, endpoint_identifier, prompt_version, schema_version, generation_parameters))。
