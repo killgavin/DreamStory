@@ -13,6 +13,8 @@
 ### Fixed
 
 - Fixed LLM requests timing out after the connect timeout while waiting for a slower model response. The urllib transport now applies the configured overall timeout to response reads while retaining the shorter connection timeout and overall wall-clock deadline. Its HTTPS handler also uses the standard verified SSL context without depending on a nonexistent urllib attribute.
+- Fixed the full test suite hanging indefinitely: `MainWindow._show_error` opened a modal `messagebox.showerror`, and GUI tests that triggered an error path (e.g. empty topic → `TOPIC_REQUIRED`) blocked in the Tk event loop forever, aborting the run at 54% with 99 spurious errors. A suite-wide `tests/conftest.py` fixture now records dialogs instead of displaying them, and `faulthandler_timeout` is set so any future hang dumps a stack trace.
+- Fixed the intermittent `PermissionError [WinError 5]` during long offline mock imports. A 104-segment job performs 216 manifest writes and 535 `os.replace` calls; third-party antivirus real-time scanning (PC-cillin) briefly holds handles on freshly written `.tmp` files, so a single random segment failed. Manifest, cache and segment promotion now go through `app/core/atomic.replace_atomically`, which retries only transient sharing violations (WinError 5/32) with bounded backoff and still fails fast on real errors.
 
 ### Changed
 

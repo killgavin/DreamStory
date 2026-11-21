@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from app.core.atomic import replace_atomically
 from app.models import JobManifest, JobRequest, ProcessingMode, SourceType
 
 
@@ -172,14 +173,14 @@ class CrossJobCache:
             if temp.stat().st_size == 0:
                 raise ValueError("cache artifacts cannot be empty")
             digest = file_sha256(temp)
-            os.replace(temp, destination)
+            replace_atomically(temp, destination)
             checksum = destination.with_suffix(".sha256")
             fd, checksum_temp_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".sha256.tmp", dir=destination.parent)
             with os.fdopen(fd, "w", encoding="ascii") as stream:
                 stream.write(digest)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(checksum_temp_name, checksum)
+            replace_atomically(checksum_temp_name, checksum)
             return destination
         except BaseException:
             try:
@@ -210,7 +211,7 @@ class CrossJobCache:
                 json.dump(refs, stream, ensure_ascii=False, sort_keys=True)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temp_name, path)
+            replace_atomically(temp_name, path)
 
     def get_for_job(self, job_id: str, kind: str, *, segment_index: int | None = None) -> CacheResolution | None:
         if kind not in {"story", "tts"}:

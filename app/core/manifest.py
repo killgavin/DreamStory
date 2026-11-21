@@ -7,6 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from app.core.atomic import replace_atomically
 from app.models import JobManifest
 
 
@@ -24,7 +25,7 @@ def write_manifest(manifest: JobManifest, path: str | Path) -> Path:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_name, target)
+        replace_atomically(temp_name, target)
     except OSError:
         try:
             os.unlink(temp_name)

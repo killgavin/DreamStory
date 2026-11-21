@@ -9,3 +9,4 @@ dependencies = []
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+faulthandler_timeout = 120

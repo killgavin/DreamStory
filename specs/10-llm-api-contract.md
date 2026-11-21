@@ -18,7 +18,7 @@
 - 模型清單載入失敗不阻止手動輸入 Model ID。
 
 ## 零成本閘門（強制）
-1. 預設 `mock_mode=true`、`allow_remote=false`，不可自動送出任何 LLM 遠端請求。
+1. 預設 `allow_remote=false`，不可自動送出任何 LLM 遠端請求。舊版 `llm.mock_mode` 欄位已移除；載入含該欄位的舊設定時直接丟棄，LLM provider 只支援 `openai-compatible`（舊值 `mock` 於載入時正規化）。
 2. 僅在使用者啟用遠端模式、核准目標主機，並有可核實的零費用條件時才允許呼叫。
 3. 未知帳務政策、需綁付費帳戶且無硬限制，回傳 `COST_POLICY_BLOCKED`。
 4. API Key 存在不代表允許計費；禁止自動切換到其他模型或供應商。

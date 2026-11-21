@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import wave
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
+from app.core.atomic import replace_atomically
 from app.core.cache import canonical_hash, file_sha256, validated_cache_file
 from app.core.manifest import read_manifest, write_manifest
 from app.core.state import transition_job, transition_segment
@@ -423,11 +423,11 @@ class JobStore:
             raise ValueError("segment artifact must be a nonempty temporary file")
         final.parent.mkdir(parents=True, exist_ok=True)
         digest = file_sha256(temporary)
-        os.replace(temporary, final)
+        replace_atomically(temporary, final)
         checksum_path = final.with_suffix(final.suffix + ".sha256")
         checksum_temp = checksum_path.with_suffix(checksum_path.suffix + ".tmp")
         checksum_temp.write_text(digest, encoding="ascii")
-        os.replace(checksum_temp, checksum_path)
+        replace_atomically(checksum_temp, checksum_path)
         return self.set_segment_state(
             job_id, index, SegmentState.DONE, cache_key=cache_key, file_path=str(final.resolve())
         )
@@ -702,11 +702,11 @@ class JobStore:
                     source_digest = file_sha256(source)
                     if file_sha256(staged) != source_digest:
                         raise ValueError("copied parent WAV failed checksum verification")
-                    os.replace(staged, target)
+                    replace_atomically(staged, target)
                     checksum = target.with_suffix(target.suffix + ".sha256")
                     checksum_temp = checksum.with_suffix(checksum.suffix + ".tmp")
                     checksum_temp.write_text(source_digest, encoding="ascii")
-                    os.replace(checksum_temp, checksum)
+                    replace_atomically(checksum_temp, checksum)
                     child_records[index] = replace(
                         child_records[index],
                         state=SegmentState.DONE,
