@@ -218,3 +218,164 @@ def test_pronunciation_digest_is_ordered_canonically_and_empty_is_legacy_compati
     assert canonical_pronunciation_digest(()) is None
     assert canonical_pronunciation_digest((first, second)) == canonical_pronunciation_digest((second, first, inactive))
     assert canonical_pronunciation_digest((first,), "2") != canonical_pronunciation_digest((first,), "1")
+
+
+def _idiom_research(**overrides):
+    from app.models import IdiomResearch, ResearchSource, ResearchVerificationStatus
+
+    source = ResearchSource(
+        title="教育部《成語典》：畫蛇添足",
+        locator="https://dict.idioms.moe.edu.tw/idiomView.jsp?ID=123",
+        publisher="教育部",
+        retrieved_via="fixture",
+    )
+    values = dict(
+        idiom="畫蛇添足",
+        meaning="多做無益，反而破壞原本的成果。",
+        source_title=source.title,
+        core_event="楚國門客比賽畫蛇，先畫完的人又替蛇添足。",
+        causality="先畫完的人自認有餘裕，於是替蛇添足。",
+        outcome="添足的蛇不成蛇，該門客失去原本的酒。",
+        moral="做事應恰如其分，過度添加反而敗事。",
+        sources=(source,),
+        immutable_facts=("先畫完蛇的人又替蛇添足。",),
+        verification_status=ResearchVerificationStatus.VERIFIED,
+    )
+    values.update(overrides)
+    return IdiomResearch(**values)
+
+
+def _idiom_manifest(**overrides):
+    from app.models import JobManifest, StoryKind
+
+    request = JobRequest(
+        SourceType.PROMPT,
+        ProcessingMode.GENERATE,
+        "畫蛇添足",
+        story_kind=StoryKind.IDIOM,
+    )
+    values = dict(request=request)
+    values.update(overrides)
+    return JobManifest(**values)
+
+
+def test_idiom_story_kind_requires_prompt_generate_source():
+    from app.models import StoryKind
+
+    for source_type, mode in (
+        (SourceType.PASTE, ProcessingMode.GENERATE),
+        (SourceType.PROMPT, ProcessingMode.POLISH),
+        (SourceType.TXT, ProcessingMode.DIRECT),
+    ):
+        with pytest.raises(ContractError, match="prompt/generate"):
+            JobRequest(
+                source_type,
+                mode,
+                "畫蛇添足",
+                source_path=None,
+                rights_confirmed=True,
+                story_kind=StoryKind.IDIOM,
+            )
+
+
+def test_idiom_research_verified_requires_a_retrieved_source():
+    from app.models import ResearchVerificationStatus
+
+    with pytest.raises(ContractError, match="at least one retrieved source"):
+        _idiom_research(sources=(), verification_status=ResearchVerificationStatus.VERIFIED)
+    # PARTIAL/UNVERIFIED may legitimately carry no source.
+    assert _idiom_research(sources=(), verification_status=ResearchVerificationStatus.UNVERIFIED).sources == ()
+
+
+def test_story_request_rejects_research_on_an_original_story():
+    from app.models import StoryKind
+
+    research = _idiom_research()
+    with pytest.raises(ContractError, match="only valid for idiom"):
+        StoryRequest("畫蛇添足", story_kind=StoryKind.ORIGINAL, research=research)
+    assert StoryRequest("畫蛇添足", story_kind=StoryKind.IDIOM, research=research).research is research
+
+
+def test_manifest_round_trip_preserves_story_kind_research_and_review():
+    from app.models import ReviewStatus, StoryKind, StoryResult, StorySegment
+
+    research = _idiom_research()
+    story = StoryResult(
+        title="畫蛇添足的故事",
+        language="zh-TW",
+        segments=(StorySegment(0, "楚國門客比賽畫蛇，先畫完的人又替蛇添足。"),),
+        metadata={"characters": []},
+    )
+    manifest = _idiom_manifest(
+        story=story,
+        research=research,
+        review_status=ReviewStatus.UNVERIFIED,
+        review_reasons=("研究資料僅部分查證。",),
+    )
+
+    legacy_json = manifest.to_dict()
+    restored = JobManifest.from_dict(legacy_json)
+
+    assert restored.request.story_kind is StoryKind.IDIOM
+    assert restored.research == research
+    assert restored.review_status is ReviewStatus.UNVERIFIED
+    assert restored.review_reasons == ("研究資料僅部分查證。",)
+    assert restored.to_dict() == legacy_json
+
+
+def test_legacy_manifest_without_story_kind_loads_as_original():
+    from app.models import StoryKind
+
+    manifest = JobManifest(request=JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic"))
+    legacy = manifest.to_dict()
+    legacy["request"].pop("story_kind")
+
+    restored = JobManifest.from_dict(legacy)
+
+    assert restored.request.story_kind is StoryKind.ORIGINAL
+    assert restored.research is None
+    assert restored.storyboard is None
+    assert restored.review_status is None
+    assert restored.review_reasons == ()
+
+
+def test_manifest_rejects_a_storyboard_bound_to_a_different_story():
+    from app.models import StoryResult, StorySegment
+    from app.story.storyboard import generate_storyboard
+
+    story = StoryResult(
+        title="畫蛇添足的故事",
+        language="zh-TW",
+        segments=(StorySegment(0, "楚國門客比賽畫蛇，先畫完的人又替蛇添足。"),),
+    )
+    board = generate_storyboard(story)
+    edited_story = StoryResult(
+        title=story.title,
+        language="zh-TW",
+        segments=(StorySegment(0, "楚國門客比賽畫蛇，後來大家各自回家。"),),
+    )
+
+    with pytest.raises(ContractError, match="storyboard does not match"):
+        _idiom_manifest(story=edited_story, storyboard=board)
+
+    manifest = _idiom_manifest(story=story, storyboard=board)
+    assert JobManifest.from_dict(manifest.to_dict()).storyboard == board
+
+
+def test_manifest_rejects_an_unknown_review_status():
+    from app.models import ReviewStatus
+
+    manifest = _idiom_manifest(review_status=ReviewStatus.PASS)
+    tampered = manifest.to_dict()
+    tampered["review_status"] = "APPROVED"
+
+    with pytest.raises(ContractError, match="unsupported review status"):
+        JobManifest.from_dict(tampered)
+
+
+def test_manifest_rejects_research_on_a_non_idiom_job():
+    research = _idiom_research()
+    original_request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic")
+
+    with pytest.raises(ContractError, match="only valid for idiom"):
+        JobManifest(request=original_request, research=research)

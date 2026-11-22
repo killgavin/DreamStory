@@ -19,11 +19,23 @@ from app.core.manifest import read_manifest
 from app.gui.job_runner import JobOutcome, JobRunner
 from app.gui.settings_dialog import SettingsDialog
 from app.gui.pronunciation_review_dialog import PronunciationReviewDialog
-from app.models import JobRequest, JobState, LLMDiagnostics, ProcessingMode, SourceType
+from app.models import (
+    IdiomResearch,
+    JobManifest,
+    JobRequest,
+    JobState,
+    LLMDiagnostics,
+    ProcessingMode,
+    ResearchVerificationStatus,
+    ReviewStatus,
+    SourceType,
+    StoryKind,
+)
 from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
 from app.llm.adapter import RemoteAuthorization
 from app.tts.duration import chars_for_seconds, count_speech_chars, duration_gap, estimate_speech_seconds
 from app.imports.text_source import read_txt
+from app.story.storyboard import storyboard_is_current, storyboard_to_markdown
 from app.story.validation import StoryValidationError, validate_topic
 
 
@@ -62,11 +74,29 @@ _ERROR_MESSAGES = {
     "CANCELLED": "工作已取消；已完成片段已保留，可從歷史工作繼續。",
     "RIGHTS_CONFIRMATION_REQUIRED": "請先確認對匯入故事文字具有適當使用權。",
     "REQUEST_INVALID": "工作設定不完整；請檢查時長、聲線與語速。",
+    "IDIOM_RESEARCH_FAILED": "成語查證未完成；目前沒有產生任何故事內容，請檢查設定後再試。",
+    "IDIOM_RESEARCH_INVALID": "成語查證資料格式不完整；系統已停止，未產生故事內容。",
+    "IDIOM_RESEARCH_MISMATCH": "查證結果與輸入的成語不一致；請確認成語後重新產生。",
+    "STORYBOARD_INVALID": "分鏡與目前故事內容不一致；請先儲存故事，再重新產生分鏡。",
 }
 
 
 class MainWindow:
     """Keep all slow work in a worker and apply queue events on the Tk thread."""
+
+    _STORY_KIND_LABELS = {
+        StoryKind.ORIGINAL: "原創睡前故事",
+        StoryKind.IDIOM: "成語典故故事",
+    }
+    _STORY_KIND_TREE_LABELS = {
+        StoryKind.ORIGINAL: "原創",
+        StoryKind.IDIOM: "成語",
+    }
+    _RESEARCH_LABELS = {
+        ResearchVerificationStatus.VERIFIED: "已查證",
+        ResearchVerificationStatus.PARTIAL: "部分查證",
+        ResearchVerificationStatus.UNVERIFIED: "未查證",
+    }
 
     def __init__(
         self,
@@ -97,6 +127,10 @@ class MainWindow:
         self._draft_dirty = False
         self._suppress_draft_change = False
         self._draft_save_after_id: str | None = None
+        self._applied_story_kind: StoryKind = StoryKind.ORIGINAL
+        self._storyboard_markdown: str | None = None
+        self._storyboard_job_id: str | None = None
+        self._storyboard_stale_job_id: str | None = None
         self._history: dict[str, object] = {}
         self._pronunciation_dialog: PronunciationReviewDialog | None = None
         self._pronunciation_prepare_operation = 0
@@ -128,23 +162,36 @@ class MainWindow:
 
     def _build_create_tab(self) -> None:
         tab = self.create_tab
-        tab.columnconfigure(1, weight=1)
+        tab.columnconfigure(3, weight=1)
         tab.rowconfigure(5, weight=1)
 
-        ttk.Label(tab, text="內容來源").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Label(tab, text="故事類型").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
+        self.story_kind_var = StringVar(value=self._STORY_KIND_LABELS[StoryKind.ORIGINAL])
+        self.story_kind_combo = ttk.Combobox(
+            tab,
+            textvariable=self.story_kind_var,
+            state="readonly",
+            values=tuple(self._STORY_KIND_LABELS.values()),
+            width=14,
+        )
+        self.story_kind_combo.grid(row=0, column=1, sticky="w", padx=(0, 12), pady=4)
+        self.story_kind_combo.bind("<<ComboboxSelected>>", self._story_kind_changed)
+        ttk.Label(tab, text="內容來源").grid(row=0, column=2, sticky="w", padx=(0, 6), pady=4)
         self.source_var = StringVar(value="主題生成")
         self.source_combo = ttk.Combobox(
             tab, textvariable=self.source_var, state="readonly", values=("主題生成", "貼上故事", "匯入 TXT"), width=20
         )
-        self.source_combo.grid(row=0, column=1, sticky="w", pady=4)
+        self.source_combo.grid(row=0, column=3, sticky="w", pady=4)
         self.source_combo.bind("<<ComboboxSelected>>", self._source_changed)
         self.file_button = ttk.Button(tab, text="選擇 UTF-8 TXT…", command=self._choose_txt, state="disabled")
-        self.file_button.grid(row=0, column=2, sticky="e", padx=(8, 0), pady=4)
+        self.file_button.grid(row=0, column=4, sticky="e", padx=(8, 0), pady=4)
         self.file_label = StringVar(value="")
-        ttk.Label(tab, textvariable=self.file_label, foreground="#555555").grid(row=1, column=1, columnspan=2, sticky="w")
+        ttk.Label(tab, textvariable=self.file_label, foreground="#555555").grid(
+            row=1, column=3, columnspan=2, sticky="w"
+        )
 
         options = ttk.LabelFrame(tab, text="輸出設定", padding=8)
-        options.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 10))
+        options.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 10))
         for column in range(6):
             options.columnconfigure(column, weight=1 if column in (1, 3, 5) else 0)
         ttk.Label(options, text="時長").grid(row=0, column=0, sticky="w")
@@ -171,7 +218,7 @@ class MainWindow:
         self.rate_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
 
         self.mode_frame = ttk.LabelFrame(tab, text="既有故事處理方式", padding=8)
-        self.mode_frame.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self.mode_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(0, 8))
         self.mode_var = StringVar(value=ProcessingMode.DIRECT.value)
         ttk.Radiobutton(self.mode_frame, text="直接朗讀（不呼叫 LLM）", variable=self.mode_var, value=ProcessingMode.DIRECT.value).grid(row=0, column=0, sticky="w", padx=(0, 18))
         ttk.Radiobutton(self.mode_frame, text="本機 Mock 修飾（保留原文）", variable=self.mode_var, value=ProcessingMode.POLISH.value).grid(row=0, column=1, sticky="w")
@@ -182,7 +229,7 @@ class MainWindow:
         self.rights_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         self.topic_frame = ttk.LabelFrame(tab, text="故事主題", padding=8)
-        self.topic_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self.topic_frame.grid(row=4, column=0, columnspan=5, sticky="ew", pady=(0, 8))
         self.topic_frame.columnconfigure(0, weight=1)
         self.topic_text = Text(self.topic_frame, height=2, wrap="word", undo=True)
         self.topic_text.grid(row=0, column=0, sticky="ew", padx=(0, 8))
@@ -192,7 +239,7 @@ class MainWindow:
         self.generate_story_button.grid(row=0, column=1, sticky="e")
 
         text_frame = ttk.LabelFrame(tab, text="故事文字（可編輯）", padding=8)
-        text_frame.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=(0, 8))
+        text_frame.grid(row=5, column=0, columnspan=5, sticky="nsew", pady=(0, 8))
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
         self.input_text = Text(text_frame, height=14, wrap="word", undo=True)
@@ -206,17 +253,27 @@ class MainWindow:
             text_frame, textvariable=self.estimate_var, foreground="#555555", wraplength=900
         )
         self.estimate_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.storyboard_status_var = StringVar(value=self._storyboard_status_text(None, None))
+        self.storyboard_status_label = ttk.Label(
+            text_frame, textvariable=self.storyboard_status_var, foreground="#555555", wraplength=900
+        )
+        self.storyboard_status_label.grid(row=2, column=0, columnspan=2, sticky="w")
+        self.review_status_var = StringVar(value=self._review_status_text(None))
+        self.review_status_label = ttk.Label(
+            text_frame, textvariable=self.review_status_var, foreground="#555555", wraplength=900
+        )
+        self.review_status_label.grid(row=3, column=0, columnspan=2, sticky="w")
 
         self.mock_warning = StringVar()
         ttk.Label(tab, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=900).grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(2, 6)
+            row=6, column=0, columnspan=5, sticky="w", pady=(2, 6)
         )
         ttk.Label(tab, text="本機 API 新增費用上限：NT$0；未知或正費用一律阻擋。", foreground="#8a1c1c").grid(
-            row=7, column=0, columnspan=3, sticky="w", pady=(0, 8)
+            row=7, column=0, columnspan=5, sticky="w", pady=(0, 8)
         )
 
         controls = ttk.Frame(tab)
-        controls.grid(row=8, column=0, columnspan=3, sticky="ew")
+        controls.grid(row=8, column=0, columnspan=5, sticky="ew")
         self.status_var = StringVar(value="已就緒。請輸入主題生成故事草稿，再編輯並產生語音。")
         self.status_label = ttk.Label(controls, textvariable=self.status_var, wraplength=610)
         self.status_label.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
@@ -233,7 +290,15 @@ class MainWindow:
         self.start_button.grid(row=2, column=2, sticky="w", padx=(8, 0))
         self.cancel_button = ttk.Button(controls, text="取消", command=self._cancel, state="disabled")
         self.cancel_button.grid(row=2, column=3, sticky="w", padx=8)
-        ttk.Button(controls, text="設定…", command=self._open_settings).grid(row=2, column=4, sticky="e")
+        self.storyboard_button = ttk.Button(
+            controls, text="產生分鏡", command=self._generate_storyboard, state="disabled"
+        )
+        self.storyboard_button.grid(row=2, column=4, sticky="w", padx=(0, 8))
+        self.export_storyboard_button = ttk.Button(
+            controls, text="匯出分鏡…", command=self._export_storyboard, state="disabled"
+        )
+        self.export_storyboard_button.grid(row=2, column=5, sticky="w", padx=(0, 8))
+        ttk.Button(controls, text="設定…", command=self._open_settings).grid(row=2, column=6, sticky="e")
         controls.columnconfigure(0, weight=1)
 
         self._source_changed()
@@ -243,10 +308,11 @@ class MainWindow:
         tab = self.history_tab
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
-        columns = ("title", "state", "created", "output")
+        columns = ("title", "kind", "state", "created", "output")
         self.history_tree = ttk.Treeview(tab, columns=columns, show="headings", selectmode="browse")
         for column, label, width in (
             ("title", "標題", 260),
+            ("kind", "類型", 70),
             ("state", "狀態", 120),
             ("created", "建立時間", 160),
             ("output", "輸出檔案", 300),
@@ -282,8 +348,13 @@ class MainWindow:
             if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
                 self.source_var.set("主題生成")
                 return
+        if imported and self._selected_story_kind() is not StoryKind.ORIGINAL:
+            self.story_kind_var.set(self._STORY_KIND_LABELS[StoryKind.ORIGINAL])
+            self._applied_story_kind = StoryKind.ORIGINAL
+        self.story_kind_combo.configure(state="disabled" if imported else "readonly")
         if source == "主題生成":
             self.topic_frame.grid()
+            self._apply_story_kind_ui(announce=False)
             self.input_text.configure(state="normal")
             self._set_story_editor_text("")
             self._current_draft_job_id = None
@@ -310,6 +381,190 @@ class MainWindow:
                 self._set_story_editor_text("")
         self._refresh_tts_mode_text()
         self._refresh_duration_estimate()
+        self._refresh_idiom_labels()
+
+    def _story_kind_changed(self, _event=None) -> None:
+        """Switch story policy without silently discarding an unsaved draft."""
+        if self.source_var.get() != "主題生成":
+            self.story_kind_var.set(self._STORY_KIND_LABELS[StoryKind.ORIGINAL])
+            return
+        if self._current_draft_job_id and self._draft_dirty:
+            if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
+                self.story_kind_var.set(self._STORY_KIND_LABELS[self._applied_story_kind])
+                return
+        self._apply_story_kind_ui()
+
+    def _apply_story_kind_ui(self, *, announce: bool = True) -> None:
+        """Reflect the selected story kind in the topic frame and guidance text."""
+        kind = self._selected_story_kind()
+        self._applied_story_kind = kind
+        if kind is StoryKind.IDIOM:
+            self.topic_frame.configure(text="成語典故")
+            if announce:
+                self.status_var.set("請輸入成語（例如「守株待兔」）後產生草稿。")
+        else:
+            self.topic_frame.configure(text="故事主題")
+            if announce:
+                self.status_var.set("已就緒。請輸入主題生成故事草稿，再編輯並產生語音。")
+        self.generate_story_button.configure(text="生成故事文字")
+        self._refresh_idiom_labels()
+
+    def _selected_story_kind(self) -> StoryKind:
+        """Map the read-only combobox value onto the shared story-kind contract."""
+        if self.story_kind_var.get() == self._STORY_KIND_LABELS[StoryKind.IDIOM]:
+            return StoryKind.IDIOM
+        return StoryKind.ORIGINAL
+
+    @classmethod
+    def _story_kind_label(cls, kind: StoryKind | str | None) -> str:
+        try:
+            return cls._STORY_KIND_LABELS[StoryKind(kind or StoryKind.ORIGINAL)]
+        except ValueError:
+            return cls._STORY_KIND_LABELS[StoryKind.ORIGINAL]
+
+    @classmethod
+    def _story_kind_tree_label(cls, kind: StoryKind | str | None) -> str:
+        """Short history-column label; a missing legacy value means ORIGINAL."""
+        try:
+            return cls._STORY_KIND_TREE_LABELS[StoryKind(kind or StoryKind.ORIGINAL)]
+        except ValueError:
+            return cls._STORY_KIND_TREE_LABELS[StoryKind.ORIGINAL]
+
+    @classmethod
+    def _research_label(cls, research: IdiomResearch | None) -> str:
+        if research is None:
+            return cls._RESEARCH_LABELS[ResearchVerificationStatus.UNVERIFIED]
+        try:
+            status = ResearchVerificationStatus(research.verification_status)
+        except ValueError:
+            status = ResearchVerificationStatus.UNVERIFIED
+        return cls._RESEARCH_LABELS[status]
+
+    @classmethod
+    def _storyboard_status_text(cls, story, storyboard) -> str:
+        """Format the storyboard label without needing any Tk widget."""
+        if storyboard is None:
+            return "分鏡：尚未產生"
+        if story is None or not storyboard_is_current(story, storyboard):
+            return "分鏡：故事已修改，需重新產生"
+        return f"分鏡：已產生（{len(storyboard.shots)} 場景）"
+
+    @classmethod
+    def _review_status_text(cls, manifest: JobManifest | None, *, story_kind: StoryKind | None = None) -> str:
+        """Format the review label; ORIGINAL jobs report the feature as not applicable."""
+        kind = manifest.request.story_kind if manifest is not None else (story_kind or StoryKind.ORIGINAL)
+        if kind is not StoryKind.IDIOM:
+            return "審查狀態：不適用（原創睡前故事）"
+        if manifest is None:
+            return "審查狀態：尚未產生。"
+        status = manifest.review_status or ReviewStatus.UNVERIFIED
+        text = f"審查狀態：{status.value}"
+        if manifest.review_reasons:
+            text += f"（{manifest.review_reasons[0]}）"
+        return f"{text}｜查證：{cls._research_label(manifest.research)}"
+
+    def _current_manifest_for_draft(self) -> JobManifest | None:
+        job_id = self._current_draft_job_id
+        return self._manifest_for_job(job_id) if job_id else None
+
+    def _manifest_for_job(self, job_id: str) -> JobManifest | None:
+        """Read the persisted manifest first so labels never lag behind a save."""
+        try:
+            manifest = self.runner.jobs.load(job_id)
+        except (OSError, ValueError, TypeError):
+            return self._history.get(job_id)
+        self._history[job_id] = manifest
+        return manifest
+
+    def _refresh_idiom_labels(self, manifest: JobManifest | None = None) -> None:
+        """Keep the storyboard/review labels and buttons aligned with the saved job."""
+        if manifest is None:
+            manifest = self._current_manifest_for_draft()
+        kind = manifest.request.story_kind if manifest is not None else self._selected_story_kind()
+        story = manifest.story if manifest is not None else None
+        storyboard = manifest.storyboard if manifest is not None else None
+        current = (
+            storyboard
+            if story is not None and storyboard is not None and storyboard_is_current(story, storyboard)
+            else None
+        )
+        if current is not None:
+            self._storyboard_stale_job_id = None
+        # update_draft drops the stored board, so the only way to explain why a
+        # previously generated board disappeared is the flag set at save time.
+        stale = bool(
+            manifest is not None
+            and current is None
+            and self._storyboard_stale_job_id == manifest.job_id
+        )
+        self.storyboard_status_var.set(
+            "分鏡：故事已修改，需重新產生" if stale else self._storyboard_status_text(story, storyboard)
+        )
+        self.review_status_var.set(self._review_status_text(manifest, story_kind=kind))
+        idiom_draft = bool(kind is StoryKind.IDIOM and story is not None)
+        can_export = bool(idiom_draft and current is not None)
+        idle = not (self._worker and self._worker.is_alive())
+        self.storyboard_button.configure(state="normal" if idiom_draft and idle else "disabled")
+        self.export_storyboard_button.configure(state="normal" if can_export else "disabled")
+
+    def _generate_storyboard(self) -> None:
+        """Build the deterministic storyboard for the saved draft and remember its Markdown."""
+        job_id = self._current_draft_job_id
+        if not job_id:
+            self.status_var.set("請先產生並儲存故事草稿，再產生分鏡。")
+            return
+        if self._draft_dirty and not self._persist_draft(job_id, self.input_text.get("1.0", "end-1c")):
+            return
+        try:
+            storyboard = self.runner.generate_storyboard(job_id)
+            manifest = self.runner.jobs.load(job_id)
+        except OSError:
+            self.history_status_var.set("分鏡產生失敗；無法寫入工作資料夾，請確認磁碟與權限。")
+            return
+        except (ValueError, TypeError) as exc:
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and code:
+                self._show_error(code)
+            else:
+                self.status_var.set("請先儲存故事草稿，再產生與目前內容相符的分鏡。")
+            return
+        title = manifest.story.title if manifest.story is not None else ""
+        self._storyboard_markdown = storyboard_to_markdown(storyboard, title=title)
+        self._storyboard_job_id = job_id
+        self._storyboard_stale_job_id = None
+        self._history[job_id] = manifest
+        self.history_status_var.set(
+            f"分鏡 {len(storyboard.shots)} 個場景（版本 {storyboard.story_sha256[:8]}）"
+        )
+        self._refresh_idiom_labels()
+
+    def _export_storyboard(self) -> None:
+        job_id = self._storyboard_job_id or self._current_draft_job_id
+        if not job_id:
+            self.status_var.set("目前沒有可匯出的分鏡。")
+            return
+        chosen = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="匯出分鏡",
+            defaultextension=".md",
+            initialfile="storyboard.md",
+            filetypes=(("Markdown", "*.md"), ("文字檔", "*.txt"), ("所有檔案", "*.*")),
+        )
+        if not chosen:
+            return
+        try:
+            path = self.runner.export_storyboard_markdown(job_id, chosen)
+        except OSError:
+            self.history_status_var.set("分鏡匯出失敗；請確認目標資料夾可寫入且檔案未被鎖定。")
+            return
+        except (ValueError, TypeError) as exc:
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and code:
+                self._show_error(code)
+            else:
+                self.history_status_var.set("沒有與目前故事相符的分鏡可匯出；請先產生分鏡。")
+            return
+        self.history_status_var.set(f"分鏡已匯出：{path}")
 
     def _set_story_editor_text(self, text: str, *, editable: bool = True) -> None:
         self._suppress_draft_change = True
@@ -422,6 +677,8 @@ class MainWindow:
         return bool(messagebox.askyesno("預估朗讀時長提醒", message, parent=self.root))
 
     def _persist_draft(self, job_id: str, text: str) -> bool:
+        previous = self._manifest_for_job(job_id)
+        had_storyboard = bool(previous is not None and previous.storyboard is not None)
         try:
             manifest = self.runner.update_draft(job_id, text)
         except (OSError, ValueError, TypeError):
@@ -430,6 +687,13 @@ class MainWindow:
         self._history[job_id] = manifest
         self._draft_dirty = False
         self.save_draft_button.configure(state="disabled")
+        if had_storyboard and manifest.storyboard is None:
+            # update_draft drops the board; remember it so the label can explain
+            # "stale" rather than pretending no storyboard was ever produced.
+            self._storyboard_stale_job_id = job_id
+            self._storyboard_job_id = None
+            self._storyboard_markdown = None
+        self._refresh_idiom_labels(manifest)
         return True
 
     def _save_current_draft(self) -> None:
@@ -445,6 +709,7 @@ class MainWindow:
             return
         if self.source_var.get() != "主題生成":
             return
+        story_kind = self._selected_story_kind()
         try:
             topic = validate_topic(self.topic_text.get("1.0", "end-1c"))
             request = JobRequest(
@@ -454,6 +719,7 @@ class MainWindow:
                 duration_min=int(self.duration_var.get()),
                 voice_id=self.voice_var.get(),
                 rate=float(self.rate_var.get()),
+                story_kind=story_kind,
             )
         except StoryValidationError as exc:
             self._show_error(getattr(exc, "code", "TOPIC_INVALID"))
@@ -747,6 +1013,7 @@ class MainWindow:
         action: str = "run",
         authorization: RemoteAuthorization | None = None,
         draft_text: str | None = None,
+        research: IdiomResearch | None = None,
     ) -> None:
         self._cancel_event = threading.Event()
         self._active_job_id = job_id
@@ -775,6 +1042,7 @@ class MainWindow:
                         authorization=authorization,
                         progress=report,
                         cancel_event=self._cancel_event,
+                        research=research,
                     )
                 elif action == "synthesize_prepared" and job_id:
                     outcome = self.runner.synthesize_prepared_job(
@@ -865,7 +1133,13 @@ class MainWindow:
                         self._current_draft_job_id = payload.job_id
                         self._set_story_editor_text(self.runner.get_draft_text(payload.job_id))
                         self._draft_dirty = False
-                        self.status_var.set(f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。")
+                        self._refresh_idiom_labels()
+                        message = f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。"
+                        manifest = self._current_manifest_for_draft()
+                        if manifest is not None and manifest.request.story_kind is StoryKind.IDIOM:
+                            status = manifest.review_status or ReviewStatus.UNVERIFIED
+                            message = f"{message}（成語典故；審查：{status.value}）"
+                        self.status_var.set(message)
                     elif self._active_action == "generate_draft":
                         self.status_var.set(f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。")
                     elif self.settings.tts.provider == "azure":
@@ -888,6 +1162,7 @@ class MainWindow:
                                 self._set_story_editor_text(self.runner.get_draft_text(str(job_id)))
                         except (OSError, ValueError, TypeError):
                             pass
+                    self._refresh_idiom_labels()
                     self._show_error(str(code), diagnostic_detail)
                     self._finish_job()
                 elif kind == "pronunciation_prepared" and isinstance(payload, tuple):
@@ -1019,7 +1294,13 @@ class MainWindow:
             parent_id = manifest.parent_job_id if parent_exists else ""
             self.history_tree.insert(
                 parent_id, "end", iid=manifest.job_id,
-                values=(revision_label, manifest.state.value, created, output),
+                values=(
+                    revision_label,
+                    self._story_kind_tree_label(manifest.request.story_kind),
+                    manifest.state.value,
+                    created,
+                    output,
+                ),
             )
 
     def _history_selected(self, _event=None) -> None:
@@ -1036,10 +1317,13 @@ class MainWindow:
             if self.source_var.get() != "主題生成":
                 self.source_var.set("主題生成")
                 self._source_changed()
+            self.story_kind_var.set(self._story_kind_label(manifest.request.story_kind))
+            self._applied_story_kind = self._selected_story_kind()
+            self._apply_story_kind_ui(announce=False)
             self.topic_text.delete("1.0", "end")
             self.topic_text.insert("1.0", manifest.request.content)
             self.duration_var.set(str(manifest.request.duration_min))
-            self.voice_var.set(manifest.request.voice_id)
+            self.voice_var.set(str(manifest.request.voice_id))
             self.rate_var.set(f"{manifest.request.rate:.2f}")
             if manifest.story is not None:
                 self._current_draft_job_id = manifest.job_id
@@ -1056,6 +1340,7 @@ class MainWindow:
             self._current_draft_job_id = None
             self._draft_dirty = False
             self._set_story_editor_text("")
+        self._refresh_idiom_labels(manifest)
         can_resume = bool(
             manifest
             and getattr(manifest, "state", None) is not JobState.COMPLETED
@@ -1305,6 +1590,7 @@ class MainWindow:
             self.pronunciation_button.configure(state="normal")
             self.generate_story_button.configure(state="disabled")
             self.save_draft_button.configure(state="disabled")
+        self._refresh_idiom_labels()
 
     def _prepare_azure_operation(self) -> bool:
         if not messagebox.askyesno(

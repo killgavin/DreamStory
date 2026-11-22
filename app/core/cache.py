@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from app.core.atomic import replace_atomically
-from app.models import JobManifest, JobRequest, ProcessingMode, SourceType
+from app.models import JobManifest, JobRequest, ProcessingMode, SourceType, StoryKind
 
 
 def canonical_hash(value: Mapping[str, Any] | list[Any] | tuple[Any, ...]) -> str:
@@ -67,8 +67,17 @@ class CrossJobCache:
         prompt_version: str | None = None,
         model_version: str = "",
         processor_version: str = "v1",
+        research_digest: str | None = None,
     ) -> str:
-        """Build story identity, including rate only when it changes generation guidance."""
+        """Build story identity, including rate only when it changes generation guidance.
+
+        Core logic: the story kind and (for idiom jobs) the research-evidence
+        digest are part of the identity so an original bedtime story, a
+        differently-grounded idiom story, or the same idiom with a corrected
+        source can never share a cached draft.
+        Key risk: omitted values must reproduce the legacy key exactly, so both
+        fields are added only when they carry non-default information.
+        """
         if input_sha256 is None:
             if request.source_type is not SourceType.PROMPT and not request.content:
                 raise ValueError("input_sha256 is required for persisted imported sources")
@@ -84,6 +93,9 @@ class CrossJobCache:
             "model_version": model_version,
             "processor_version": processor_version,
         }
+        if request.story_kind is StoryKind.IDIOM:
+            identity["story_kind"] = StoryKind.IDIOM.value
+            identity["research_digest"] = research_digest or "unverified"
         if (
             request.source_type is SourceType.PROMPT
             and request.processing_mode is ProcessingMode.GENERATE
@@ -100,6 +112,7 @@ class CrossJobCache:
         prompt_version: str | None = None,
         model_version: str = "",
         processor_version: str = "v1",
+        research_digest: str | None = None,
     ) -> str:
         return cls.story_key(
             manifest.request,
@@ -107,6 +120,7 @@ class CrossJobCache:
             prompt_version=prompt_version,
             model_version=model_version,
             processor_version=processor_version,
+            research_digest=research_digest,
         )
 
     @staticmethod

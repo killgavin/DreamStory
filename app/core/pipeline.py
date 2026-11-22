@@ -16,6 +16,7 @@ from app.core.manifest import read_manifest, write_manifest
 from app.core.state import transition_job, transition_segment
 from app.imports.text_source import load_text_source, persist_source, segment_text, sha256_text
 from app.models import (
+    IdiomResearch,
     JobManifest,
     JobRequest,
     JobState,
@@ -24,11 +25,15 @@ from app.models import (
     PronunciationOverride,
     PronunciationRevisionPlan,
     ProcessingMode,
+    ResearchVerificationStatus,
+    ReviewStatus,
     SegmentRecord,
     SegmentState,
     SourceType,
+    StoryKind,
     StoryResult,
     StorySegment,
+    Storyboard,
     canonical_pronunciation_digest,
     utc_now,
 )
@@ -325,7 +330,8 @@ class JobStore:
         """Persist generated/polished story text plus hash/state records.
 
         Direct imports are deliberately excluded: their original text remains
-        only in the immutable source file referenced by the manifest.
+        only in the immutable source file referenced by the manifest. Any
+        existing storyboard is dropped because it was bound to older text.
         """
         manifest = self.load(job_id)
         if manifest.request.processing_mode is ProcessingMode.DIRECT:
@@ -340,10 +346,60 @@ class JobStore:
             story=story,
             segments=records,
             source_text_sha256=snapshot_hash,
+            storyboard=None,
             updated_at=utc_now(),
         )
         write_manifest(updated, self.manifest_path(job_id))
         self.record_story_identity(job_id, story.title, "".join(item.text for item in story.segments))
+        return updated
+
+    def save_research(self, job_id: str, research: IdiomResearch) -> JobManifest:
+        """Store the grounded research snapshot separately from story text.
+
+        Core logic: research, story and storyboard are persisted as separate
+        traceable artifacts; the research digest feeds the story cache key.
+        Key risk: only idiom jobs may carry research, and it must never be
+        silently replaced by model-written sources.
+        """
+        manifest = self.load(job_id)
+        if manifest.request.story_kind is not StoryKind.IDIOM:
+            raise ValueError("research can only be stored for idiom jobs")
+        if not isinstance(research, IdiomResearch):
+            raise ValueError("research must use the shared idiom research contract")
+        updated = replace(manifest, research=research, updated_at=utc_now())
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
+    def save_storyboard(self, job_id: str, storyboard: Storyboard) -> JobManifest:
+        """Persist a storyboard that must match the currently saved story text."""
+        from app.story.storyboard import story_snapshot_sha256
+
+        manifest = self.load(job_id)
+        if not isinstance(storyboard, Storyboard):
+            raise ValueError("storyboard must use the shared storyboard contract")
+        if manifest.story is None:
+            raise ValueError("a saved story is required before generating a storyboard")
+        if storyboard.story_sha256 != story_snapshot_sha256(manifest.story):
+            raise ValueError("storyboard does not belong to the current saved story version")
+        updated = replace(manifest, storyboard=storyboard, updated_at=utc_now())
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
+    def save_review(
+        self,
+        job_id: str,
+        status: ReviewStatus | str,
+        reasons: tuple[str, ...] | list[str] = (),
+    ) -> JobManifest:
+        """Persist the independent quality-review outcome and its reasons."""
+        manifest = self.load(job_id)
+        updated = replace(
+            manifest,
+            review_status=ReviewStatus(status),
+            review_reasons=tuple(reasons),
+            updated_at=utc_now(),
+        )
+        write_manifest(updated, self.manifest_path(job_id))
         return updated
 
     def save_edited_draft(self, job_id: str, story: StoryResult) -> JobManifest:
@@ -368,6 +424,9 @@ class JobStore:
             segments=records,
             source_text_sha256=snapshot_hash,
             pronunciation_overrides=overrides,
+            storyboard=None,
+            review_status=None,
+            review_reasons=(),
             output_path=None,
             duration_sec=None,
             error_code=None,

@@ -160,3 +160,74 @@ def test_persisted_import_cache_key_requires_manifest_source_hash(tmp_path):
         assert "input_sha256" in str(exc)
     else:
         raise AssertionError("persisted import key silently hashed empty manifest content")
+
+
+def idiom_request(topic="畫蛇添足", **overrides):
+    from app.models import StoryKind
+
+    return JobRequest(
+        SourceType.PROMPT,
+        ProcessingMode.GENERATE,
+        topic,
+        story_kind=StoryKind.IDIOM,
+        **overrides,
+    )
+
+
+def test_idiom_story_key_is_distinct_from_the_original_key(tmp_path):
+    """An idiom job must never reuse an original bedtime draft for the same topic."""
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    original = prompt_request()
+    idiom = idiom_request()
+
+    assert cache.story_key(original) != cache.story_key(idiom)
+    # The original key stays byte-identical to the legacy identity: two ORIGINAL
+    # requests with identical parameters still produce one shared key.
+    twin = prompt_request()
+    assert cache.story_key(original) == cache.story_key(twin)
+
+
+def test_idiom_story_key_separates_research_digests(tmp_path):
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    request = idiom_request()
+
+    first = cache.story_key(request, research_digest="a" * 64)
+    second = cache.story_key(request, research_digest="b" * 64)
+    repeat = cache.story_key(request, research_digest="a" * 64)
+    fallback = cache.story_key(request)
+
+    assert first != second
+    assert first == repeat
+    assert fallback not in {first, second}
+
+
+def test_research_digest_does_not_leak_into_the_original_key(tmp_path):
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    original = prompt_request()
+
+    assert cache.story_key(original) == cache.story_key(original, research_digest="a" * 64)
+
+
+def test_original_story_key_still_equals_the_legacy_identity_hash(tmp_path):
+    """The original key stays byte-identical to the pre-idiom canonical identity."""
+    import hashlib
+
+    from app.core.cache import canonical_hash
+
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    request = prompt_request()
+    legacy_identity = {
+        "source_type": SourceType.PROMPT.value,
+        "processing_mode": ProcessingMode.GENERATE.value,
+        "input_sha256": hashlib.sha256(request.content.encode("utf-8")).hexdigest(),
+        "duration_min": request.duration_min,
+        "locale": request.locale,
+        "prompt_version": request.prompt_version,
+        "model_version": "",
+        "processor_version": "v1",
+        "generation_rate": request.rate,
+    }
+
+    assert cache.story_key(request) == canonical_hash(legacy_identity)
+    idiom_key = cache.story_key(idiom_request(), research_digest="a" * 64)
+    assert idiom_key != canonical_hash(legacy_identity)

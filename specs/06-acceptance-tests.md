@@ -1,5 +1,22 @@
 # 驗收與測試計畫
 
+## 成語典故故事模式補充驗收（2026-11-22）
+
+| Case ID | 前置 | 步驟 | 預期 |
+|---|---|---|---|
+| IDIOM-01 | Fake LLM + Stub 來源 | 選擇成語模式，輸入「守株待兔」，按生成 | 先保存 research 快照，再產生草稿，停在 `DRAFT_READY` |
+| IDIOM-02 | Stub 來源 | provider 回傳來源且標題相符、無 uncertainties | 查證狀態 `VERIFIED`；審查可為 `PASS` |
+| IDIOM-03 | 無來源 provider | 生成成語故事 | 研究 `UNVERIFIED`，審查不得為 `PASS` |
+| IDIOM-04 | Fake LLM 回傳含網址／分鏡標籤 | 解析成語故事 | `StoryQualityError`，文字不進入 TTS |
+| IDIOM-05 | 成語故事僅 1 段、無 phase、1 位角色 | 解析並審查 | 通過結構驗證，不因睡前節奏被拒 |
+| IDIOM-06 | 字數遠低於建議範圍 | 生成並審查 | 仍保存草稿，不觸發字數重生成 |
+| IDIOM-07 | 已存草稿 | 編輯文字 | 分鏡與審查狀態清除；舊分鏡不再是最新版本 |
+| IDIOM-08 | 已生成分鏡 | 匯出 Markdown | 檔案含場景 ID、順序、文字、畫面、人物、動作、音效、預估時間 |
+| IDIOM-09 | 同主題不同 story_kind | 比較故事快取鍵 | 原創與成語不相容，不共用快取 |
+| IDIOM-10 | 同一成語不同 research_digest | 比較快取鍵 | 不共用快取 |
+| IDIOM-11 | 舊 manifest（無 story_kind） | 讀取 | 視為原創；歷史顯示「原創」 |
+| IDIOM-12 | 原創睡前故事 | 生成並驗證 | 四階段節奏與 2–4 角色規則不變 |
+
 ## 測試分層
 - Unit：Schema、快取鍵、分段、時長判定、狀態轉換、錯誤分類。
 - Integration：Fake LLM + Fake TTS + 假音檔 + FFmpeg；完全離線可執行。

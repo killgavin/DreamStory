@@ -15,7 +15,7 @@ from uuid import uuid4
 from app.audio.processor import AudioProcessor
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
-from app.core.cache import CrossJobCache
+from app.core.cache import CrossJobCache, canonical_hash
 from app.core.manifest import write_manifest
 from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
 from app.core.request_router import RequestRouter
@@ -26,6 +26,7 @@ from app.llm.fake import FakeLLMAdapter
 from app.security.llm_credentials import LLMCredentialResolver
 from app.security.azure_speech_credentials import resolve_azure_region
 from app.models import (
+    IdiomResearch,
     JobManifest,
     JobRequest,
     JobState,
@@ -38,11 +39,15 @@ from app.models import (
     PronunciationOverride,
     PronunciationRevisionPlan,
     ProcessingMode,
+    ResearchVerificationStatus,
+    ReviewStatus,
     SegmentState,
     SourceType,
+    StoryKind,
     StoryRequest,
     StoryResult,
     StorySegment,
+    Storyboard,
     TTSProvider,
     TTSResult,
     canonical_pronunciation_digest,
@@ -50,7 +55,19 @@ from app.models import (
     to_primitive,
     utc_now,
 )
-from app.story.validation import StoryValidator, validate_topic
+from app.story.idiom_research import IdiomResearchService
+from app.story.storyboard import (
+    generate_storyboard,
+    story_snapshot_sha256,
+    storyboard_to_markdown,
+    validate_storyboard,
+)
+from app.story.validation import (
+    IdiomStoryValidator,
+    StoryValidator,
+    idiom_story_generation_prompt,
+    validate_topic,
+)
 from app.tts.providers import AzureTTSAdapter, MOCK_SAMPLE_RATE, MockTTSAdapter
 from app.tts.service import TTSService, make_tts_request
 
@@ -104,6 +121,9 @@ def _safe_stem(value: str) -> str:
 class JobRunner:
     """Coordinate configured story and TTS services with persisted job recovery."""
 
+    # Specification 27 §9: at most two automatic correction rounds.
+    MAX_IDIOM_REVISIONS = 2
+
     def __init__(
         self,
         paths: DreamStoryPaths,
@@ -115,6 +135,7 @@ class JobRunner:
         tts_service_factory: Callable[[float], TTSService] | None = None,
         azure_transport: Callable | None = None,
         pronunciation_analyzer: PronunciationAnalyzer | None = None,
+        idiom_researcher: object | None = None,
     ) -> None:
         self.paths = paths
         self.settings = settings
@@ -128,6 +149,7 @@ class JobRunner:
         self.tts_service_factory = tts_service_factory or self._make_mock_tts
         self.azure_transport = azure_transport
         self.pronunciation_analyzer = pronunciation_analyzer
+        self.idiom_researcher = idiom_researcher
 
     def run(
         self,
@@ -157,6 +179,7 @@ class JobRunner:
         authorization: RemoteAuthorization | None = None,
         progress: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
+        research: IdiomResearch | None = None,
     ) -> JobOutcome:
         """Create a prompt job, save its story, and stop before any TTS work."""
         request.validate_ready_for_processing()
@@ -170,6 +193,7 @@ class JobRunner:
             authorization=authorization,
             progress=emit,
             cancel_event=cancel_event or threading.Event(),
+            research=research,
         )
 
     def get_draft_text(self, job_id: str) -> str:
@@ -509,6 +533,47 @@ class JobRunner:
         """List child versions in stable revision order for history views."""
         return self.jobs.list_revisions(parent_job_id)
 
+    def generate_storyboard(self, job_id: str) -> Storyboard:
+        """Build and persist a storyboard bound to the currently saved story.
+
+        Core logic: the board is derived deterministically from the saved story
+        text, so editing the story later makes the stored board stale (the
+        manifest drops it on save and ``storyboard_is_current`` reports False).
+        Key risk: never mix shots from one version with narration from another.
+        """
+        manifest = self.jobs.load(job_id)
+        story = self.jobs.get_job_story(job_id)
+        if story is None:
+            raise ValueError("job does not have a saved story")
+        board = generate_storyboard(story, rate=manifest.request.rate)
+        validate_storyboard(story, board)
+        self.jobs.save_storyboard(job_id, board)
+        return board
+
+    def get_storyboard(self, job_id: str) -> Storyboard | None:
+        """Return the stored storyboard only if it still matches the saved story."""
+        from app.story.storyboard import storyboard_is_current
+
+        manifest = self.jobs.load(job_id)
+        story = self.jobs.get_job_story(job_id)
+        if story is None or manifest.storyboard is None:
+            return None
+        return manifest.storyboard if storyboard_is_current(story, manifest.storyboard) else None
+
+    def export_storyboard_markdown(self, job_id: str, target: str | Path) -> Path:
+        """Write the current storyboard as deterministic Markdown for review/export."""
+        manifest = self.jobs.load(job_id)
+        story = self.jobs.get_job_story(job_id)
+        if story is None:
+            raise ValueError("job does not have a saved story")
+        board = self.get_storyboard(job_id)
+        if board is None:
+            raise ValueError("no current storyboard; generate one from the saved story first")
+        path = Path(target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(storyboard_to_markdown(board, title=story.title), encoding="utf-8", newline="\n")
+        return path
+
     def update_draft(self, job_id: str, editable_text: str) -> JobManifest:
         """Persist edited text as the canonical story and invalidate old segments."""
         if not isinstance(editable_text, str) or not editable_text.strip():
@@ -527,7 +592,12 @@ class JobRunner:
             segments=tuple(StorySegment(index=chunk.index, text=chunk.text) for chunk in chunks),
             metadata=manifest.story.metadata,
         )
-        StoryValidator().validate(updated_story)
+        if manifest.request.story_kind is StoryKind.IDIOM:
+            # Edited drafts lose the generated phase split; only structural,
+            # language and narration-purity checks may gate saving here.
+            IdiomStoryValidator().validate(updated_story)
+        else:
+            StoryValidator().validate(updated_story)
         return self.jobs.save_edited_draft(job_id, updated_story)
 
     def synthesize_draft(
@@ -588,6 +658,7 @@ class JobRunner:
         authorization: RemoteAuthorization | None,
         progress: ProgressCallback,
         cancel_event: threading.Event,
+        research: IdiomResearch | None = None,
     ) -> JobOutcome:
         manifest = self.jobs.load(job_id)
         if manifest.story is not None:
@@ -607,18 +678,40 @@ class JobRunner:
                         LLMErrorCode.COST_POLICY_BLOCKED,
                         "remote generation requires explicit per-call authorization and verified NT$0 cost",
                     )
+            if manifest.request.story_kind is StoryKind.IDIOM:
+                manifest = self._research_idiom_job(
+                    job_id,
+                    manifest,
+                    research=research,
+                    authorization=authorization,
+                    progress=progress,
+                    cancel_event=cancel_event,
+                )
             manifest = self._move_to_generation(manifest)
             progress({"job_id": job_id, "state": JobState.GENERATING.value, "message": "準備故事文字"})
-            story = self._resolve_story(
-                job_id,
-                manifest,
-                manifest.request.content,
-                cancel_event,
-                authorization=authorization,
-                story_service=service,
-            )
+            if manifest.request.story_kind is StoryKind.IDIOM:
+                story, final_review = self._generate_reviewed_idiom_story(
+                    job_id,
+                    manifest,
+                    cancel_event,
+                    authorization=authorization,
+                    story_service=service,
+                    progress=progress,
+                )
+            else:
+                final_review = None
+                story = self._resolve_story(
+                    job_id,
+                    manifest,
+                    manifest.request.content,
+                    cancel_event,
+                    authorization=authorization,
+                    story_service=service,
+                )
             self.jobs.save_generated_story(job_id, story)
             self.jobs.transition(job_id, JobState.VALIDATING)
+            if manifest.request.story_kind is StoryKind.IDIOM:
+                self._review_idiom_story(job_id, story, manifest.research, progress, final_review=final_review)
             ready = self.jobs.transition(job_id, JobState.DRAFT_READY)
             progress({"job_id": job_id, "state": JobState.DRAFT_READY.value, "message": "故事草稿已產生，可編輯後產生語音"})
             return self._draft_outcome(ready)
@@ -628,6 +721,140 @@ class JobRunner:
         except Exception as exc:
             self._mark_failed(job_id, None, self._error_code(exc), self._error_detail(exc), self._error_diagnostics(exc))
             raise
+
+    def _generate_reviewed_idiom_story(
+        self,
+        job_id: str,
+        manifest: JobManifest,
+        cancel_event: threading.Event,
+        *,
+        authorization: RemoteAuthorization | None,
+        story_service: LLMGenerationService,
+        progress: ProgressCallback,
+    ) -> tuple[StoryResult, tuple[ReviewStatus, tuple[str, ...]]]:
+        """Generate, review, and revise an idiom draft within a bounded loop.
+
+        Core logic: at most ``MAX_IDIOM_REVISIONS`` extra attempts. A review that
+        is UNVERIFIED or PASS ends the loop immediately (unverified research is
+        not a story defect); only NEEDS_REVISION feeds its reasons into the next
+        prompt. The failing reasons are always persisted with the final draft.
+        Key risk: this must never become an unbounded or cost-unbounded loop.
+        """
+        research = manifest.research
+        notes: tuple[str, ...] = ()
+        story = self._resolve_story(
+            job_id,
+            manifest,
+            manifest.request.content,
+            cancel_event,
+            authorization=authorization,
+            story_service=story_service,
+            revision_notes=notes,
+        )
+        status, reasons = IdiomStoryValidator().review(story, research)
+        attempt = 0
+        while status is ReviewStatus.NEEDS_REVISION and attempt < self.MAX_IDIOM_REVISIONS:
+            attempt += 1
+            if cancel_event.is_set():
+                raise JobCancelled("cancel requested")
+            notes = tuple(reasons)
+            progress({
+                "job_id": job_id,
+                "state": JobState.GENERATING.value,
+                "message": f"成語故事需要修正，第 {attempt} 輪（最多 {self.MAX_IDIOM_REVISIONS} 輪）",
+            })
+            story = self._resolve_story(
+                job_id,
+                manifest,
+                manifest.request.content,
+                cancel_event,
+                authorization=authorization,
+                story_service=story_service,
+                revision_notes=notes,
+                attempt=attempt,
+            )
+            status, reasons = IdiomStoryValidator().review(story, research)
+        if status is ReviewStatus.NEEDS_REVISION:
+            reasons = tuple(dict.fromkeys((*reasons, "已達自動修正上限，保留目前草稿供人工判斷。")))
+        return story, (status, reasons)
+
+    def _review_idiom_story(
+        self,
+        job_id: str,
+        story: StoryResult,
+        research: IdiomResearch | None,
+        progress: ProgressCallback,
+        *,
+        final_review: tuple[ReviewStatus, tuple[str, ...]] | None = None,
+    ) -> None:
+        """Persist PASS/NEEDS_REVISION/UNVERIFIED after independent comparison.
+
+        Core logic: reuse the bounded loop's verdict when present so the
+        "reached revision limit" note survives the save; otherwise review once.
+        Key risk: UNVERIFIED research can never yield PASS.
+        """
+        status, reasons = final_review or IdiomStoryValidator().review(story, research)
+        self.jobs.save_review(job_id, status, reasons)
+        progress({
+            "job_id": job_id,
+            "state": JobState.VALIDATING.value,
+            "message": f"成語故事審查：{status.value}",
+        })
+
+    def _research_idiom_job(
+        self,
+        job_id: str,
+        manifest: JobManifest,
+        *,
+        research: IdiomResearch | None,
+        authorization: RemoteAuthorization | None,
+        progress: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> JobManifest:
+        """Resolve and persist grounded idiom research before creative writing.
+
+        Core logic: an explicitly supplied research object wins (offline tests
+        and manual verification), otherwise a research provider is consulted;
+        when neither is configured the job keeps an UNVERIFIED placeholder and
+        the story is clearly not presented as verified.
+        Key risk: research must be saved before generation so the cache key and
+        the draft remain traceable to the exact evidence used.
+        """
+        if manifest.research is not None:
+            return manifest
+        if cancel_event.is_set():
+            raise JobCancelled("cancel requested")
+        progress({"job_id": job_id, "state": JobState.GENERATING.value, "message": "查證成語典故來源"})
+        if research is not None:
+            resolved = research
+        else:
+            resolved = self._idiom_researcher().research(
+                manifest.request.content,
+                authorization=authorization,
+            )
+        return self.jobs.save_research(job_id, resolved)
+
+    def _idiom_researcher(self) -> object:
+        """Return the configured researcher, wiring the remote model when needed.
+
+        Core logic: an injected researcher (tests/offline) always wins; otherwise
+        remote generation shares the same authorized OpenAI-compatible adapter,
+        so research and writing use one provider and one per-call gate.
+        Key risk: never fabricate sources locally — with no adapter the offline
+        service returns an explicit UNVERIFIED placeholder.
+        """
+        if self.idiom_researcher is not None:
+            return self.idiom_researcher
+        if self.story_service is not None:
+            return IdiomResearchService()
+        remote_settings = replace(self.settings.llm, allow_remote=True)
+        adapter = OpenAICompatibleAdapter(
+            remote_settings,
+            credential_resolver=LLMCredentialResolver(
+                environment_variable_name=self.settings.llm.api_key_env_var,
+            ),
+        )
+        return IdiomResearchService(adapter)
 
     def _story_service_for(self, mode: ProcessingMode) -> LLMGenerationService:
         if self.story_service is not None:
@@ -882,17 +1109,26 @@ class JobRunner:
         manifest: JobManifest,
         input_text: str,
         cancel_event: threading.Event,
-        *,
+        *, 
         authorization: RemoteAuthorization | None = None,
         story_service: LLMGenerationService,
+        revision_notes: tuple[str, ...] = (),
+        attempt: int = 0,
     ) -> StoryResult:
         if cancel_event.is_set():
             raise JobCancelled("cancel requested")
+        is_idiom = manifest.request.story_kind is StoryKind.IDIOM
         key = self.cache.story_key_for_manifest(
             manifest,
             model_version=f"{self.settings.llm.provider}:{self.settings.llm.model}",
             processor_version="story-validation-v1",
+            research_digest=(
+                canonical_hash(manifest.research.to_dict()) if is_idiom and manifest.research else None
+            ),
         )
+        if attempt:
+            # A revised draft must never be served from the un-revised cache entry.
+            key = canonical_hash({"base": key, "attempt": attempt, "notes": list(revision_notes)})
 
         def create_story() -> bytes:
             if manifest.request.processing_mode is ProcessingMode.GENERATE:
@@ -903,10 +1139,16 @@ class JobRunner:
                     locale=manifest.request.locale,
                     prompt_version=manifest.request.prompt_version,
                     rate=manifest.request.rate,
+                    story_kind=manifest.request.story_kind,
+                    research=manifest.research if is_idiom else None,
+                    revision_notes=revision_notes,
                 )
                 story = story_service.generate(request, authorization=authorization)
-                story.validate_generated_phases()
-                StoryValidator().validate(story)
+                if is_idiom:
+                    IdiomStoryValidator().validate(story)
+                else:
+                    story.validate_generated_phases()
+                    StoryValidator().validate(story)
                 return _serialize_story(story)
 
             segments: list[StorySegment] = []
@@ -927,11 +1169,14 @@ class JobRunner:
 
         resolution = self.cache.resolve_story(job_id, key, create_story)
         story = _deserialize_story(resolution.path.read_bytes())
-        if manifest.request.processing_mode is ProcessingMode.GENERATE and all(
+        if not is_idiom and manifest.request.processing_mode is ProcessingMode.GENERATE and all(
             segment.phase is not None for segment in story.segments
         ):
             story.validate_generated_phases()
-        StoryValidator().validate(story)
+        if is_idiom:
+            IdiomStoryValidator().validate(story)
+        else:
+            StoryValidator().validate(story)
         return story
 
     def _make_mock_tts(self, duration_sec: float) -> TTSService:

@@ -28,10 +28,17 @@ from app.models import (
     LLMAttemptDiagnostic,
     LLMDiagnostics,
     StoryRequest,
+    StoryKind,
     StoryResult,
 )
 from app.security.llm_credentials import LLMCredentialResolver
-from app.story.validation import StoryQualityError, StoryValidationError, StoryValidator, story_generation_prompt
+from app.story.validation import (
+    IdiomStoryValidator,
+    StoryQualityError,
+    StoryValidationError,
+    StoryValidator,
+    story_generation_prompt,
+)
 
 
 class LLMErrorCode(StrEnum):
@@ -252,18 +259,68 @@ class OpenAICompatibleAdapter:
             "model": self.settings.model,
             "messages": [
                 {"role": "system", "content": story_generation_prompt(request, duplicate_hints)},
-                {"role": "user", "content": "請依照系統要求創作故事，並只輸出 JSON。"},
-            ],
+                {"role": "user", "content": "請依照系統要求創作故事，並只輸出 JSON。"},            ],
             "temperature": self.temperature,
         }, ensure_ascii=False).encode("utf-8")
         content = self._complete(body, api_key, authorization=authorization)
         try:
+            if request.story_kind is StoryKind.IDIOM:
+                return IdiomStoryValidator().parse(content)
             return StoryValidator().parse(content)
         except StoryValidationError:
             raise LLMError(
                 LLMErrorCode.INVALID_LLM_OUTPUT, "model output did not match the story contract",
                 self.last_diagnostics,
             ) from None
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        authorization: RemoteAuthorization | None = None,
+        cancel_event: object | None = None,
+    ) -> str:
+        """Send one schema-free completion and return raw model text.
+
+        Core logic: research and review prompts need a plain JSON reply, not the
+        story contract; authorization and cancellation are still enforced on
+        every attempt.
+        Key risk: the returned text is untrusted and must be parsed/validated by
+        the caller; no key or request body is ever logged.
+        """
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "system prompt is empty")
+        if not isinstance(user_prompt, str) or not user_prompt.strip():
+            raise LLMError(LLMErrorCode.INVALID_LLM_OUTPUT, "user prompt is empty")
+        self._require_authorization(authorization)
+        self._check_cancelled(cancel_event)
+        api_key = self._read_key()
+        body = json.dumps({
+            "model": self.settings.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": min(self.temperature, 0.3),
+        }, ensure_ascii=False).encode("utf-8")
+        return self._complete(body, api_key, authorization=authorization, cancel_event=cancel_event)
+
+    def research(
+        self,
+        idiom: str,
+        sources: tuple[object, ...],
+        *,
+        authorization: RemoteAuthorization | None = None,
+    ) -> str:
+        """Ask the configured model to analyse an idiom against retrieved sources."""
+        from app.story.idiom_research import research_prompt, _load_research_prompt  # noqa: PLC2701
+
+        return self.complete_json(
+            _load_research_prompt(),
+            research_prompt(idiom, sources),  # type: ignore[arg-type]
+            authorization=authorization,
+        )
 
     def polish_text(self, text: str, *, authorization: RemoteAuthorization | None = None,
                     cancel_event: object | None = None) -> str:

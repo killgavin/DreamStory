@@ -130,6 +130,35 @@ class StoryPhase(StrEnum):
     ENDING = "ending"
 
 
+class StoryKind(StrEnum):
+    """Story generation policy selector shared by request, prompt, cache and UI.
+
+    Core logic: ORIGINAL keeps the legacy bedtime pacing contract while IDIOM
+    switches to source-faithful idiom stories with their own validation policy.
+    Key risk: every cache/validator branch must treat a missing value as
+    ORIGINAL so pre-existing manifests and jobs keep their behaviour.
+    """
+
+    ORIGINAL = "original"
+    IDIOM = "idiom"
+
+
+class ResearchVerificationStatus(StrEnum):
+    """Outcome of comparing retrieved sources against the analysed content."""
+
+    VERIFIED = "VERIFIED"
+    PARTIAL = "PARTIAL"
+    UNVERIFIED = "UNVERIFIED"
+
+
+class ReviewStatus(StrEnum):
+    """Independent quality-review outcome; UNVERIFIED is never treated as PASS."""
+
+    PASS = "PASS"
+    NEEDS_REVISION = "NEEDS_REVISION"
+    UNVERIFIED = "UNVERIFIED"
+
+
 class TTSProvider(StrEnum):
     MOCK = "mock"
     AZURE = "azure"
@@ -188,6 +217,113 @@ def safe_error_detail(value: object, limit: int = 400) -> str:
 
 
 @dataclass(frozen=True)
+class ResearchSource:
+    """One externally retrieved reference used to ground an idiom story.
+
+    Core logic: a source is only "verified" when it carries a machine-checkable
+    locator (URL or bibliographic identifier) plus the retrieval channel so the
+    reader can tell an actually fetched document from a model-invented citation.
+    Key risk: never treat a URL merely *written by the model* as evidence; the
+    retrieval layer must have produced ``retrieved_via`` out-of-band.
+    """
+
+    title: str
+    locator: str
+    publisher: str = ""
+    retrieved_via: str = "manual"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.title, str) or not self.title.strip():
+            raise ContractError("research source title is required")
+        if not isinstance(self.locator, str) or not self.locator.strip():
+            raise ContractError("research source needs a URL or document identifier")
+        if not isinstance(self.retrieved_via, str) or not self.retrieved_via.strip():
+            raise ContractError("research source retrieval channel is required")
+
+
+@dataclass(frozen=True)
+class IdiomResearch:
+    """Grounded idiom research passed to the creative prompt and quality review.
+
+    Core logic: split immutable facts from creative latitude so the writer and
+    the independent reviewer share the same evidence; ``uncertainties`` records
+    everything that could not be confirmed instead of silently dropping it.
+    Key risk: VERIFIED must never be reachable without at least one retrieved
+    source, otherwise an ungrounded citation could be marked as pass.
+    """
+
+    idiom: str
+    meaning: str
+    source_title: str
+    core_event: str
+    causality: str
+    outcome: str
+    moral: str
+    sources: tuple[ResearchSource, ...] = ()
+    people: tuple[str, ...] = ()
+    immutable_facts: tuple[str, ...] = ()
+    uncertainties: tuple[str, ...] = ()
+    verification_status: str = ResearchVerificationStatus.UNVERIFIED
+    research_prompt_version: str = "v1"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.idiom, str) or not 1 <= len(self.idiom.strip()) <= 40:
+            raise ContractError("idiom must contain 1 to 40 characters")
+        for name, value in (
+            ("meaning", self.meaning),
+            ("source_title", self.source_title),
+            ("core_event", self.core_event),
+            ("causality", self.causality),
+            ("outcome", self.outcome),
+            ("moral", self.moral),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ContractError(f"idiom research {name} is required")
+        sources = tuple(self.sources)
+        if any(not isinstance(item, ResearchSource) for item in sources):
+            raise ContractError("idiom research sources are invalid")
+        for value in (self.people, self.immutable_facts, self.uncertainties):
+            if not isinstance(value, (list, tuple)):
+                raise ContractError("idiom research lists must be sequences")
+            if any(not isinstance(item, str) or not item.strip() for item in value):
+                raise ContractError("idiom research list entries must be nonempty strings")
+        try:
+            status = ResearchVerificationStatus(self.verification_status)
+        except ValueError as exc:
+            raise ContractError("unsupported research verification status") from exc
+        if status is ResearchVerificationStatus.VERIFIED and not sources:
+            raise ContractError("verified research requires at least one retrieved source")
+        if not isinstance(self.research_prompt_version, str) or not self.research_prompt_version.strip():
+            raise ContractError("research prompt version is required")
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "people", tuple(self.people))
+        object.__setattr__(self, "immutable_facts", tuple(self.immutable_facts))
+        object.__setattr__(self, "uncertainties", tuple(self.uncertainties))
+        object.__setattr__(self, "verification_status", status)
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_primitive(self)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> IdiomResearch:
+        return cls(
+            idiom=value["idiom"],
+            meaning=value["meaning"],
+            source_title=value["source_title"],
+            core_event=value["core_event"],
+            causality=value["causality"],
+            outcome=value["outcome"],
+            moral=value["moral"],
+            sources=tuple(ResearchSource(**item) for item in value.get("sources", ())),
+            people=tuple(value.get("people", ())),
+            immutable_facts=tuple(value.get("immutable_facts", ())),
+            uncertainties=tuple(value.get("uncertainties", ())),
+            verification_status=value.get("verification_status", ResearchVerificationStatus.UNVERIFIED),
+            research_prompt_version=value.get("research_prompt_version", "v1"),
+        )
+
+
+@dataclass(frozen=True)
 class StoryRequest:
     topic: str
     duration_min: int = 15
@@ -195,6 +331,9 @@ class StoryRequest:
     prompt_version: str = "v2"
     seed: int | None = None
     rate: float = 1.0
+    story_kind: str = StoryKind.ORIGINAL
+    research: IdiomResearch | None = None
+    revision_notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not 1 <= len(self.topic.strip()) <= 100:
@@ -207,6 +346,18 @@ class StoryRequest:
             raise ContractError("prompt_version is required")
         if isinstance(self.rate, bool) or not 0.8 <= float(self.rate) <= 1.0:
             raise ContractError("rate must be between 0.80 and 1.00")
+        try:
+            object.__setattr__(self, "story_kind", StoryKind(self.story_kind))
+        except ValueError as exc:
+            raise ContractError("unsupported story kind") from exc
+        if self.research is not None and not isinstance(self.research, IdiomResearch):
+            raise ContractError("research must use the shared idiom research contract")
+        if self.research is not None and self.story_kind is not StoryKind.IDIOM:
+            raise ContractError("research is only valid for idiom stories")
+        notes = tuple(self.revision_notes)
+        if any(not isinstance(item, str) or not item.strip() for item in notes):
+            raise ContractError("revision notes must be nonempty strings")
+        object.__setattr__(self, "revision_notes", notes)
 
 
 @dataclass(frozen=True)
@@ -222,13 +373,20 @@ class JobRequest:
     rights_confirmed: bool = False
     prompt_version: str = "v2"
     output_format: str = "mp3"
+    story_kind: str = StoryKind.ORIGINAL
 
     def __post_init__(self) -> None:
         try:
             object.__setattr__(self, "source_type", SourceType(self.source_type))
             object.__setattr__(self, "processing_mode", ProcessingMode(self.processing_mode))
+            object.__setattr__(self, "story_kind", StoryKind(self.story_kind))
         except ValueError as exc:
-            raise ContractError("unsupported source type or processing mode") from exc
+            raise ContractError("unsupported source type, processing mode, or story kind") from exc
+        if self.story_kind is StoryKind.IDIOM and (
+            self.source_type is not SourceType.PROMPT
+            or self.processing_mode is not ProcessingMode.GENERATE
+        ):
+            raise ContractError("idiom story kind requires prompt/generate source")
         if not isinstance(self.content, str):
             raise ContractError("content must be text")
         if isinstance(self.duration_min, bool) or not isinstance(self.duration_min, int) or self.duration_min <= 0:
@@ -281,6 +439,7 @@ class JobRequest:
             rights_confirmed=bool(value.get("rights_confirmed", False)),
             prompt_version=value.get("prompt_version", "v1"),
             output_format=value.get("output_format", "mp3"),
+            story_kind=value.get("story_kind", StoryKind.ORIGINAL),
         )
 
 
@@ -675,6 +834,72 @@ class SegmentRecord:
 
 
 @dataclass(frozen=True)
+class StoryboardShot:
+    """One animation shot bound to a saved story version.
+
+    Core logic: the shot cites the exact story text slice it illustrates so a
+    later diff can detect drift between storyboard and edited story.
+    Key risk: shots must not introduce events that contradict the idiom source.
+    """
+
+    shot_id: str
+    sequence: int
+    story_text: str
+    visual: str
+    characters: tuple[str, ...] = ()
+    action: str = ""
+    sound_effect: str = ""
+    estimated_sec: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.shot_id, str) or not self.shot_id.strip():
+            raise ContractError("storyboard shot id is required")
+        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int) or self.sequence < 0:
+            raise ContractError("storyboard sequence must be a nonnegative integer")
+        for name, value in (("story_text", self.story_text), ("visual", self.visual)):
+            if not isinstance(value, str) or not value.strip():
+                raise ContractError(f"storyboard {name} is required")
+        characters = tuple(self.characters)
+        if any(not isinstance(item, str) or not item.strip() for item in characters):
+            raise ContractError("storyboard characters must be nonempty strings")
+        if isinstance(self.estimated_sec, bool) or not isinstance(self.estimated_sec, (int, float)) or self.estimated_sec <= 0:
+            raise ContractError("storyboard estimated_sec must be positive")
+        object.__setattr__(self, "characters", characters)
+        object.__setattr__(self, "estimated_sec", float(self.estimated_sec))
+
+
+@dataclass(frozen=True)
+class Storyboard:
+    """Deterministic shot list derived from one immutable story text snapshot."""
+
+    story_sha256: str
+    shots: tuple[StoryboardShot, ...]
+    storyboard_version: str = "v1"
+
+    def __post_init__(self) -> None:
+        _validate_sha256(self.story_sha256, "story_sha256")
+        shots = tuple(self.shots)
+        if not shots:
+            raise ContractError("storyboard must contain at least one shot")
+        if [item.sequence for item in shots] != list(range(len(shots))):
+            raise ContractError("storyboard sequences must be contiguous and start at 0")
+        if not isinstance(self.storyboard_version, str) or not self.storyboard_version.strip():
+            raise ContractError("storyboard version is required")
+        object.__setattr__(self, "shots", shots)
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_primitive(self)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> Storyboard:
+        return cls(
+            story_sha256=value["story_sha256"],
+            shots=tuple(StoryboardShot(**item) for item in value["shots"]),
+            storyboard_version=value.get("storyboard_version", "v1"),
+        )
+
+
+@dataclass(frozen=True)
 class JobManifest:
     job_id: str = field(default_factory=lambda: str(uuid4()))
     state: JobState = JobState.CREATED
@@ -698,6 +923,10 @@ class JobManifest:
     revision_number: int = 0
     tts_provider: str | None = None
     tts_region: str | None = None
+    research: IdiomResearch | None = None
+    storyboard: Storyboard | None = None
+    review_status: str | None = None
+    review_reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         try:
@@ -754,6 +983,28 @@ class JobManifest:
             raise ContractError("error_detail must be a nonempty string when provided")
         if self.llm_diagnostics is not None and not isinstance(self.llm_diagnostics, LLMDiagnostics):
             raise ContractError("llm_diagnostics must use the safe diagnostics contract")
+        if self.research is not None and not isinstance(self.research, IdiomResearch):
+            raise ContractError("manifest research must use the idiom research contract")
+        if self.research is not None and self.request.story_kind is not StoryKind.IDIOM:
+            raise ContractError("manifest research is only valid for idiom jobs")
+        if self.storyboard is not None:
+            if not isinstance(self.storyboard, Storyboard):
+                raise ContractError("manifest storyboard must use the storyboard contract")
+            if self.story is not None:
+                story_hash = hashlib.sha256(
+                    "".join(item.text for item in self.story.segments).encode("utf-8")
+                ).hexdigest()
+                if self.storyboard.story_sha256 != story_hash:
+                    raise ContractError("storyboard does not match the saved story version")
+        if self.review_status is not None:
+            try:
+                object.__setattr__(self, "review_status", ReviewStatus(self.review_status))
+            except ValueError as exc:
+                raise ContractError("unsupported review status") from exc
+        reasons = tuple(self.review_reasons)
+        if any(not isinstance(item, str) or not item.strip() for item in reasons):
+            raise ContractError("review reasons must be nonempty strings")
+        object.__setattr__(self, "review_reasons", reasons)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -779,6 +1030,10 @@ class JobManifest:
             "revision_number": self.revision_number,
             "tts_provider": self.tts_provider,
             "tts_region": self.tts_region,
+            "research": to_primitive(self.research),
+            "storyboard": to_primitive(self.storyboard),
+            "review_status": self.review_status.value if self.review_status is not None else None,
+            "review_reasons": list(self.review_reasons),
         }
 
     @classmethod
@@ -819,6 +1074,10 @@ class JobManifest:
             revision_number=value.get("revision_number", 0),
             tts_provider=value.get("tts_provider"),
             tts_region=value.get("tts_region"),
+            research=IdiomResearch.from_dict(value["research"]) if value.get("research") else None,
+            storyboard=Storyboard.from_dict(value["storyboard"]) if value.get("storyboard") else None,
+            review_status=value.get("review_status"),
+            review_reasons=tuple(value.get("review_reasons", ())),
         )
 
 

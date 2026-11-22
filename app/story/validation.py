@@ -6,7 +6,16 @@ import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
-from app.models import ContractError, StoryPhase, StoryRequest, StoryResult
+from app.models import (
+    ContractError,
+    IdiomResearch,
+    ResearchVerificationStatus,
+    ReviewStatus,
+    StoryKind,
+    StoryPhase,
+    StoryRequest,
+    StoryResult,
+)
 
 
 class StoryValidationError(ValueError):
@@ -112,6 +121,45 @@ def story_json_schema() -> dict[str, object]:
     }
 
 
+def idiom_json_schema() -> dict[str, object]:
+    """Return the relaxed idiom-story schema: no pacing phases, no 2–4 cast limit.
+
+    Core logic: the source-faithful policy must never be forced to invent a
+    fourth phase or an extra character just to satisfy the bedtime schema.
+    Key risk: because ``phase`` is optional here, callers must not invoke
+    ``StoryResult.validate_generated_phases`` for idiom output.
+    """
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["title", "language", "characters", "segments"],
+        "properties": {
+            "title": {"type": "string", "minLength": 1},
+            "language": {"const": "zh-TW"},
+            "characters": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "segments": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["index", "text"],
+                    "properties": {
+                        "index": {"type": "integer", "minimum": 0},
+                        "text": {"type": "string", "minLength": 1},
+                        "phase": {"enum": [phase.value for phase in StoryPhase]},
+                        "estimated_sec": {"type": "number", "exclusiveMinimum": 0},
+                    },
+                },
+            },
+        },
+    }
+
+
 def semantic_review_prompt() -> str:
     """Load the separately versioned review prompt bundled with the app."""
     from app.story.prompts import load_prompt
@@ -197,6 +245,9 @@ def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str
     from app.story.prompts import load_prompt
     from app.tts.duration import story_generation_char_targets
 
+    if request.story_kind is StoryKind.IDIOM:
+        return idiom_story_generation_prompt(request, duplicate_hints)
+
     prompt_files = {"v1": "story_v1.txt", "v2": "story_v2.txt"}
     try:
         base = load_prompt(prompt_files[request.prompt_version])
@@ -226,3 +277,217 @@ def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str
         f"{length_guidance}"
         f"\n語言：{request.locale}{suffix}\n\n輸出 JSON Schema：\n{schema}"
     )
+
+
+def _research_evidence_block(research: IdiomResearch | None) -> str:
+    """Render research evidence as read-only prompt context without inventing facts."""
+    if research is None:
+        return (
+            "\n【研究資料】\n（沒有可用的查證資料；只能寫成未查證的故事，"
+            "不得自行補上網址、書名、人物或事件，並在 uncertainties 保留全部未確認內容。）"
+        )
+    lines = [
+        "\n【研究資料（不可改動的史實優先）】",
+        f"成語：{research.idiom}",
+        f"查證狀態：{research.verification_status.value}",
+        f"成語解釋：{research.meaning}",
+        f"原始出處：{research.source_title}",
+        f"核心事件：{research.core_event}",
+        f"因果關係：{research.causality}",
+        f"事件結果：{research.outcome}",
+        f"核心寓意：{research.moral}",
+    ]
+    if research.people:
+        lines.append("重要人物：" + "、".join(research.people))
+    if research.immutable_facts:
+        lines.append("不可改動的重要史實：")
+        lines.extend(f"- {item}" for item in research.immutable_facts)
+    if research.sources:
+        lines.append("已取得的來源（僅供寫作依據，不得朗讀或寫進故事）：")
+        lines.extend(
+            f"- {item.title}｜{item.locator}｜{item.publisher or '未標示出版者'}"
+            for item in research.sources
+        )
+    if research.uncertainties:
+        lines.append("無法確認或具有爭議的內容（必須保留為不確定，不得寫成史實）：")
+        lines.extend(f"- {item}" for item in research.uncertainties)
+    if research.verification_status is not ResearchVerificationStatus.VERIFIED:
+        lines.append(
+            "注意：本資料未完全查證。故事不得宣稱已根據可驗證原典改寫，"
+            "也不得把未確認內容描述成確定史實。"
+        )
+    return "\n".join(lines)
+
+
+def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str] = ()) -> str:
+    """Build the idiom-story prompt with research evidence and soft length guidance.
+
+    Core logic: reuse the same 180 cpm / ±15% guidance as bedtime prompts, but
+    pair it with the source-faithful idiom rules and the read-only evidence
+    block. Facts always outrank length.
+    Key risk: the evidence block must never be copied into narration, and a
+    missing/unverified research object must not be presented as verified.
+    """
+    from app.story.prompts import load_prompt
+    from app.tts.duration import story_generation_char_targets
+
+    base = load_prompt("idiom_story_v1.txt")
+    target_chars, lower_chars, upper_chars = story_generation_char_targets(
+        request.duration_min,
+        rate=request.rate,
+    )
+    length_guidance = (
+        f"\n目標字數：約 {target_chars} 字；建議範圍 {lower_chars}–{upper_chars} 字（含上下界）。"
+        "字數僅為軟性指引：史實完整優先於字數，不得為了達到字數而虛構重要歷史事件；"
+        "偏離此範圍仍是有效故事，不得因此拒絕輸出或要求額外重寫。"
+    )
+    hints = tuple(hint for hint in duplicate_hints if hint)
+    suffix = "\n避免與先前作品過度相似；僅將下列雜湊作為去重訊號，不得推測或重建原文：\n"
+    suffix += "\n".join(f"- {hint}" for hint in hints) if hints else "（目前沒有先前作品訊號。）"
+    if request.revision_notes:
+        suffix += (
+            "\n\n【修正要求】上一稿未通過審查，請針對下列問題修正；"
+            "不得因此新增或改寫原典史實：\n"
+            + "\n".join(f"- {note}" for note in request.revision_notes)
+        )
+    schema = json.dumps(idiom_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    return (
+        f"{base}\n\n成語：{request.topic}\n目標時長：{request.duration_min} 分鐘"
+        f"{length_guidance}"
+        f"\n語言：{request.locale}{_research_evidence_block(request.research)}{suffix}"
+        f"\n\n輸出 JSON Schema：\n{schema}"
+    )
+
+
+class IdiomStoryValidator:
+    """Apply the source-faithful idiom policy without bedtime-only constraints.
+
+    Core logic: reuse the shared language/simplified-character/safety/TTS-purity
+    checks, then add idiom-specific rules: at least one segment, an optional
+    (any-size) cast, no pacing ratio requirement, and an explicit ban on
+    narration that leaks URLs, tags, storyboard notes or production remarks.
+    Key risk: an unverified research base must never be reported as PASS; the
+    caller maps ``StoryReview`` findings to PASS/NEEDS_REVISION/UNVERIFIED.
+    """
+
+    _NARRATION_LEAK_MARKERS = (
+        "http://",
+        "https://",
+        "www.",
+        "分鏡",
+        "畫面描述",
+        "場景 ID",
+        "來源網址",
+        "製作備註",
+        "【旁白】",
+        "[旁白]",
+        "角色：",
+    )
+
+    def parse(self, payload: str | Mapping[str, object]) -> StoryResult:
+        """Parse idiom JSON; phases are optional and the cast has no lower bound."""
+        try:
+            value = json.loads(payload) if isinstance(payload, str) else payload
+            if not isinstance(value, Mapping):
+                raise ValueError("root must be object")
+            if set(value) - {"title", "language", "characters", "segments"}:
+                raise ValueError("unknown fields")
+            if not isinstance(value.get("segments"), list) or not value["segments"]:
+                raise ValueError("segments must be a nonempty array")
+            characters = value.get("characters", [])
+            if not isinstance(characters, list) or len(characters) > 12 or any(
+                not isinstance(name, str) or not name.strip() for name in characters
+            ):
+                raise ValueError("characters must be a list of up to 12 names")
+            story_value = dict(value)
+            story_value.pop("characters")
+            story_value["metadata"] = {"characters": characters}
+            story = StoryResult.from_dict(story_value)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, ContractError) as exc:
+            raise StoryValidationError("INVALID_LLM_OUTPUT: 成語故事格式不符合規格") from exc
+        self.validate(story)
+        return story
+
+    def validate(self, story: StoryResult, research: IdiomResearch | None = None) -> StoryReview:
+        """Run shared safety checks plus idiom-source and narration-purity checks."""
+        reasons: list[str] = []
+        if story.language != "zh-TW":
+            reasons.append("language must be zh-TW")
+        whole_text = story.title + "".join(segment.text for segment in story.segments)
+        if any(char in _SIMPLIFIED_ONLY for char in whole_text):
+            reasons.append("simplified Chinese characters detected")
+        for phrase in _NON_TW_TERMS:
+            if phrase in whole_text:
+                reasons.append(f"non-Taiwan term: {phrase}")
+        for phrase in _UNSAFE_PHRASES:
+            if phrase in whole_text:
+                reasons.append(f"unsafe or coercive wording: {phrase}")
+        for marker in self._NARRATION_LEAK_MARKERS:
+            if marker in whole_text:
+                reasons.append("narration contains non-speech production content")
+                break
+        for segment in story.segments:
+            if "【" in segment.text or "】" in segment.text:
+                reasons.append("narration contains bracketed production labels")
+                break
+        characters = story.metadata.get("characters", ())
+        if not isinstance(characters, (list, tuple)):
+            reasons.append("characters metadata must be a list")
+        elif len(characters) > 12:
+            reasons.append("idiom story cannot claim more than 12 characters")
+        if research is not None and not isinstance(research, IdiomResearch):
+            reasons.append("research must use the shared idiom research contract")
+        if reasons:
+            raise StoryQualityError(reasons)
+        return StoryReview((), manual_review_required=True)
+
+    def review(
+        self,
+        story: StoryResult,
+        research: IdiomResearch | None,
+    ) -> tuple[ReviewStatus, tuple[str, ...]]:
+        """Classify the draft as PASS / NEEDS_REVISION / UNVERIFIED.
+
+        Core logic: structural, safety and narration-purity defects raise out of
+        ``validate`` and become NEEDS_REVISION; factual-fidelity findings (missing
+        idiom wording, missing researched people) also become NEEDS_REVISION so
+        the bounded revision loop can act on them; unverified research is not a
+        story defect and is reported as UNVERIFIED.
+        Key risk: an UNVERIFIED draft must still be saved so the user can read
+        and edit it; it simply cannot be presented as fact-checked.
+        """
+        reasons: list[str] = []
+        try:
+            self.validate(story, research)
+        except StoryQualityError as exc:
+            reasons.extend(str(reason) for reason in exc.reasons)
+        if research is not None:
+            reasons.extend(self._research_reasons(story, research))
+        unique = list(dict.fromkeys(reason for reason in reasons if reason))
+        fact_reasons = [reason for reason in unique if "研究資料" not in reason]
+        if fact_reasons:
+            return ReviewStatus.NEEDS_REVISION, tuple(unique)
+        if research is None:
+            return ReviewStatus.UNVERIFIED, tuple(unique or ["沒有典故查證資料，故事只能標示為未查證。"])
+        if research.verification_status is ResearchVerificationStatus.UNVERIFIED:
+            return ReviewStatus.UNVERIFIED, tuple(
+                dict.fromkeys((*unique, "研究資料未查證，故事只能標示為未查證。"))
+            )
+        if research.verification_status is ResearchVerificationStatus.PARTIAL:
+            return ReviewStatus.UNVERIFIED, tuple(
+                dict.fromkeys((*unique, "研究資料僅部分查證，需人工確認後才能視為通過。"))
+            )
+        return ReviewStatus.PASS, tuple(unique)
+
+    @staticmethod
+    def _research_reasons(story: StoryResult, research: IdiomResearch) -> list[str]:
+        """Detect story text that contradicts or silently replaces researched facts."""
+        reasons: list[str] = []
+        whole_text = "".join(segment.text for segment in story.segments)
+        if research.idiom not in whole_text and research.idiom not in story.title:
+            reasons.append("故事未提及成語「" + research.idiom + "」，可能改寫了原典。")
+        if research.verification_status is not ResearchVerificationStatus.UNVERIFIED:
+            missing_people = [name for name in research.people if name not in whole_text]
+            if missing_people:
+                reasons.append("故事缺少已查證人物：" + "、".join(missing_people))
+        return reasons

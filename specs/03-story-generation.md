@@ -37,6 +37,15 @@
 ## Prompt 版本
 `prompts/story_v1.txt`、`prompts/story_v2.txt`、`prompts/review_v1.txt`；每次修改版本號並使快取鍵變更。故事生成不可要求或複製已知著作完整內容。新主題故事提示會提供按 180 字/分鐘、TTS rate 估算的目標字數及 ±15% 軟性範圍；既有 v1 prompt 保持可讀取。
 
+## 成語典故故事模式（2026-11-22）
+
+- 故事類型由 `JobRequest.story_kind`（`original`／`idiom`）決定；缺欄位的舊 manifest 一律視為 `original`，行為不變。
+- 成語模式使用 `prompts/idiom_story_v1.txt` 與 `IdiomStoryValidator`：不要求 20/40/25/15 節奏、不限制 2–4 位角色、`phase` 選填；仍套用語言、簡體字、台灣用語、不當字詞與朗讀純度檢查。詳見規格 27／28。
+- 生成前必須先保存典故研究快照（`JobManifest.research`）；查證狀態由程式判定，無外部來源一律 `UNVERIFIED`。研究、故事與分鏡分開保存。
+- 成語故事同樣使用 `story_generation_char_targets()` 的 180 字/分鐘、rate 調整與 ±15% 軟性指引；史實完整優先於字數，不因字數或時長偏差拒絕或重生成。
+- 生成後停在 `DRAFT_READY`；編輯草稿會清除分鏡與審查狀態。分鏡以故事文字 SHA-256 綁定版本，僅能匯出，不進行影像生成或剪輯。
+
+
 ## 2026-10-22 核准修訂：草稿與生成邊界
 
 主題欄只收 1–100 字主題；按「生成故事文字」才呼叫設定的 LLM。故事產生後保存至工作 manifest，並停在 `DRAFT_READY`，不開始分段合成。使用者可編輯顯示的草稿；按「產生語音」後，以編輯稿更新 manifest 與文字雜湊，再進行分段及 TTS。此階段不得以 Fake LLM 作無聲備援。連線測試與取得模型清單均只用 `GET /models`，不可執行 `POST /chat/completions`。

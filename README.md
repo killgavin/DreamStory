@@ -11,6 +11,21 @@ DreamStory 是依據 SDD v1.0-RC6 建置的 Windows x64 / Python 3.12 繁體中�
 - 時長選項由設定中的 `story.duration_options_min` 提供；聲線候選由 `tts.voice_candidates` 提供，設定頁可更新 Azure `zh-TW` 清單或手動新增 ID。輸出預設仍為 `%USERPROFILE%\Music\DreamStory`。
 - FFmpeg 與 ffprobe 必須由執行環境自行安裝並加入 `PATH`；為維持來源與授權界線，建置包不包含這兩個外部二進位。
 
+## 成語典故故事模式
+
+建立故事畫面可切換「原創睡前故事」與「成語典故故事」。原創模式行為與驗證規則不變；舊工作缺少故事類型時一律視為原創。
+
+成語模式的流程是「查證 → 創作 → 獨立審查 → 可編輯草稿 → 分鏡」：
+
+- 先在 manifest 保存典故研究快照（成語、解釋、原出處、來源、人物、核心事件、因果、結果、寓意、不可改動史實、未確認事項），再生成故事。研究與故事分開保存，可追溯。
+- 查證狀態由程式判定：`VERIFIED`／`PARTIAL`／`UNVERIFIED`。沒有外部取得的來源時一律 `UNVERIFIED`；模型自己寫出的網址不會被當成已查證來源，也無法把工作標成已查證。
+- 成語故事使用獨立提示詞與驗證政策：不套用睡前故事的 20/40/25/15 節奏，也不限制 2–4 位角色。字數仍沿用 `story_generation_char_targets()` 的 180 字／分鐘與所選 rate、±15% 軟性範圍；史實完整優先，不因字數偏差拒絕或重新生成。
+- 純朗讀文字才會送進 TTS；角色標籤、分鏡說明、來源網址與製作備註會被驗證器擋下。生成後停在 `DRAFT_READY`，不自動合成語音。
+- 審查狀態以 `PASS`／`NEEDS_REVISION`／`UNVERIFIED` 保存；未查證的研究不可能得到 `PASS`。
+- 可依目前保存的故事產生動畫分鏡並匯出 Markdown。故事一旦編輯，舊分鏡與審查狀態即失效，必須重新產生，避免混用不同版本。
+
+離線測試與目前的預設執行環境不提供真實搜尋服務：`IdiomResearchService` 接受注入式 `ResearchSourceProvider`，未設定時只會產生明確標示 `UNVERIFIED` 的研究快照，不會捏造出處。
+
 ## 本機執行
 
 需要 Windows x64、CPython 3.12、FFmpeg 與 ffprobe。
