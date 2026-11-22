@@ -16,7 +16,11 @@ from app.story.storyboard import (
     storyboard_to_markdown,
     validate_storyboard,
 )
-from app.tts.duration import DEFAULT_CHARS_PER_MINUTE, count_speech_chars
+from app.tts.duration import (
+    LEGACY_PACING_POLICY,
+    NEW_WORK_PACING_POLICY,
+    count_speech_chars,
+)
 
 
 def _story(
@@ -44,7 +48,7 @@ _STORY = _story(
 
 
 def test_constants_are_advisory_and_versioned() -> None:
-    assert STORYBOARD_VERSION == "v1"
+    assert STORYBOARD_VERSION == "v2"
     assert SHOT_TARGET_SECONDS == 8.0
 
 
@@ -61,7 +65,8 @@ def test_generation_is_deterministic() -> None:
     assert [shot.shot_id for shot in first.shots] == [
         shot.shot_id for shot in second.shots
     ]
-    assert first.storyboard_version == STORYBOARD_VERSION
+    assert first.storyboard_version == f"{STORYBOARD_VERSION}:{NEW_WORK_PACING_POLICY.version}"
+    assert first.storyboard_version.startswith("v2:pacing-")
     assert first.story_sha256 == story_snapshot_sha256(_STORY)
 
 
@@ -145,17 +150,54 @@ def test_sound_effects_are_limited_to_three_unique_labels() -> None:
     assert len(effects) == len(set(effects))
 
 
-def test_estimated_seconds_follow_250_cpm_baseline() -> None:
+def test_estimated_seconds_follow_new_work_pacing_policy() -> None:
     text = "門外下起大雨，季布點亮油燈。" * 6
     story = _story(text)
     board = generate_storyboard(story, chars_per_shot=1000)
     shot = board.shots[0]
     expected = max(
         1.0,
-        round(count_speech_chars(shot.story_text) * 60 / DEFAULT_CHARS_PER_MINUTE, 1),
+        round(
+            count_speech_chars(shot.story_text) * 60 / NEW_WORK_PACING_POLICY.chars_per_minute,
+            1,
+        ),
     )
-    assert DEFAULT_CHARS_PER_MINUTE == 250.0
+    assert NEW_WORK_PACING_POLICY.chars_per_minute == 250.0
     assert shot.estimated_sec == pytest.approx(expected)
+
+
+def test_prompt_version_selects_the_timing_baseline() -> None:
+    """Legacy work keeps 180-based timing while new work defaults to 250."""
+    story = _story("門外下起大雨，季布點亮油燈。" * 6)
+    new_board = generate_storyboard(story, chars_per_shot=1000, prompt_version="v3")
+    legacy_board = generate_storyboard(story, chars_per_shot=1000, prompt_version="v2")
+    chars = count_speech_chars(new_board.shots[0].story_text)
+    assert new_board.shots[0].estimated_sec == pytest.approx(
+        max(1.0, round(chars * 60 / NEW_WORK_PACING_POLICY.chars_per_minute, 1))
+    )
+    assert legacy_board.shots[0].estimated_sec == pytest.approx(
+        max(1.0, round(chars * 60 / LEGACY_PACING_POLICY.chars_per_minute, 1))
+    )
+    assert legacy_board.shots[0].estimated_sec > new_board.shots[0].estimated_sec
+
+
+def test_storyboard_version_records_the_baseline_that_timed_it() -> None:
+    """A legacy 180-timed board must not claim the new 250 version."""
+    story = _story("門外下起大雨，季布點亮油燈。" * 6)
+    new_board = generate_storyboard(story, chars_per_shot=1000, prompt_version="v3")
+    legacy_board = generate_storyboard(story, chars_per_shot=1000, prompt_version="v2")
+    assert new_board.storyboard_version == "v2:pacing-v2"
+    assert legacy_board.storyboard_version == "v2:pacing-v1"
+    assert new_board.storyboard_version != legacy_board.storyboard_version
+
+
+def test_explicit_policy_overrides_the_default_baseline() -> None:
+    story = _story("門外下起大雨，季布點亮油燈。" * 6)
+    board = generate_storyboard(story, chars_per_shot=1000, policy=LEGACY_PACING_POLICY)
+    chars = count_speech_chars(board.shots[0].story_text)
+    assert board.shots[0].estimated_sec == pytest.approx(
+        max(1.0, round(chars * 60 / LEGACY_PACING_POLICY.chars_per_minute, 1))
+    )
 
 
 def test_slower_rate_increases_estimated_seconds() -> None:
@@ -174,7 +216,7 @@ def test_estimated_seconds_formula_with_selected_rate() -> None:
     story = _story("門外下起大雨，季布點亮油燈。" * 6)
     shot = generate_storyboard(story, chars_per_shot=1000, rate=0.9).shots[0]
     expected = round(
-        count_speech_chars(shot.story_text) * 60 / (DEFAULT_CHARS_PER_MINUTE * 0.9), 1
+        count_speech_chars(shot.story_text) * 60 / (NEW_WORK_PACING_POLICY.chars_per_minute * 0.9), 1
     )
     assert shot.estimated_sec == pytest.approx(expected)
 
@@ -221,8 +263,23 @@ def test_validate_passes_for_fresh_board() -> None:
     assert storyboard_is_current(_STORY, board) is True
 
 
+def test_legacy_v1_board_still_validates_by_story_hash() -> None:
+    """A stored v1 board must not be rejected merely for its version string."""
+    current = generate_storyboard(_STORY)
+    legacy = Storyboard(
+        story_sha256=current.story_sha256,
+        shots=current.shots,
+        storyboard_version="v1",
+    )
+    assert validate_storyboard(_STORY, legacy) is None
+    assert storyboard_is_current(_STORY, legacy) is True
+    assert storyboard_to_markdown(legacy, title=_STORY.title).count("- 分鏡版本：v1") == 1
+
+
 def test_validate_detects_edited_story_text() -> None:
     board = generate_storyboard(_STORY)
+    assert board.storyboard_version == f"{STORYBOARD_VERSION}:{NEW_WORK_PACING_POLICY.version}"
+    assert validate_storyboard(_STORY, board) is None
     edited = _story(
         _STORY.segments[0].text,
         _STORY.segments[1].text.replace("大雨", "小雨"),

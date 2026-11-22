@@ -241,24 +241,34 @@ class StoryValidator:
 
 
 def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str] = ()) -> str:
-    """Build a versioned zh-TW story prompt with optional deduplication hints."""
+    """Build a versioned zh-TW story prompt with optional deduplication hints.
+
+    Core logic: pick the prompt file from ``request.prompt_version`` and derive
+    the soft length guidance from the pacing policy of that same version, so v2
+    keeps its 180 baseline and v3 uses the unified 250 fallback.
+    Key risk: length guidance is advisory; it must never become a validation rule
+    or a regeneration trigger.
+    """
     from app.story.prompts import load_prompt
-    from app.tts.duration import story_generation_char_targets
+    from app.tts.duration import pacing_policy_for_prompt_version
 
     if request.story_kind is StoryKind.IDIOM:
         return idiom_story_generation_prompt(request, duplicate_hints)
 
-    prompt_files = {"v1": "story_v1.txt", "v2": "story_v2.txt"}
+    prompt_files = {"v1": "story_v1.txt", "v2": "story_v2.txt", "v3": "story_v3.txt"}
     try:
         base = load_prompt(prompt_files[request.prompt_version])
     except KeyError as exc:
         raise ValueError("unsupported story prompt version") from exc
 
     length_guidance = ""
-    if request.prompt_version == "v2":
-        target_chars, lower_chars, upper_chars = story_generation_char_targets(
+    if request.prompt_version in {"v2", "v3"}:
+        policy = pacing_policy_for_prompt_version(
+            request.prompt_version, story_kind=request.story_kind.value
+        )
+        target_chars, lower_chars, upper_chars = policy.generation_targets(
             request.duration_min,
-            rate=request.rate,
+            request.rate,
         )
         length_guidance = (
             f"\n目標字數：約 {target_chars} 字；建議範圍 {lower_chars}–{upper_chars} 字（含上下界）。"
@@ -322,17 +332,24 @@ def _research_evidence_block(research: IdiomResearch | None) -> str:
 def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str] = ()) -> str:
     """Build the idiom-story prompt with research evidence and soft length guidance.
 
-    Core logic: reuse the same 180 cpm / ±15% guidance as bedtime prompts, but
-    pair it with the source-faithful idiom rules and the read-only evidence
-    block. Facts always outrank length.
+    Core logic: ``prompt_version="v3"`` selects the new-work idiom prompt with the
+    unified 250 baseline; every other version (including ``idiom-v1`` and old
+    manifests missing the field) keeps ``idiom_story_v1.txt`` with the 180
+    baseline, so saved idiom drafts, caches and retries keep their meaning.
     Key risk: the evidence block must never be copied into narration, and a
     missing/unverified research object must not be presented as verified.
     """
     from app.story.prompts import load_prompt
-    from app.tts.duration import story_generation_char_targets
+    from app.tts.duration import is_new_work_prompt_version, pacing_policy_for_prompt_version
 
-    base = load_prompt("idiom_story_v1.txt")
-    target_chars, lower_chars, upper_chars = story_generation_char_targets(
+    new_work = is_new_work_prompt_version(
+        request.prompt_version, story_kind=request.story_kind.value
+    )
+    base = load_prompt("idiom_story_v2.txt" if new_work else "idiom_story_v1.txt")
+    policy = pacing_policy_for_prompt_version(
+        request.prompt_version, story_kind=request.story_kind.value
+    )
+    target_chars, lower_chars, upper_chars = policy.generation_targets(
         request.duration_min,
         rate=request.rate,
     )

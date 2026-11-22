@@ -27,6 +27,13 @@ Key risk
     the original text, and only the pure narration text is ever sent to TTS;
     ``storyboard_to_markdown`` exists for humans and never feeds the speech
     pipeline.
+
+Pacing (``STORYBOARD_VERSION``)
+    ``v2`` marks boards whose ``estimated_sec`` comes from the unified pacing
+    policy (a provisional 250 chars/minute fallback for new work). ``v1`` boards
+    were timed at 250 chars/minute through a hardcoded constant, so they stay
+    valid because validity depends only on the story SHA-256, contiguous
+    sequences and exact text concatenation -- never on the version string.
 """
 
 from __future__ import annotations
@@ -37,14 +44,22 @@ from typing import Any
 
 from app.imports.text_source import sha256_text
 from app.models import Storyboard, StoryboardShot, StoryResult
-from app.tts.duration import DEFAULT_CHARS_PER_MINUTE, count_speech_chars
+from app.tts.duration import NEW_WORK_PACING_POLICY, PacingPolicy
 
-STORYBOARD_VERSION = "v1"
+#: Board versions record which pacing baseline timed the board, because a
+#: version string that lied about its baseline would mislead any later
+#: re-timing migration. New boards are ``v2:<pacing policy version>``, e.g.
+#: ``v2:pacing-v2`` (unified 250 fallback) or ``v2:pacing-v1`` (legacy 180).
+#: Historical ``v1`` boards were timed at 250 through a hardcoded constant and
+#: remain readable. Validity is still decided only by the story SHA-256,
+#: contiguous sequences and exact text concatenation — never by the version.
+STORYBOARD_VERSION = "v2"
 
-# Advisory pacing only: at DEFAULT_CHARS_PER_MINUTE a single shot of ~8 seconds
-# holds roughly one long sentence. The public default of ``chars_per_shot=120``
-# intentionally groups several sentences per shot for animation purposes; UI or
-# future pacing code may combine this constant with chars_per_shot freely.
+# Advisory pacing only: at the new-work pacing baseline a single shot of ~8
+# seconds holds roughly one long sentence. The public default of
+# ``chars_per_shot=120`` intentionally groups several sentences per shot for
+# animation purposes; UI or future pacing code may combine this constant with
+# chars_per_shot freely.
 SHOT_TARGET_SECONDS = 8.0
 
 _VISUAL_SNIPPET_CHARS = 24
@@ -103,18 +118,23 @@ def generate_storyboard(
     *,
     chars_per_shot: int = 120,
     rate: float = 1.0,
+    prompt_version: str | None = None,
+    story_kind: str = "original",
+    policy: PacingPolicy | None = None,
 ) -> Storyboard:
     """Build the deterministic storyboard for ``story``.
 
     Core logic: split the narration text into contiguous sentence-aware slices,
     then attach the fixed keyword tables for visual/action/sound and the
-    speech-duration estimate for each slice.
+    speech-duration estimate for each slice from one pacing policy.
     Key risk: the produced board is only valid for this exact story text; any
     later edit requires regenerating it, and shots must only restate the
-    original text rather than invent new characters or events.
+    original text rather than invent new characters or events. Timing is
+    advisory, so an unknown ``prompt_version`` only affects estimates.
     """
     window = _validated_chars_per_shot(chars_per_shot)
     pace = _validated_rate(rate)
+    pacing = _resolve_pacing_policy(policy, prompt_version, story_kind)
 
     text = _story_text(story)
     if not text:
@@ -134,7 +154,7 @@ def generate_storyboard(
             characters=_shot_characters(chunk, names),
             action=_action_for(chunk),
             sound_effect=_sound_effect_for(chunk),
-            estimated_sec=_estimated_seconds(chunk, pace),
+            estimated_sec=_estimated_seconds(chunk, pace, pacing),
         )
         for sequence, chunk in enumerate(slices)
     )
@@ -145,7 +165,9 @@ def generate_storyboard(
     return Storyboard(
         story_sha256=story_snapshot_sha256(story),
         shots=shots,
-        storyboard_version=STORYBOARD_VERSION,
+        # Report the baseline that actually timed these shots, so a legacy
+        # 180-timed board can never claim the new 250 fallback.
+        storyboard_version=f"{STORYBOARD_VERSION}:{pacing.version}",
     )
 
 
@@ -245,6 +267,32 @@ def storyboard_to_markdown(storyboard: Storyboard, *, title: str) -> str:
         lines.append("")
 
     return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _resolve_pacing_policy(
+    policy: PacingPolicy | None,
+    prompt_version: str | None,
+    story_kind: str = "original",
+) -> PacingPolicy:
+    """Return the pacing policy for one board.
+
+    Core logic: an explicit ``policy`` wins, an explicit ``prompt_version`` is
+    resolved through the shared mapping, and the default is the new-work policy
+    so freshly generated boards use the unified 250 fallback.
+    Key risk: mixing two baselines in one board would make shot timings
+    incomparable, so exactly one policy is chosen here.
+    """
+    if policy is not None:
+        if not isinstance(policy, PacingPolicy):
+            raise StoryboardError("policy 必須是 PacingPolicy")
+        return policy
+    if prompt_version is not None:
+        if not isinstance(prompt_version, str) or not prompt_version.strip():
+            raise StoryboardError("prompt_version 必須是非空字串")
+        from app.tts.duration import pacing_policy_for_prompt_version
+
+        return pacing_policy_for_prompt_version(prompt_version, story_kind=story_kind)
+    return NEW_WORK_PACING_POLICY
 
 
 def _story_text(story: StoryResult) -> str:
@@ -368,6 +416,6 @@ def _sound_effect_for(story_text: str) -> str:
     return "、".join(effects[:_MAX_SOUND_EFFECTS])
 
 
-def _estimated_seconds(story_text: str, rate: float) -> float:
-    raw = count_speech_chars(story_text) * 60.0 / (DEFAULT_CHARS_PER_MINUTE * rate)
-    return max(1.0, round(raw, 1))
+def _estimated_seconds(story_text: str, rate: float, policy: PacingPolicy) -> float:
+    """Estimate shot seconds through the shared policy; advisory, never a gate."""
+    return max(1.0, round(policy.seconds_for(story_text, rate), 1))

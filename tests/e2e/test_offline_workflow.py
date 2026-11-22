@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import subprocess
 import threading
 from dataclasses import replace
@@ -21,7 +20,7 @@ from app.llm.adapter import LLMError, LLMErrorCode, LLMGenerationService
 from app.llm.fake import FakeLLMAdapter
 from app.models import LLMAttemptDiagnostic, LLMDiagnostics, JobRequest, JobState, ProcessingMode, SourceType, TTSResult
 from app.story.validation import story_generation_prompt
-from app.tts.duration import chars_for_seconds, count_speech_chars
+from app.tts.duration import count_speech_chars, pacing_policy_for_prompt_version
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
@@ -70,15 +69,14 @@ def test_at01_at13_prompt_makes_valid_mock_mp3(tmp_path: Path, duration_min: int
     assert fake.calls and len(fake.calls) == 1
     story_request, _duplicate_hints = fake.calls[0]
     assert story_request.rate == request.rate
-    target_chars = chars_for_seconds(
-        duration_min * 60,
-        rate=request.rate,
-        chars_per_minute=180,
+    policy = pacing_policy_for_prompt_version(
+        request.prompt_version, story_kind=request.story_kind.value
+    )
+    target_chars, lower_chars, upper_chars = policy.generation_targets(
+        duration_min, request.rate
     )
     prompt = story_generation_prompt(story_request)
     assert draft_manifest.story is not None
-    lower_chars = math.floor(target_chars * 0.85)
-    upper_chars = math.ceil(target_chars * 1.15)
     assert all(str(bound) in prompt for bound in (target_chars, lower_chars, upper_chars))
     story_chars = count_speech_chars("".join(segment.text for segment in draft_manifest.story.segments))
     assert story_chars < lower_chars  # A valid short Mock draft remains reviewable.

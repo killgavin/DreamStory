@@ -24,6 +24,8 @@ from app.models import (
     StorySegment,
 )
 
+from app.tts.duration import NEW_WORK_PROMPT_VERSION
+
 
 def test_topic_length_boundaries():
     assert StoryRequest("a").topic == "a"
@@ -53,8 +55,13 @@ def test_story_request_rate_and_new_prompt_defaults_are_compatible() -> None:
     """Keep new generation defaults while accepting the selected TTS rate."""
     story_request = StoryRequest("topic")
     assert story_request.rate == 1.0
-    assert story_request.prompt_version == "v2"
-    assert JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic").prompt_version == "v2"
+    assert story_request.prompt_version == NEW_WORK_PROMPT_VERSION
+    assert JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic").prompt_version == NEW_WORK_PROMPT_VERSION
+    # app/models.py cannot import the pacing module (app/tts/__init__.py imports
+    # app.models), so its local literal must stay in sync with this contract.
+    from app.models import _NEW_WORK_PROMPT_VERSION
+
+    assert _NEW_WORK_PROMPT_VERSION == NEW_WORK_PROMPT_VERSION == "v3"
     for rate in (0.8, 0.9, 1.0):
         assert StoryRequest("topic", rate=rate).rate == rate
     for rate in (0.79, 1.01, True):

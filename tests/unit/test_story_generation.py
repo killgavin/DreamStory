@@ -10,7 +10,11 @@ from app.story.validation import (
     story_generation_prompt,
     validate_topic,
 )
-from app.tts.duration import count_speech_chars, story_generation_char_targets
+from app.tts.duration import (
+    LEGACY_PACING_POLICY,
+    NEW_WORK_PACING_POLICY,
+    count_speech_chars,
+)
 
 
 def test_topic_length_and_whitespace_boundaries_have_ui_error_codes():
@@ -44,21 +48,34 @@ def test_story_prompt_v2_contains_target_chars_and_inclusive_suggested_bounds() 
 
 
 def test_story_prompt_version_selects_v1_compatibly_and_v2_guidance() -> None:
-    """Keep v1 prompts readable and add length guidance only to v2."""
+    """Keep v1 prompts readable, v2 at the 180 baseline and v3 at 250."""
     legacy = story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v1"))
-    current = story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v2", rate=1.0))
+    v2 = story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v2", rate=1.0))
+    v3 = story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v3", rate=1.0))
+
     assert "原創睡前故事寫作助手" in legacy
     assert "目標字數" not in legacy
-    assert "原創睡前故事寫作助手" in current
-    assert "目標字數：約 2700 字" in current
+
+    v2_target, v2_lower, v2_upper = LEGACY_PACING_POLICY.generation_targets(15, 1.0)
+    assert (v2_target, v2_lower, v2_upper) == (2700, 2295, 3105)
+    assert f"目標字數：約 {v2_target} 字" in v2
+    assert f"建議範圍 {v2_lower}–{v2_upper} 字（含上下界）" in v2
+
+    v3_target, v3_lower, v3_upper = NEW_WORK_PACING_POLICY.generation_targets(15, 1.0)
+    assert (v3_target, v3_lower, v3_upper) == (3750, 3187, 4313)
+    assert f"目標字數：約 {v3_target} 字" in v3
+    assert f"建議範圍 {v3_lower}–{v3_upper} 字（含上下界）" in v3
+    assert "並非驗收條件" in v3
+    assert f"目標字數：約 {v2_target} 字" not in v3
+
     with pytest.raises(ValueError, match="unsupported story prompt version"):
-        story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v3"))
+        story_generation_prompt(StoryRequest("森林", duration_min=15, prompt_version="v9"))
 
 
 def test_story_length_guidance_neither_rejects_short_story_nor_causes_retry() -> None:
     """Allow an otherwise valid short story without length-based retries."""
-    request = StoryRequest("森林", duration_min=60, prompt_version="v2")
-    _, lower_chars, _ = story_generation_char_targets(request.duration_min, request.rate)
+    request = StoryRequest("森林", duration_min=60)
+    _, lower_chars, _ = NEW_WORK_PACING_POLICY.generation_targets(request.duration_min, request.rate)
     prompt = story_generation_prompt(request)
     fake = FakeLLMAdapter()
     story = LLMGenerationService(fake).generate(request)

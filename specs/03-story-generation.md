@@ -35,14 +35,23 @@
 4. 透過過去作品摘要與標題雜湊減少重複；V1 不保證完全無重複。
 
 ## Prompt 版本
-`prompts/story_v1.txt`、`prompts/story_v2.txt`、`prompts/review_v1.txt`；每次修改版本號並使快取鍵變更。故事生成不可要求或複製已知著作完整內容。新主題故事提示會提供按 180 字/分鐘、TTS rate 估算的目標字數及 ±15% 軟性範圍；既有 v1 prompt 保持可讀取。
+`prompts/story_v1.txt`、`prompts/story_v2.txt`、`prompts/story_v3.txt`、`prompts/review_v1.txt`；每次修改版本號並使快取鍵變更。故事生成不可要求或複製已知著作完整內容。新主題故事提示會提供按 pacing policy、TTS rate 估算的目標字數及 ±15% 軟性範圍；既有 v1／v2 prompt 保持可讀取。
+
+## 故事時長估算統一與 TTS 校準（2026-11-22）
+
+- 新工作的原創故事生成、成語故事生成、草稿朗讀預估與成語分鏡估時，共用 `app/tts/duration.py` 的 `PacingPolicy`；暫定 fallback 為 **250 字/分鐘（rate=1.0）**。250 是暫定值，**不是**已實測證明的最佳語速，也不宣稱已校準。
+- 舊工作維持原本語意：`v1`／`v2` 原創與 `idiom-v1` 成語工作仍使用 180 字/分鐘生成基準。新工作以 `prompt_version="v3"` 作為政策與快取識別，避免命中舊 180 草稿；舊快取、舊 prompt、已保存草稿與音訊都不會被清除或改寫。
+- 字數仍只是 ±15% **軟性**建議：偏離範圍不拒收、不阻擋有效輸出、不觸發自動重生。實際播放時間一律以 `ffprobe` 量測結果為準。
+- 分鏡版本升為 `v2`，仍以故事朗讀文字 SHA-256 綁定；草稿一經修改，分鏡即失效並需重新產生。舊 `v1` 分鏡若仍與故事文字相符，驗證不會只因版本字串而失敗。
+- 離線校準為**只讀、觀測優先**：`app/tts/calibration.py` 與 `scripts/calibrate_duration.py` 可從既有工作目錄篩選可驗證的文字／音訊配對，依 `voice_id + rate` 分組統計實際 effective CPM、中位數、離散度與相對 250 的誤差。每組不足 10 筆獨立可信樣本或未涵蓋兩個時長區間時回報 `INSUFFICIENT_DATA`。
+- 首版**不啟用**候選係數（`candidate_applied: false`）；未來啟用需新的正式決策與可重現驗證。校準報告不含故事全文、金鑰或私人絕對路徑，也不新增資料庫、雲端服務或線上採樣。
 
 ## 成語典故故事模式（2026-11-22）
 
 - 故事類型由 `JobRequest.story_kind`（`original`／`idiom`）決定；缺欄位的舊 manifest 一律視為 `original`，行為不變。
 - 成語模式使用 `prompts/idiom_story_v1.txt` 與 `IdiomStoryValidator`：不要求 20/40/25/15 節奏、不限制 2–4 位角色、`phase` 選填；仍套用語言、簡體字、台灣用語、不當字詞與朗讀純度檢查。詳見規格 27／28。
 - 生成前必須先保存典故研究快照（`JobManifest.research`）；查證狀態由程式判定，無外部來源一律 `UNVERIFIED`。研究、故事與分鏡分開保存。
-- 成語故事同樣使用 `story_generation_char_targets()` 的 180 字/分鐘、rate 調整與 ±15% 軟性指引；史實完整優先於字數，不因字數或時長偏差拒絕或重生成。
+- 成語故事同樣使用 `pacing_policy_for_prompt_version()` 解析的 180／250 字/分鐘基準、rate 調整與 ±15% 軟性指引；史實完整優先於字數，不因字數或時長偏差拒絕或重生成。
 - 生成後停在 `DRAFT_READY`；編輯草稿會清除分鏡與審查狀態。分鏡以故事文字 SHA-256 綁定版本，僅能匯出，不進行影像生成或剪輯。
 
 

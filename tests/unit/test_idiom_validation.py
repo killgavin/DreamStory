@@ -29,7 +29,10 @@ from app.story.validation import (
     StoryValidator,
     idiom_story_generation_prompt,
 )
-from app.tts.duration import story_generation_char_targets
+from app.tts.duration import (
+    LEGACY_PACING_POLICY,
+    NEW_WORK_PACING_POLICY,
+)
 
 IDIOM = "畫蛇添足"
 MORAL = "做事應恰如其分，過度添加反而敗事。"
@@ -171,8 +174,9 @@ def test_idiom_prompt_carries_research_and_soft_length_guidance() -> None:
     )
 
     prompt = idiom_story_generation_prompt(request)
-    target, lower, upper = story_generation_char_targets(15, rate=1.0)
+    target, lower, upper = LEGACY_PACING_POLICY.generation_targets(15, 1.0)
 
+    assert (target, lower, upper) == (2700, 2295, 3105)
     assert f"目標字數：約 {target} 字" in prompt
     assert str(lower) in prompt and str(upper) in prompt
     assert IDIOM in prompt
@@ -184,6 +188,49 @@ def test_idiom_prompt_carries_research_and_soft_length_guidance() -> None:
     assert "本資料未完全查證" in prompt
     assert "原創睡前故事寫作助手" not in prompt
     assert '"minItems": 2' not in prompt
+
+
+def test_new_prompt_version_idiom_uses_250_bounds_and_the_v2_prompt_file() -> None:
+    """New idiom work gets the unified 250 baseline without losing fact priority."""
+    research = make_research(ResearchVerificationStatus.VERIFIED)
+    request = StoryRequest(
+        IDIOM,
+        duration_min=15,
+        prompt_version="v3",
+        story_kind=StoryKind.IDIOM,
+        research=research,
+    )
+
+    prompt = idiom_story_generation_prompt(request)
+    target, lower, upper = NEW_WORK_PACING_POLICY.generation_targets(15, 1.0)
+
+    assert (target, lower, upper) == (3750, 3187, 4313)
+    assert f"目標字數：約 {target} 字" in prompt
+    assert f"建議範圍 {lower}–{upper} 字（含上下界）" in prompt
+    assert "史實忠實度高於一切" in prompt
+    assert "並非驗收條件" in prompt
+    assert research.immutable_facts[0] in prompt
+    legacy_target, _, _ = LEGACY_PACING_POLICY.generation_targets(15, 1.0)
+    assert f"目標字數：約 {legacy_target} 字" not in prompt
+
+
+@pytest.mark.parametrize("legacy_version", ["v1", "v2", "idiom-v1"])
+def test_every_legacy_idiom_version_keeps_the_180_prompt_and_baseline(legacy_version: str) -> None:
+    """Saved legacy idiom drafts must keep their original prompt text and 180 target."""
+    request = StoryRequest(
+        IDIOM,
+        duration_min=15,
+        prompt_version=legacy_version,
+        story_kind=StoryKind.IDIOM,
+        research=make_research(ResearchVerificationStatus.VERIFIED),
+    )
+
+    prompt = idiom_story_generation_prompt(request)
+    target, lower, upper = LEGACY_PACING_POLICY.generation_targets(15, 1.0)
+
+    assert f"目標字數：約 {target} 字；建議範圍 {lower}–{upper} 字（含上下界）" in prompt
+    assert "字數只是軟性指引" in prompt
+    assert "並非驗收條件" not in prompt
 
 
 def test_idiom_prompt_warns_for_unverified_research_and_skips_caution_when_verified() -> None:

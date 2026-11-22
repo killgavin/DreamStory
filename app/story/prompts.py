@@ -2,16 +2,21 @@
 
 from pathlib import Path
 
+from app.tts.duration import NEW_WORK_PROMPT_VERSION
 
-PROMPT_VERSION = "v2"
+#: Prompt version that newly created stories resolve to. The idiom *research*
+#: prompt version is owned separately by ``app.story.idiom_research``.
+PROMPT_VERSION = NEW_WORK_PROMPT_VERSION
 _PROMPT_ROOT = Path(__file__).resolve().parents[2] / "prompts"
 _PROMPT_FILES = frozenset({
     "story_v1.txt",
     "story_v2.txt",
+    "story_v3.txt",
     "review_v1.txt",
     "polish_v1.txt",
     "pronunciation_review_v1.txt",
     "idiom_story_v1.txt",
+    "idiom_story_v2.txt",
     "idiom_review_v1.txt",
     "idiom_research_v1.txt",
 })
