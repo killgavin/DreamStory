@@ -1,14 +1,35 @@
+import hashlib
 from pathlib import Path
 
-from app.core.cache import CrossJobCache
+from app.core.cache import CrossJobCache, canonical_hash
 from app.core.pipeline import JobStore
-from app.models import JobRequest, ProcessingMode, SourceType
+from app.models import JobRequest, ProcessingMode, SourceType, StoryKind
 
 
-def prompt_request(voice_id="voice-one"):
+def prompt_request(voice_id="voice-one", **overrides):
     return JobRequest(
-        SourceType.PROMPT, ProcessingMode.GENERATE, "quiet forest", voice_id=voice_id
+        SourceType.PROMPT, ProcessingMode.GENERATE, "quiet forest", voice_id=voice_id, **overrides
     )
+
+
+def legacy_prompt_request(voice_id="voice-one", prompt_version="v1", **overrides):
+    return prompt_request(voice_id, prompt_version=prompt_version, **overrides)
+
+
+def legacy_identity(request: JobRequest, *, with_rate: bool) -> dict[str, object]:
+    identity = {
+        "source_type": request.source_type.value,
+        "processing_mode": request.processing_mode.value,
+        "input_sha256": hashlib.sha256(request.content.encode("utf-8")).hexdigest(),
+        "duration_min": request.duration_min,
+        "locale": request.locale,
+        "prompt_version": request.prompt_version,
+        "model_version": "",
+        "processor_version": "v1",
+    }
+    if with_rate:
+        identity["generation_rate"] = request.rate
+    return identity
 
 
 def test_cross_job_story_cache_hit_skips_factory_and_ignores_voice(tmp_path):
@@ -35,55 +56,84 @@ def test_cross_job_story_cache_hit_skips_factory_and_ignores_voice(tmp_path):
     assert cache.get_for_job(second.job_id, "story").path == reused.path
 
 
-def test_generated_story_cache_varies_by_rate_but_import_cache_does_not(tmp_path: Path) -> None:
-    """Separate v2 target guidance by rate while preserving legacy cache reuse."""
+def test_new_work_story_cache_separates_rates_and_policies(tmp_path: Path) -> None:
+    """New-work guidance must not be reused across rate or pacing policy."""
     cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
-    generated_slow = prompt_request()
-    generated_fast = JobRequest(
-        SourceType.PROMPT,
-        ProcessingMode.GENERATE,
-        "quiet forest",
-        voice_id="voice-one",
-        rate=1.0,
-    )
+    generated_slow = prompt_request(rate=0.8)
+    generated_fast = prompt_request(rate=1.0)
+    assert generated_slow.prompt_version == "v3"
     assert cache.story_key(generated_slow) != cache.story_key(generated_fast)
 
-    legacy_slow = JobRequest(
-        SourceType.PROMPT,
-        ProcessingMode.GENERATE,
-        "quiet forest",
-        rate=0.8,
-        prompt_version="v1",
-    )
-    legacy_fast = JobRequest(
-        SourceType.PROMPT,
-        ProcessingMode.GENERATE,
-        "quiet forest",
-        rate=1.0,
-        prompt_version="v1",
-    )
-    assert cache.story_key(legacy_slow) == cache.story_key(legacy_fast)
-    assert cache.story_key(legacy_slow, prompt_version="v2") != cache.story_key(
-        legacy_fast, prompt_version="v2"
+    same_rate_v2 = prompt_request(rate=0.9, prompt_version="v2")
+    same_rate_v3 = prompt_request(rate=0.9)
+    assert cache.story_key(same_rate_v2) != cache.story_key(same_rate_v3)
+
+
+def test_new_work_story_key_ignores_voice_at_the_same_rate(tmp_path: Path) -> None:
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    assert cache.story_key(prompt_request("voice-one", rate=0.9)) == cache.story_key(
+        prompt_request("voice-two", rate=0.9)
     )
 
-    imported_slow = JobRequest(
-        SourceType.PASTE,
-        ProcessingMode.DIRECT,
-        "same story",
-        voice_id="voice-one",
-        rate=0.8,
-        rights_confirmed=True,
-    )
-    imported_fast = JobRequest(
-        SourceType.PASTE,
-        ProcessingMode.DIRECT,
-        "same story",
-        voice_id="voice-two",
-        rate=1.0,
-        rights_confirmed=True,
-    )
-    assert cache.story_key(imported_slow) == cache.story_key(imported_fast)
+
+def test_legacy_v1_story_key_stays_byte_identical_without_rate_carriers(tmp_path: Path) -> None:
+    """Pre-policy v1 identity must not gain rate or pacing keys."""
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    slow = legacy_prompt_request(rate=0.8)
+    fast = legacy_prompt_request(rate=1.0)
+    assert cache.story_key(slow) == canonical_hash(legacy_identity(slow, with_rate=False))
+    assert cache.story_key(slow) == cache.story_key(fast)
+
+
+def test_legacy_v2_story_key_keeps_rate_only_identity(tmp_path: Path) -> None:
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    slow = legacy_prompt_request(rate=0.8, prompt_version="v2")
+    fast = legacy_prompt_request(rate=1.0, prompt_version="v2")
+    assert cache.story_key(slow) == canonical_hash(legacy_identity(slow, with_rate=True))
+    assert cache.story_key(slow) != cache.story_key(fast)
+    # The prompt-version override path must reproduce the same legacy identity.
+    v1_request = legacy_prompt_request(rate=0.8)
+    assert cache.story_key(v1_request, prompt_version="v2") == cache.story_key(slow)
+
+
+def test_imported_job_identity_ignores_the_story_prompt_version(tmp_path: Path) -> None:
+    """A prompt-version bump must not orphan cached PASTE/TXT work.
+
+    Core logic: ``prompt_version`` only shapes PROMPT/GENERATE prompts, so
+    imported polish/direct jobs keep the historical import identity and stay
+    reachable across a new-work version bump.
+    Key risk: silently changing this key would make every previously cached
+    import result unreachable without deleting anything.
+    """
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    for mode in (ProcessingMode.POLISH, ProcessingMode.DIRECT):
+        for source_type, extra in ((SourceType.PASTE, {}), (SourceType.TXT, {"source_path": "source.txt"})):
+            legacy = JobRequest(
+                source_type,
+                mode,
+                "same story",
+                rights_confirmed=True,
+                prompt_version="v2",
+                **extra,
+            )
+            current = JobRequest(
+                source_type,
+                mode,
+                "same story",
+                rights_confirmed=True,
+                **extra,
+            )
+            assert current.prompt_version == "v3"
+            assert cache.story_key(current) == cache.story_key(legacy)
+
+
+def test_new_work_story_key_carries_rate_and_pacing_policy(tmp_path: Path) -> None:
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    request = prompt_request(rate=0.9)
+    expected = legacy_identity(request, with_rate=True)
+    expected["pacing_policy"] = "pacing-v2"
+    assert cache.story_key(request) == canonical_hash(expected)
+    assert cache.story_key(request) != canonical_hash(legacy_identity(request, with_rate=True))
 
 
 def test_voice_change_reuses_story_but_misses_tts_then_hits_for_same_voice(tmp_path):
@@ -163,8 +213,6 @@ def test_persisted_import_cache_key_requires_manifest_source_hash(tmp_path):
 
 
 def idiom_request(topic="畫蛇添足", **overrides):
-    from app.models import StoryKind
-
     return JobRequest(
         SourceType.PROMPT,
         ProcessingMode.GENERATE,
@@ -181,10 +229,8 @@ def test_idiom_story_key_is_distinct_from_the_original_key(tmp_path):
     idiom = idiom_request()
 
     assert cache.story_key(original) != cache.story_key(idiom)
-    # The original key stays byte-identical to the legacy identity: two ORIGINAL
-    # requests with identical parameters still produce one shared key.
-    twin = prompt_request()
-    assert cache.story_key(original) == cache.story_key(twin)
+    # Two ORIGINAL requests with identical parameters still share one key.
+    assert cache.story_key(original) == cache.story_key(prompt_request())
 
 
 def test_idiom_story_key_separates_research_digests(tmp_path):
@@ -201,33 +247,30 @@ def test_idiom_story_key_separates_research_digests(tmp_path):
     assert fallback not in {first, second}
 
 
+def test_new_policy_idiom_story_key_separates_digest_and_story_kind(tmp_path):
+    """New-work idiom drafts stay separated by evidence digest and story kind."""
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    idiom = idiom_request()
+    assert idiom.prompt_version == "v3"
+
+    first = cache.story_key(idiom, research_digest="a" * 64)
+    second = cache.story_key(idiom, research_digest="b" * 64)
+    assert first != second
+    assert first != cache.story_key(prompt_request(), research_digest="a" * 64)
+
+
+def test_legacy_idiom_story_key_is_unchanged_by_rate(tmp_path):
+    """Legacy idiom (idiom-v1) work keeps its rate-free identity."""
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    slow = idiom_request(prompt_version="idiom-v1", rate=0.8)
+    fast = idiom_request(prompt_version="idiom-v1", rate=1.0)
+    assert cache.story_key(slow, research_digest="a" * 64) == cache.story_key(
+        fast, research_digest="a" * 64
+    )
+
+
 def test_research_digest_does_not_leak_into_the_original_key(tmp_path):
     cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
     original = prompt_request()
 
     assert cache.story_key(original) == cache.story_key(original, research_digest="a" * 64)
-
-
-def test_original_story_key_still_equals_the_legacy_identity_hash(tmp_path):
-    """The original key stays byte-identical to the pre-idiom canonical identity."""
-    import hashlib
-
-    from app.core.cache import canonical_hash
-
-    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
-    request = prompt_request()
-    legacy_identity = {
-        "source_type": SourceType.PROMPT.value,
-        "processing_mode": ProcessingMode.GENERATE.value,
-        "input_sha256": hashlib.sha256(request.content.encode("utf-8")).hexdigest(),
-        "duration_min": request.duration_min,
-        "locale": request.locale,
-        "prompt_version": request.prompt_version,
-        "model_version": "",
-        "processor_version": "v1",
-        "generation_rate": request.rate,
-    }
-
-    assert cache.story_key(request) == canonical_hash(legacy_identity)
-    idiom_key = cache.story_key(idiom_request(), research_digest="a" * 64)
-    assert idiom_key != canonical_hash(legacy_identity)

@@ -14,6 +14,12 @@ from typing import Any, Callable, Mapping
 
 from app.core.atomic import replace_atomically
 from app.models import JobManifest, JobRequest, ProcessingMode, SourceType, StoryKind
+from app.tts.duration import NEW_WORK_PACING_POLICY, pacing_policy_for_prompt_version
+
+#: Imported-text jobs (PASTE/TXT) are not shaped by any story prompt, so their
+#: identity keeps the historical default value. This keeps their shared cache
+#: reachable across a new-work prompt-version bump.
+_IMPORT_PROMPT_IDENTITY = "v2"
 
 
 def canonical_hash(value: Mapping[str, Any] | list[Any] | tuple[Any, ...]) -> str:
@@ -74,34 +80,54 @@ class CrossJobCache:
         Core logic: the story kind and (for idiom jobs) the research-evidence
         digest are part of the identity so an original bedtime story, a
         differently-grounded idiom story, or the same idiom with a corrected
-        source can never share a cached draft.
-        Key risk: omitted values must reproduce the legacy key exactly, so both
-        fields are added only when they carry non-default information.
+        source can never share a cached draft. For PROMPT/GENERATE jobs the
+        resolved pacing policy decides whether rate and policy identity join the
+        key: new-work (250) jobs carry both, so a pacing change can never read a
+        draft targeted at the legacy 180 baseline.
+        Key risk: omitted values must reproduce the legacy key exactly, so the
+        legacy keys keep their historical shape (v1 and legacy idiom: no rate;
+        v2: rate only, never ``pacing_policy``).
         """
         if input_sha256 is None:
             if request.source_type is not SourceType.PROMPT and not request.content:
                 raise ValueError("input_sha256 is required for persisted imported sources")
             input_sha256 = hashlib.sha256(request.content.encode("utf-8")).hexdigest()
         selected_prompt_version = prompt_version or request.prompt_version
+        # ``prompt_version`` only shapes PROMPT/GENERATE story prompts. Imported
+        # POLISH/DIRECT work is pinned to the historical default value so that
+        # raising the new-work prompt version cannot silently orphan already
+        # cached import results (the key stays byte-identical to the previous
+        # release for those jobs).
+        is_prompt_generation = (
+            request.source_type is SourceType.PROMPT
+            and request.processing_mode is ProcessingMode.GENERATE
+        )
         identity = {
             "source_type": request.source_type.value,
             "processing_mode": request.processing_mode.value,
             "input_sha256": input_sha256,
             "duration_min": request.duration_min,
             "locale": request.locale,
-            "prompt_version": selected_prompt_version,
+            "prompt_version": selected_prompt_version if is_prompt_generation else _IMPORT_PROMPT_IDENTITY,
             "model_version": model_version,
             "processor_version": processor_version,
         }
         if request.story_kind is StoryKind.IDIOM:
             identity["story_kind"] = StoryKind.IDIOM.value
             identity["research_digest"] = research_digest or "unverified"
-        if (
-            request.source_type is SourceType.PROMPT
-            and request.processing_mode is ProcessingMode.GENERATE
-            and selected_prompt_version == "v2"
-        ):
-            identity["generation_rate"] = request.rate
+        if request.source_type is SourceType.PROMPT and request.processing_mode is ProcessingMode.GENERATE:
+            pacing_policy = pacing_policy_for_prompt_version(
+                selected_prompt_version,
+                story_kind=request.story_kind.value,
+            )
+            # Only the new-work policy carries both rate and policy identity.
+            # Legacy v1 and legacy idiom keys stay byte-identical (no rate at
+            # all); legacy v2 keys keep their historical rate-only identity.
+            if pacing_policy.version == NEW_WORK_PACING_POLICY.version:
+                identity["generation_rate"] = request.rate
+                identity["pacing_policy"] = pacing_policy.version
+            elif selected_prompt_version == "v2":
+                identity["generation_rate"] = request.rate
         return canonical_hash(identity)
 
     @classmethod

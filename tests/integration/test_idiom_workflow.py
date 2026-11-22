@@ -7,6 +7,7 @@ Azure Speech. The audio path mirrors ``tests/integration/test_audio_output.py``
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -34,6 +35,7 @@ from app.models import (
 )
 from app.story.idiom_research import IdiomResearchService, StaticSourceProvider
 from app.story.storyboard import story_snapshot_sha256
+from app.tts.duration import LEGACY_PACING_POLICY, NEW_WORK_PACING_POLICY, count_speech_chars
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
@@ -127,6 +129,21 @@ class RecordingMockTTS:
     def synthesize(self, request, output_path):
         self.texts.append(request.text)
         return MockTTSAdapter(duration_sec=0.2).synthesize(request, output_path)
+
+
+class StubAudioProcessor:
+    """Return a fixed ``AudioOutput`` so probe warnings can be tested offline."""
+
+    def __init__(self, warnings: tuple[str, ...] = ()) -> None:
+        self.warnings = warnings
+
+    def process_segments(self, segments, output_path, *, expected_duration_sec=None, duration_tolerance=0.15):
+        from app.audio.processor import AudioOutput
+
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"ID3-stub-audio")
+        return AudioOutput(str(target), 0.2, self.warnings)
 
 
 def make_runner(
@@ -264,9 +281,83 @@ def test_storyboard_is_rebound_after_an_edit_and_markdown_export_is_utf8(tmp_pat
         runner.export_storyboard_markdown(draft.job_id, target)
 
     new_board = runner.generate_storyboard(draft.job_id)
+    assert new_board.storyboard_version == f"v2:{NEW_WORK_PACING_POLICY.version}"
     assert new_board.story_sha256 != old_board.story_sha256
     assert new_board.story_sha256 == story_snapshot_sha256(runner.jobs.get_job_story(draft.job_id))
     assert runner.get_storyboard(draft.job_id) == new_board
+
+
+def test_storyboard_timing_follows_the_job_pacing_policy(tmp_path: Path) -> None:
+    """Legacy and new jobs must not be timed on the wrong baseline.
+
+    Core logic: ``JobRunner.generate_storyboard()`` resolves the policy from the
+    manifest's ``prompt_version``, so a saved legacy draft keeps 180-based shot
+    timings instead of silently switching to the new 250 fallback.
+    Key risk: timing is advisory, but mixing baselines would misreport every
+    shot of a re-generated legacy board.
+    """
+    legacy_request = JobRequest(
+        SourceType.PROMPT,
+        ProcessingMode.GENERATE,
+        "狐狸和月亮",
+        duration_min=1,
+        prompt_version="v2",
+    )
+    legacy_runner, _ = make_runner(tmp_path / "legacy", FakeLLMAdapter())
+    legacy_draft = legacy_runner.generate_draft(legacy_request)
+    legacy_board = legacy_runner.generate_storyboard(legacy_draft.job_id)
+    legacy_shot = legacy_board.shots[0]
+    legacy_chars = count_speech_chars(legacy_shot.story_text)
+    assert legacy_shot.estimated_sec == pytest.approx(
+        max(1.0, round(legacy_chars * 60 / (LEGACY_PACING_POLICY.chars_per_minute * legacy_request.rate), 1))
+    )
+
+    new_runner, _ = make_runner(tmp_path / "new", FakeLLMAdapter())
+    new_draft = new_runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "狐狸和月亮", duration_min=1)
+    )
+    new_board = new_runner.generate_storyboard(new_draft.job_id)
+    new_shot = new_board.shots[0]
+    new_chars = count_speech_chars(new_shot.story_text)
+    assert new_shot.estimated_sec == pytest.approx(
+        max(1.0, round(new_chars * 60 / (NEW_WORK_PACING_POLICY.chars_per_minute * 0.9), 1))
+    )
+    assert legacy_shot.estimated_sec > new_shot.estimated_sec
+
+
+def test_audio_probe_silence_warning_is_persisted_for_calibration(tmp_path: Path) -> None:
+    """The processor's long-silence warning must reach a file calibration reads.
+
+    Core logic: ``AudioOutput.warnings`` was previously dropped, so the offline
+    calibration could never exclude a long-silence product even though the
+    processor detected it. The job now writes ``audio-metadata.json``.
+    Key risk: this is observation only; it must not alter the MP3, the manifest
+    state or the cache, and must not fire when there is no warning.
+    """
+    silence_warning = "Audio contains a silence interval longer than 8 seconds; no content was removed."
+    fake = FakeLLMAdapter()
+    runner, _ = make_runner(tmp_path, fake)
+    runner.audio = StubAudioProcessor((silence_warning,))
+
+    draft = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "狐狸和月亮", duration_min=1)
+    )
+    outcome = runner.synthesize_draft(draft.job_id, runner.get_draft_text(draft.job_id))
+
+    metadata_path = runner.jobs.job_dir(outcome.job_id) / "audio-metadata.json"
+    assert metadata_path.is_file()
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assert payload["long_silence_sec"] >= 8.0
+
+    quiet_runner, _ = make_runner(tmp_path / "quiet", FakeLLMAdapter())
+    quiet_runner.audio = StubAudioProcessor(())
+    quiet_draft = quiet_runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "狐狸和月亮", duration_min=1)
+    )
+    quiet_outcome = quiet_runner.synthesize_draft(
+        quiet_draft.job_id, quiet_runner.get_draft_text(quiet_draft.job_id)
+    )
+    assert not (quiet_runner.jobs.job_dir(quiet_outcome.job_id) / "audio-metadata.json").exists()
 
 
 def test_original_bedtime_request_still_produces_four_phases(tmp_path: Path) -> None:

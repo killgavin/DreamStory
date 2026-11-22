@@ -7,9 +7,9 @@ hiddenimports += collect_submodules('keyring.backends.Windows')
 
 a = Analysis(
     ['app/__main__.py'],
-    pathex=['E:/我做的程式/DreamStory'],
+    pathex=['E:/MyProjects/DreamStory'],
     binaries=[],
-    datas=[('E:/我做的程式/DreamStory/prompts', 'prompts')],
+    datas=[('E:/MyProjects/DreamStory/prompts', 'prompts')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

@@ -173,6 +173,7 @@ def test_idiom_job_runs_from_research_to_audio_with_a_matching_storyboard(tmp_pa
 
     board = runner.generate_storyboard(outcome.job_id)
     assert board.story_sha256 == story_snapshot_sha256(final.story)
+    assert board.storyboard_version == "v2:pacing-v2"
     assert storyboard_is_current(final.story, board)
     assert runner.get_storyboard(outcome.job_id) == board
 

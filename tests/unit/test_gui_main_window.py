@@ -19,7 +19,16 @@ from app.core.manifest import write_manifest
 from app.gui.job_runner import JobRunner
 from app.llm.adapter import LLMGenerationService
 from app.llm.fake import FakeLLMAdapter
-from app.models import JobRequest, JobState, LLMAttemptDiagnostic, LLMDiagnostics, ProcessingMode, SourceType
+from app.models import (
+    JobRequest,
+    JobState,
+    LLMAttemptDiagnostic,
+    LLMDiagnostics,
+    ProcessingMode,
+    SourceType,
+    StoryResult,
+    StorySegment,
+)
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
@@ -257,6 +266,36 @@ def test_estimate_label_updates_live_and_flags_duration_mismatch(
         window._set_story_editor_text("")
         assert window.estimate_var.get() == "字數 0｜預估朗讀 0 分 0 秒"
         assert str(window.estimate_label.cget("foreground")) == "#555555"
+    finally:
+        window._close()
+
+
+def test_estimate_follows_the_loaded_drafts_pacing_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loaded legacy draft keeps its 180 baseline instead of the 250 default."""
+    root, _paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    try:
+        legacy_request = JobRequest(
+            source_type=SourceType.PROMPT,
+            processing_mode=ProcessingMode.GENERATE,
+            content="海邊夜晚的星星",
+            prompt_version="v2",
+        )
+        manifest = runner.jobs.create_job(legacy_request)
+        runner.jobs.save_generated_story(
+            manifest.job_id,
+            StoryResult(
+                title="海邊夜晚的星星",
+                language="zh-TW",
+                segments=(StorySegment(0, "海邊的星星很安靜。"),),
+            ),
+        )
+        window._current_draft_job_id = manifest.job_id
+        assert window._current_pacing_policy().chars_per_minute == 180.0
+
+        window._current_draft_job_id = None
+        assert window._current_pacing_policy().chars_per_minute == 250.0
     finally:
         window._close()
 

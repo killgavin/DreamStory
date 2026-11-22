@@ -33,7 +33,13 @@ from app.models import (
 )
 from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
 from app.llm.adapter import RemoteAuthorization
-from app.tts.duration import chars_for_seconds, count_speech_chars, duration_gap, estimate_speech_seconds
+from app.tts.duration import (
+    NEW_WORK_PACING_POLICY,
+    PacingPolicy,
+    count_speech_chars,
+    duration_gap,
+    pacing_policy_for_prompt_version,
+)
 from app.imports.text_source import read_txt
 from app.story.storyboard import storyboard_is_current, storyboard_to_markdown
 from app.story.validation import StoryValidationError, validate_topic
@@ -79,6 +85,18 @@ _ERROR_MESSAGES = {
     "IDIOM_RESEARCH_MISMATCH": "查證結果與輸入的成語不一致；請確認成語後重新產生。",
     "STORYBOARD_INVALID": "分鏡與目前故事內容不一致；請先儲存故事，再重新產生分鏡。",
 }
+
+
+def _window_pacing_policy(window: object) -> PacingPolicy:
+    """Return the window's pacing policy, defaulting to the new-work baseline.
+
+    Core logic: the advisory estimate helpers are also exercised through light
+    duck-typed doubles that only supply the Tk variables they need, so a missing
+    resolver falls back to the new-work policy instead of disabling the estimate.
+    Key risk: this fallback is advisory text only; it never gates output.
+    """
+    resolver = getattr(window, "_current_pacing_policy", None)
+    return resolver() if callable(resolver) else NEW_WORK_PACING_POLICY
 
 
 class MainWindow:
@@ -601,15 +619,43 @@ class MainWindow:
         minutes, rest = divmod(int(round(seconds)), 60)
         return f"{minutes} 分 {rest} 秒"
 
+    def _current_pacing_policy(self) -> PacingPolicy:
+        """Resolve the one pacing policy that applies to the displayed work.
+
+        Core logic: a loaded draft keeps the baseline recorded in its manifest
+        ``prompt_version`` (so a saved v1/v2 or legacy idiom draft still reports
+        180), while anything else uses the new-work default. This keeps the GUI
+        estimate and the generation target on the same baseline.
+        Key risk: showing a 250 estimate for legacy 180 work would misreport the
+        length of a draft whose text was generated to a different target.
+        """
+        job_id = self._current_draft_job_id
+        if not job_id:
+            return NEW_WORK_PACING_POLICY
+        # The live estimate runs on every keystroke, so prefer the manifest that
+        # is already in memory and only fall back to one disk read.
+        manifest = self._history.get(job_id) or self._current_manifest_for_draft()
+        request = getattr(manifest, "request", None)
+        prompt_version = getattr(request, "prompt_version", None)
+        if isinstance(prompt_version, str) and prompt_version.strip():
+            kind = getattr(request, "story_kind", StoryKind.ORIGINAL)
+            return pacing_policy_for_prompt_version(
+                prompt_version,
+                story_kind=kind.value if isinstance(kind, StoryKind) else str(kind),
+            )
+        return NEW_WORK_PACING_POLICY
+
     def _refresh_duration_estimate(self, _event=None) -> None:
         """Show live char count and estimated speech length under the story editor.
 
-        Core logic: estimate = chars * 60 / (250 * rate); compare against the
-        selected duration with an advisory ±15% warning band.
+        Core logic: estimate = chars * 60 / (policy.cpm * rate) using the single
+        resolved pacing policy for this work; compare against the selected
+        duration with an advisory ±15% warning band.
         Key risk: estimation is advisory only and must never gate output validity.
         """
         text = self.input_text.get("1.0", "end-1c")
         chars = count_speech_chars(text)
+        policy = _window_pacing_policy(self)
         if chars == 0:
             self.estimate_var.set("字數 0｜預估朗讀 0 分 0 秒")
             self.estimate_label.configure(foreground="#555555")
@@ -618,10 +664,10 @@ class MainWindow:
             rate = float(self.rate_var.get())
             target_sec = int(self.duration_var.get()) * 60
         except (ValueError, TypeError):
-            self.estimate_var.set(f"字數 {chars}｜預估朗讀 {self._format_mmss(estimate_speech_seconds(text))}")
+            self.estimate_var.set(f"字數 {chars}｜預估朗讀 {self._format_mmss(policy.seconds_for(text))}")
             self.estimate_label.configure(foreground="#555555")
             return
-        estimate = estimate_speech_seconds(text, rate)
+        estimate = policy.seconds_for(text, rate)
         target_min = target_sec // 60
         summary = f"字數 {chars}｜預估朗讀 {self._format_mmss(estimate)}"
         gap = duration_gap(estimate, target_sec)
@@ -631,10 +677,10 @@ class MainWindow:
             return
         kind, gap_sec = gap
         if kind == "short":
-            extra = max(1, chars_for_seconds(target_sec, rate) - chars)
+            extra = max(1, policy.chars_for(target_sec, rate) - chars)
             detail = f"比目標 {target_min} 分鐘短約 {round(gap_sec)} 秒，建議補足約 {extra} 字"
         else:
-            excess = max(1, chars - chars_for_seconds(target_sec, rate))
+            excess = max(1, chars - policy.chars_for(target_sec, rate))
             detail = f"比目標 {target_min} 分鐘長約 {round(gap_sec)} 秒，建議刪減約 {excess} 字"
         self.estimate_var.set(f"{summary}｜{detail}")
         self.estimate_label.configure(foreground="#8a1c1c")
@@ -643,7 +689,8 @@ class MainWindow:
         """Warn when the estimate leaves the target ±15% band; the user may continue.
 
         Core logic: askyesno once before any job, TTS or LLM work; "no" aborts
-        with nothing created and the existing draft untouched.
+        with nothing created and the existing draft untouched. The estimate uses
+        the same resolved pacing policy as the editor label.
         Key risk: advisory only — returning True must keep the normal flow intact.
         """
         chars = count_speech_chars(text)
@@ -654,21 +701,22 @@ class MainWindow:
             target_sec = int(self.duration_var.get()) * 60
         except (ValueError, TypeError):
             return True
-        estimate = estimate_speech_seconds(text, rate)
+        policy = _window_pacing_policy(self)
+        estimate = policy.seconds_for(text, rate)
         gap = duration_gap(estimate, target_sec)
         if gap is None:
             return True
         kind, gap_sec = gap
         target_min = target_sec // 60
         if kind == "short":
-            extra = max(1, chars_for_seconds(target_sec, rate) - chars)
+            extra = max(1, policy.chars_for(target_sec, rate) - chars)
             message = (
                 f"目前文字預估朗讀 {self._format_mmss(estimate)}，比目標 {target_min} 分鐘短約 {round(gap_sec)} 秒；"
                 f"建議補足約 {extra} 字。\n"
                 "此時長差異提醒不會阻擋有效 MP3 輸出。\n仍要繼續產生語音嗎？"
             )
         else:
-            excess = max(1, chars - chars_for_seconds(target_sec, rate))
+            excess = max(1, chars - policy.chars_for(target_sec, rate))
             message = (
                 f"目前文字預估朗讀 {self._format_mmss(estimate)}，比目標 {target_min} 分鐘長約 {round(gap_sec)} 秒；"
                 f"建議刪減約 {excess} 字。\n"

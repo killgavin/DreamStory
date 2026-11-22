@@ -12,6 +12,12 @@ import re
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
+# Local literal instead of importing NEW_WORK_PROMPT_VERSION: importing
+# app.tts.duration runs app/tts/__init__.py, which imports app.models, so the
+# contract constant cannot be reached from here. tests/unit/test_models.py
+# asserts this value matches app.tts.duration.NEW_WORK_PROMPT_VERSION.
+_NEW_WORK_PROMPT_VERSION = "v3"
+
 
 SCHEMA_VERSION = 2
 PRONUNCIATION_TRANSFORM_VERSION = "1"
@@ -328,7 +334,7 @@ class StoryRequest:
     topic: str
     duration_min: int = 15
     locale: str = "zh-TW"
-    prompt_version: str = "v2"
+    prompt_version: str = _NEW_WORK_PROMPT_VERSION
     seed: int | None = None
     rate: float = 1.0
     story_kind: str = StoryKind.ORIGINAL
@@ -371,7 +377,7 @@ class JobRequest:
     locale: str = "zh-TW"
     source_path: str | None = None
     rights_confirmed: bool = False
-    prompt_version: str = "v2"
+    prompt_version: str = _NEW_WORK_PROMPT_VERSION
     output_format: str = "mp3"
     story_kind: str = StoryKind.ORIGINAL
 
