@@ -25,6 +25,7 @@ from app.models import (
     JobRequest,
     JobState,
     LLMDiagnostics,
+    NarrativeStyle,
     ProcessingMode,
     ResearchVerificationStatus,
     ReviewStatus,
@@ -106,9 +107,19 @@ class MainWindow:
         StoryKind.ORIGINAL: "原創睡前故事",
         StoryKind.IDIOM: "成語典故故事",
     }
+    _STORY_OPTION_LABELS = {
+        (StoryKind.ORIGINAL, NarrativeStyle.BEDTIME): "原創睡前故事",
+        (StoryKind.IDIOM, NarrativeStyle.STANDARD): "成語典故故事",
+        (StoryKind.IDIOM, NarrativeStyle.BEDTIME): "成語睡前故事",
+    }
     _STORY_KIND_TREE_LABELS = {
         StoryKind.ORIGINAL: "原創",
         StoryKind.IDIOM: "成語",
+    }
+    _STORY_OPTION_TREE_LABELS = {
+        (StoryKind.ORIGINAL, NarrativeStyle.BEDTIME): "原創睡前",
+        (StoryKind.IDIOM, NarrativeStyle.STANDARD): "成語",
+        (StoryKind.IDIOM, NarrativeStyle.BEDTIME): "成語睡前",
     }
     _RESEARCH_LABELS = {
         ResearchVerificationStatus.VERIFIED: "已查證",
@@ -146,6 +157,7 @@ class MainWindow:
         self._suppress_draft_change = False
         self._draft_save_after_id: str | None = None
         self._applied_story_kind: StoryKind = StoryKind.ORIGINAL
+        self._applied_narrative_style: NarrativeStyle = NarrativeStyle.BEDTIME
         self._storyboard_markdown: str | None = None
         self._storyboard_job_id: str | None = None
         self._storyboard_stale_job_id: str | None = None
@@ -184,12 +196,14 @@ class MainWindow:
         tab.rowconfigure(5, weight=1)
 
         ttk.Label(tab, text="故事類型").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
-        self.story_kind_var = StringVar(value=self._STORY_KIND_LABELS[StoryKind.ORIGINAL])
+        self.story_kind_var = StringVar(
+            value=self._STORY_OPTION_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)]
+        )
         self.story_kind_combo = ttk.Combobox(
             tab,
             textvariable=self.story_kind_var,
             state="readonly",
-            values=tuple(self._STORY_KIND_LABELS.values()),
+            values=tuple(self._STORY_OPTION_LABELS.values()),
             width=14,
         )
         self.story_kind_combo.grid(row=0, column=1, sticky="w", padx=(0, 12), pady=4)
@@ -367,8 +381,9 @@ class MainWindow:
                 self.source_var.set("主題生成")
                 return
         if imported and self._selected_story_kind() is not StoryKind.ORIGINAL:
-            self.story_kind_var.set(self._STORY_KIND_LABELS[StoryKind.ORIGINAL])
+            self.story_kind_var.set(self._STORY_OPTION_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)])
             self._applied_story_kind = StoryKind.ORIGINAL
+            self._applied_narrative_style = NarrativeStyle.BEDTIME
         self.story_kind_combo.configure(state="disabled" if imported else "readonly")
         if source == "主題生成":
             self.topic_frame.grid()
@@ -404,22 +419,29 @@ class MainWindow:
     def _story_kind_changed(self, _event=None) -> None:
         """Switch story policy without silently discarding an unsaved draft."""
         if self.source_var.get() != "主題生成":
-            self.story_kind_var.set(self._STORY_KIND_LABELS[StoryKind.ORIGINAL])
+            self.story_kind_var.set(self._STORY_OPTION_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)])
             return
         if self._current_draft_job_id and self._draft_dirty:
             if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
-                self.story_kind_var.set(self._STORY_KIND_LABELS[self._applied_story_kind])
+                self.story_kind_var.set(
+                    self._STORY_OPTION_LABELS[(self._applied_story_kind, self._applied_narrative_style)]
+                )
                 return
         self._apply_story_kind_ui()
 
     def _apply_story_kind_ui(self, *, announce: bool = True) -> None:
         """Reflect the selected story kind in the topic frame and guidance text."""
         kind = self._selected_story_kind()
+        style = self._selected_narrative_style()
         self._applied_story_kind = kind
+        self._applied_narrative_style = style
         if kind is StoryKind.IDIOM:
             self.topic_frame.configure(text="成語典故")
             if announce:
-                self.status_var.set("請輸入成語（例如「守株待兔」）後產生草稿。")
+                if style is NarrativeStyle.BEDTIME:
+                    self.status_var.set("請輸入成語；系統會先整理研究資料，再以睡前節奏產生草稿。")
+                else:
+                    self.status_var.set("請輸入成語（例如「守株待兔」）後產生草稿。")
         else:
             self.topic_frame.configure(text="故事主題")
             if announce:
@@ -429,9 +451,17 @@ class MainWindow:
 
     def _selected_story_kind(self) -> StoryKind:
         """Map the read-only combobox value onto the shared story-kind contract."""
-        if self.story_kind_var.get() == self._STORY_KIND_LABELS[StoryKind.IDIOM]:
-            return StoryKind.IDIOM
-        return StoryKind.ORIGINAL
+        return self._selected_story_option()[0]
+
+    def _selected_story_option(self) -> tuple[StoryKind, NarrativeStyle]:
+        """Resolve one of the three visible choices to its independent contracts."""
+        for option, label in self._STORY_OPTION_LABELS.items():
+            if self.story_kind_var.get() == label:
+                return option
+        return StoryKind.ORIGINAL, NarrativeStyle.BEDTIME
+
+    def _selected_narrative_style(self) -> NarrativeStyle:
+        return self._selected_story_option()[1]
 
     @classmethod
     def _story_kind_label(cls, kind: StoryKind | str | None) -> str:
@@ -441,12 +471,43 @@ class MainWindow:
             return cls._STORY_KIND_LABELS[StoryKind.ORIGINAL]
 
     @classmethod
+    def _story_option_label(
+        cls,
+        kind: StoryKind | str | None,
+        style: NarrativeStyle | str | None = None,
+    ) -> str:
+        """Format a persisted kind/style pair, with legacy style defaults."""
+        selected_kind = StoryKind(kind or StoryKind.ORIGINAL)
+        selected_style = NarrativeStyle(style) if style is not None else (
+            NarrativeStyle.BEDTIME if selected_kind is StoryKind.ORIGINAL else NarrativeStyle.STANDARD
+        )
+        return cls._STORY_OPTION_LABELS.get(
+            (selected_kind, selected_style),
+            cls._STORY_OPTION_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)],
+        )
+
+    @classmethod
     def _story_kind_tree_label(cls, kind: StoryKind | str | None) -> str:
         """Short history-column label; a missing legacy value means ORIGINAL."""
         try:
             return cls._STORY_KIND_TREE_LABELS[StoryKind(kind or StoryKind.ORIGINAL)]
         except ValueError:
             return cls._STORY_KIND_TREE_LABELS[StoryKind.ORIGINAL]
+
+    @classmethod
+    def _story_option_tree_label(
+        cls,
+        kind: StoryKind | str | None,
+        style: NarrativeStyle | str | None = None,
+    ) -> str:
+        selected_kind = StoryKind(kind or StoryKind.ORIGINAL)
+        selected_style = NarrativeStyle(style) if style is not None else (
+            NarrativeStyle.BEDTIME if selected_kind is StoryKind.ORIGINAL else NarrativeStyle.STANDARD
+        )
+        return cls._STORY_OPTION_TREE_LABELS.get(
+            (selected_kind, selected_style),
+            cls._STORY_OPTION_TREE_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)],
+        )
 
     @classmethod
     def _research_label(cls, research: IdiomResearch | None) -> str:
@@ -757,7 +818,7 @@ class MainWindow:
             return
         if self.source_var.get() != "主題生成":
             return
-        story_kind = self._selected_story_kind()
+        story_kind, narrative_style = self._selected_story_option()
         try:
             topic = validate_topic(self.topic_text.get("1.0", "end-1c"))
             request = JobRequest(
@@ -768,6 +829,7 @@ class MainWindow:
                 voice_id=self.voice_var.get(),
                 rate=float(self.rate_var.get()),
                 story_kind=story_kind,
+                narrative_style=narrative_style,
             )
         except StoryValidationError as exc:
             self._show_error(getattr(exc, "code", "TOPIC_INVALID"))
@@ -1344,7 +1406,10 @@ class MainWindow:
                 parent_id, "end", iid=manifest.job_id,
                 values=(
                     revision_label,
-                    self._story_kind_tree_label(manifest.request.story_kind),
+                    self._story_option_tree_label(
+                        manifest.request.story_kind,
+                        manifest.request.narrative_style,
+                    ),
                     manifest.state.value,
                     created,
                     output,
@@ -1365,7 +1430,12 @@ class MainWindow:
             if self.source_var.get() != "主題生成":
                 self.source_var.set("主題生成")
                 self._source_changed()
-            self.story_kind_var.set(self._story_kind_label(manifest.request.story_kind))
+            self.story_kind_var.set(
+                self._story_option_label(
+                    manifest.request.story_kind,
+                    manifest.request.narrative_style,
+                )
+            )
             self._applied_story_kind = self._selected_story_kind()
             self._apply_story_kind_ui(announce=False)
             self.topic_text.delete("1.0", "end")

@@ -61,6 +61,7 @@ try {
     }
     foreach ($promptName in @("story_v1.txt", "story_v2.txt", "story_v3.txt", "review_v1.txt", "polish_v1.txt",
                               "pronunciation_review_v1.txt", "idiom_story_v1.txt", "idiom_story_v2.txt",
+                              "idiom_bedtime_story_v1.txt",
                               "idiom_review_v1.txt", "idiom_research_v1.txt")) {
         $packagedPrompt = Join-Path $internalDir "prompts\$promptName"
         if (-not (Test-Path -LiteralPath $packagedPrompt -PathType Leaf)) { throw "Packaged resource is missing: $promptName" }

@@ -6,7 +6,7 @@ import json
 from collections.abc import Callable, Mapping
 
 from app.llm.adapter import LLMError, LLMErrorCode, RemoteAuthorization
-from app.models import ResearchSource, StoryKind, StoryPhase, StoryRequest, StoryResult, StorySegment
+from app.models import NarrativeStyle, ResearchSource, StoryKind, StoryPhase, StoryRequest, StoryResult, StorySegment
 
 
 class FakeLLMAdapter:
@@ -51,7 +51,7 @@ class FakeLLMAdapter:
 
     @staticmethod
     def _idiom_fixture(request: StoryRequest) -> StoryResult:
-        """Return a source-faithful idiom fixture with no fixed phase pacing."""
+        """Return a source-faithful idiom fixture shaped for the selected style."""
         research = request.research
         people = list(research.people) if research is not None and research.people else ["農夫"]
         event = research.core_event if research is not None else "農夫在田裡工作"
@@ -59,11 +59,22 @@ class FakeLLMAdapter:
         return StoryResult(
             title=f"{request.topic}的故事",
             language="zh-TW",
-            segments=(
-                StorySegment(0, f"很久以前，{people[0]}在田裡工作，這天發生了意料之外的事。"),
-                StorySegment(1, f"{event}。{people[0]}心裡想，也許以後都可以這樣輕鬆過日子。"),
-                StorySegment(2, f"日子一天天過去，事情並沒有照著{people[0]}的期待發展。"),
-                StorySegment(3, f"後來大家用「{request.topic}」提醒彼此：{moral}。"),
+            segments=tuple(
+                StorySegment(
+                    index,
+                    text,
+                    phase=tuple(StoryPhase)[index]
+                    if request.effective_narrative_style is NarrativeStyle.BEDTIME
+                    else None,
+                )
+                for index, text in enumerate(
+                    (
+                        f"很久以前，{people[0]}在田裡工作，這天發生了意料之外的事。",
+                        f"{event}。{people[0]}心裡想，也許以後都可以這樣輕鬆過日子。",
+                        f"日子一天天過去，事情並沒有照著{people[0]}的期待發展。",
+                        f"後來大家用「{request.topic}」提醒彼此：{moral}。",
+                    )
+                )
             ),
             metadata={
                 "source": "fake-idiom",

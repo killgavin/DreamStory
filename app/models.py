@@ -149,6 +149,13 @@ class StoryKind(StrEnum):
     IDIOM = "idiom"
 
 
+class NarrativeStyle(StrEnum):
+    """Narrative treatment independent from the kind of facts being told."""
+
+    STANDARD = "standard"
+    BEDTIME = "bedtime"
+
+
 class ResearchVerificationStatus(StrEnum):
     """Outcome of comparing retrieved sources against the analysed content."""
 
@@ -340,6 +347,7 @@ class StoryRequest:
     story_kind: str = StoryKind.ORIGINAL
     research: IdiomResearch | None = None
     revision_notes: tuple[str, ...] = ()
+    narrative_style: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not 1 <= len(self.topic.strip()) <= 100:
@@ -356,6 +364,11 @@ class StoryRequest:
             object.__setattr__(self, "story_kind", StoryKind(self.story_kind))
         except ValueError as exc:
             raise ContractError("unsupported story kind") from exc
+        if self.narrative_style is not None:
+            try:
+                object.__setattr__(self, "narrative_style", NarrativeStyle(self.narrative_style))
+            except ValueError as exc:
+                raise ContractError("unsupported narrative style") from exc
         if self.research is not None and not isinstance(self.research, IdiomResearch):
             raise ContractError("research must use the shared idiom research contract")
         if self.research is not None and self.story_kind is not StoryKind.IDIOM:
@@ -364,6 +377,13 @@ class StoryRequest:
         if any(not isinstance(item, str) or not item.strip() for item in notes):
             raise ContractError("revision notes must be nonempty strings")
         object.__setattr__(self, "revision_notes", notes)
+
+    @property
+    def effective_narrative_style(self) -> NarrativeStyle:
+        """Resolve legacy requests by story kind without rewriting their data."""
+        if self.narrative_style is not None:
+            return NarrativeStyle(self.narrative_style)
+        return NarrativeStyle.BEDTIME if self.story_kind is StoryKind.ORIGINAL else NarrativeStyle.STANDARD
 
 
 @dataclass(frozen=True)
@@ -380,6 +400,7 @@ class JobRequest:
     prompt_version: str = _NEW_WORK_PROMPT_VERSION
     output_format: str = "mp3"
     story_kind: str = StoryKind.ORIGINAL
+    narrative_style: str | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -388,6 +409,13 @@ class JobRequest:
             object.__setattr__(self, "story_kind", StoryKind(self.story_kind))
         except ValueError as exc:
             raise ContractError("unsupported source type, processing mode, or story kind") from exc
+        if self.narrative_style is not None:
+            try:
+                object.__setattr__(self, "narrative_style", NarrativeStyle(self.narrative_style))
+            except ValueError as exc:
+                raise ContractError("unsupported narrative style") from exc
+            if self.source_type is not SourceType.PROMPT or self.processing_mode is not ProcessingMode.GENERATE:
+                raise ContractError("narrative style is only valid for prompt/generate work")
         if self.story_kind is StoryKind.IDIOM and (
             self.source_type is not SourceType.PROMPT
             or self.processing_mode is not ProcessingMode.GENERATE
@@ -426,6 +454,10 @@ class JobRequest:
 
     def to_manifest_dict(self) -> dict[str, Any]:
         result = to_primitive(self)
+        # An omitted style is meaningful for legacy cache compatibility. Keep
+        # it omitted until a new UI request explicitly records the chosen style.
+        if self.narrative_style is None:
+            result.pop("narrative_style", None)
         if self.source_type in (SourceType.PASTE, SourceType.TXT):
             # Imported source text is persisted once in its immutable source file.
             result.pop("content", None)
@@ -446,7 +478,15 @@ class JobRequest:
             prompt_version=value.get("prompt_version", "v1"),
             output_format=value.get("output_format", "mp3"),
             story_kind=value.get("story_kind", StoryKind.ORIGINAL),
+            narrative_style=value.get("narrative_style"),
         )
+
+    @property
+    def effective_narrative_style(self) -> NarrativeStyle:
+        """Resolve old manifests to their original style without migrating them."""
+        if self.narrative_style is not None:
+            return NarrativeStyle(self.narrative_style)
+        return NarrativeStyle.BEDTIME if self.story_kind is StoryKind.ORIGINAL else NarrativeStyle.STANDARD
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added a separate “成語睡前故事” choice while keeping `StoryKind.IDIOM` responsible for research and factual review. A persisted `NarrativeStyle` selects the standard or bedtime treatment; legacy original manifests resolve to bedtime and legacy idiom manifests resolve to standard without changing their existing cache identities. The new versioned prompt requires four ordered phases, treats 20/40/25/15 and length as soft guidance, and keeps idiom cast size unrestricted.
 - Added a unified, versioned story pacing policy (`app/tts/duration.py`): new work uses one provisional 250 characters-per-minute fallback at rate 1.0 for story generation targets, draft estimates and storyboard timing, while legacy `v1`／`v2` bedtime work and legacy `idiom-v1` work keep the 180 generation baseline. 250 is explicitly a provisional fallback, not a measured optimum.
 - Added `PacingPolicy` with `pacing-v2`／250 and `pacing-v1`／180, `is_new_work_prompt_version()` and `pacing_policy_for_prompt_version()`, so generation targets, GUI estimates and storyboard timing resolve through one function instead of duplicated formulas.
 - Added `prompts/story_v3.txt` and `prompts/idiom_story_v2.txt`. New `JobRequest`／`StoryRequest` default to `prompt_version="v3"`; the story cache identity of new work now includes `generation_rate` plus `pacing_policy`, and `_resolve_story()` carries the policy version in `processor_version`, so new 250 work cannot hit a legacy 180 draft. Legacy cache identities stay byte-identical and nothing is deleted.

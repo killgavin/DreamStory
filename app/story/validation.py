@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from app.models import (
     ContractError,
     IdiomResearch,
+    NarrativeStyle,
     ResearchVerificationStatus,
     ReviewStatus,
     StoryKind,
@@ -121,14 +122,17 @@ def story_json_schema() -> dict[str, object]:
     }
 
 
-def idiom_json_schema() -> dict[str, object]:
-    """Return the relaxed idiom-story schema: no pacing phases, no 2–4 cast limit.
+def idiom_json_schema(*, require_phases: bool = False) -> dict[str, object]:
+    """Return the idiom schema, optionally requiring bedtime phases.
 
-    Core logic: the source-faithful policy must never be forced to invent a
-    fourth phase or an extra character just to satisfy the bedtime schema.
-    Key risk: because ``phase`` is optional here, callers must not invoke
-    ``StoryResult.validate_generated_phases`` for idiom output.
+    Core logic: ordinary idiom stories keep optional phases; the bedtime variant
+    requires phase labels while retaining the same unrestricted cast policy.
+    Key risk: only bedtime requests may impose the four-phase contract, and the
+    target ratios remain advisory rather than validation constraints.
     """
+    segment_required = ["index", "text"]
+    if require_phases:
+        segment_required.append("phase")
     return {
         "type": "object",
         "additionalProperties": False,
@@ -147,7 +151,7 @@ def idiom_json_schema() -> dict[str, object]:
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["index", "text"],
+                    "required": segment_required,
                     "properties": {
                         "index": {"type": "integer", "minimum": 0},
                         "text": {"type": "string", "minLength": 1},
@@ -332,10 +336,9 @@ def _research_evidence_block(research: IdiomResearch | None) -> str:
 def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str] = ()) -> str:
     """Build the idiom-story prompt with research evidence and soft length guidance.
 
-    Core logic: ``prompt_version="v3"`` selects the new-work idiom prompt with the
-    unified 250 baseline; every other version (including ``idiom-v1`` and old
-    manifests missing the field) keeps ``idiom_story_v1.txt`` with the 180
-    baseline, so saved idiom drafts, caches and retries keep their meaning.
+    Core logic: bedtime style selects the independent bedtime prompt; standard
+    style keeps the existing prompt-version mapping, including the legacy 180
+    baseline for old manifests. Both styles share the research evidence block.
     Key risk: the evidence block must never be copied into narration, and a
     missing/unverified research object must not be presented as verified.
     """
@@ -345,7 +348,11 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
     new_work = is_new_work_prompt_version(
         request.prompt_version, story_kind=request.story_kind.value
     )
-    base = load_prompt("idiom_story_v2.txt" if new_work else "idiom_story_v1.txt")
+    bedtime = request.effective_narrative_style is NarrativeStyle.BEDTIME
+    if bedtime:
+        base = load_prompt("idiom_bedtime_story_v1.txt")
+    else:
+        base = load_prompt("idiom_story_v2.txt" if new_work else "idiom_story_v1.txt")
     policy = pacing_policy_for_prompt_version(
         request.prompt_version, story_kind=request.story_kind.value
     )
@@ -367,7 +374,7 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
             "不得因此新增或改寫原典史實：\n"
             + "\n".join(f"- {note}" for note in request.revision_notes)
         )
-    schema = json.dumps(idiom_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    schema = json.dumps(idiom_json_schema(require_phases=bedtime), ensure_ascii=False, separators=(",", ":"))
     return (
         f"{base}\n\n成語：{request.topic}\n目標時長：{request.duration_min} 分鐘"
         f"{length_guidance}"
@@ -377,14 +384,13 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
 
 
 class IdiomStoryValidator:
-    """Apply the source-faithful idiom policy without bedtime-only constraints.
+    """Apply source-faithful checks with optional bedtime phase validation.
 
     Core logic: reuse the shared language/simplified-character/safety/TTS-purity
-    checks, then add idiom-specific rules: at least one segment, an optional
-    (any-size) cast, no pacing ratio requirement, and an explicit ban on
-    narration that leaks URLs, tags, storyboard notes or production remarks.
-    Key risk: an unverified research base must never be reported as PASS; the
-    caller maps ``StoryReview`` findings to PASS/NEEDS_REVISION/UNVERIFIED.
+    checks, preserve the unrestricted idiom cast, and add ordered phases only
+    when the selected style is BEDTIME. Phase ratios are never validation rules.
+    Key risk: research verification remains independent and cannot be upgraded
+    by a style result; callers preserve UNVERIFIED review status.
     """
 
     _NARRATION_LEAK_MARKERS = (
@@ -401,8 +407,12 @@ class IdiomStoryValidator:
         "角色：",
     )
 
+    def __init__(self, narrative_style: NarrativeStyle | str = NarrativeStyle.STANDARD) -> None:
+        """Select bedtime phase checks while keeping standard idiom validation relaxed."""
+        self.narrative_style = NarrativeStyle(narrative_style)
+
     def parse(self, payload: str | Mapping[str, object]) -> StoryResult:
-        """Parse idiom JSON; phases are optional and the cast has no lower bound."""
+        """Parse idiom JSON; phase quality is reviewed separately for bounded repair."""
         try:
             value = json.loads(payload) if isinstance(payload, str) else payload
             if not isinstance(value, Mapping):
@@ -478,6 +488,11 @@ class IdiomStoryValidator:
             self.validate(story, research)
         except StoryQualityError as exc:
             reasons.extend(str(reason) for reason in exc.reasons)
+        if self.narrative_style is NarrativeStyle.BEDTIME:
+            try:
+                story.validate_generated_phases()
+            except ContractError:
+                reasons.append("睡前成語故事必須依序包含 opening、exploration、winding_down、ending 四個階段。")
         if research is not None:
             reasons.extend(self._research_reasons(story, research))
         unique = list(dict.fromkeys(reason for reason in reasons if reason))

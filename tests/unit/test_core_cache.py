@@ -259,6 +259,22 @@ def test_new_policy_idiom_story_key_separates_digest_and_story_kind(tmp_path):
     assert first != cache.story_key(prompt_request(), research_digest="a" * 64)
 
 
+def test_idiom_bedtime_style_has_an_isolated_key_while_standard_keeps_legacy_shape(tmp_path):
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    standard = idiom_request()
+    explicit_standard = idiom_request(narrative_style="standard")
+    bedtime = idiom_request(narrative_style="bedtime")
+
+    assert cache.story_key(standard, research_digest="a" * 64) == cache.story_key(
+        explicit_standard,
+        research_digest="a" * 64,
+    )
+    assert cache.story_key(standard, research_digest="a" * 64) != cache.story_key(
+        bedtime,
+        research_digest="a" * 64,
+    )
+
+
 def test_legacy_idiom_story_key_is_unchanged_by_rate(tmp_path):
     """Legacy idiom (idiom-v1) work keeps its rate-free identity."""
     cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")

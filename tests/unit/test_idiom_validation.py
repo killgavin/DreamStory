@@ -13,6 +13,7 @@ import pytest
 
 from app.models import (
     IdiomResearch,
+    NarrativeStyle,
     ResearchSource,
     ResearchVerificationStatus,
     ReviewStatus,
@@ -27,6 +28,7 @@ from app.story.validation import (
     StoryQualityError,
     StoryValidationError,
     StoryValidator,
+    idiom_json_schema,
     idiom_story_generation_prompt,
 )
 from app.tts.duration import (
@@ -101,6 +103,58 @@ def test_parse_accepts_one_phaseless_segment_and_empty_cast() -> None:
     assert story.metadata["characters"] == []
     with pytest.raises(StoryValidationError):
         StoryValidator().parse(payload)
+
+
+def test_bedtime_idiom_prompt_is_versioned_and_schema_requires_phase_tags() -> None:
+    request = StoryRequest(
+        IDIOM,
+        duration_min=5,
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.BEDTIME,
+        research=make_research(ResearchVerificationStatus.UNVERIFIED),
+    )
+
+    prompt = idiom_story_generation_prompt(request)
+    schema = idiom_json_schema(require_phases=True)
+    segments = schema["properties"]["segments"]
+
+    assert "20%／40%／25%／15%" in prompt
+    assert "史實" in prompt and "睡前" in prompt
+    assert "idiom_bedtime_story_v1.txt" in prompt or "opening" in prompt
+    assert segments["items"]["required"] == ["index", "text", "phase"]
+    assert idiom_json_schema()["properties"]["segments"]["items"]["required"] == ["index", "text"]
+
+
+def test_bedtime_idiom_review_requires_ordered_phases_but_not_soft_ratios() -> None:
+    research = make_research(ResearchVerificationStatus.VERIFIED)
+    validator = IdiomStoryValidator(NarrativeStyle.BEDTIME)
+    phases = tuple(StoryPhase)
+    correctly_ordered = StoryResult(
+        title=f"{IDIOM}的故事",
+        language="zh-TW",
+        segments=tuple(
+            StorySegment(index, CLEAN_TEXT, phase=phase, estimated_sec=(1 if index < 3 else 100))
+            for index, phase in enumerate(phases)
+        ),
+        metadata={"characters": ["門客甲"]},
+    )
+    missing_phase = make_story(CLEAN_TEXT)
+    out_of_order = StoryResult(
+        title=f"{IDIOM}的故事",
+        language="zh-TW",
+        segments=tuple(
+            StorySegment(index, CLEAN_TEXT, phase=phase)
+            for index, phase in enumerate((phases[0], phases[2], phases[1], phases[3]))
+        ),
+        metadata={"characters": []},
+    )
+
+    assert validator.review(correctly_ordered, research)[0] is ReviewStatus.PASS
+    for invalid in (missing_phase, out_of_order):
+        status, reasons = validator.review(invalid, research)
+        assert status is ReviewStatus.NEEDS_REVISION
+        assert any("四個階段" in reason for reason in reasons)
+    assert IdiomStoryValidator().review(missing_phase, research)[0] is ReviewStatus.PASS
 
 
 def test_bedtime_validator_still_rejects_the_relaxed_idiom_payload() -> None:

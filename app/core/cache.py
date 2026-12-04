@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from app.core.atomic import replace_atomically
-from app.models import JobManifest, JobRequest, ProcessingMode, SourceType, StoryKind
+from app.models import JobManifest, JobRequest, NarrativeStyle, ProcessingMode, SourceType, StoryKind
 from app.tts.duration import NEW_WORK_PACING_POLICY, pacing_policy_for_prompt_version
 
 #: Imported-text jobs (PASTE/TXT) are not shaped by any story prompt, so their
@@ -115,6 +115,11 @@ class CrossJobCache:
         if request.story_kind is StoryKind.IDIOM:
             identity["story_kind"] = StoryKind.IDIOM.value
             identity["research_digest"] = research_digest or "unverified"
+            # General idiom style is the historical identity; only the new
+            # bedtime variant needs a discriminator to keep its prompt/result
+            # isolated without changing any pre-style cache key.
+            if request.effective_narrative_style is NarrativeStyle.BEDTIME:
+                identity["narrative_style"] = NarrativeStyle.BEDTIME.value
         if request.source_type is SourceType.PROMPT and request.processing_mode is ProcessingMode.GENERATE:
             pacing_policy = pacing_policy_for_prompt_version(
                 selected_prompt_version,

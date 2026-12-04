@@ -7,6 +7,7 @@ from app.tts.duration import NEW_WORK_PROMPT_VERSION
 #: Prompt version that newly created stories resolve to. The idiom *research*
 #: prompt version is owned separately by ``app.story.idiom_research``.
 PROMPT_VERSION = NEW_WORK_PROMPT_VERSION
+IDIOM_BEDTIME_PROMPT_VERSION = "idiom-bedtime-v1"
 _PROMPT_ROOT = Path(__file__).resolve().parents[2] / "prompts"
 _PROMPT_FILES = frozenset({
     "story_v1.txt",
@@ -17,6 +18,7 @@ _PROMPT_FILES = frozenset({
     "pronunciation_review_v1.txt",
     "idiom_story_v1.txt",
     "idiom_story_v2.txt",
+    "idiom_bedtime_story_v1.txt",
     "idiom_review_v1.txt",
     "idiom_research_v1.txt",
 })

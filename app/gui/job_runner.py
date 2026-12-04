@@ -33,6 +33,7 @@ from app.models import (
     JobRequest,
     JobState,
     LLMDiagnostics,
+    NarrativeStyle,
     PronunciationAnalysisChunk,
     PronunciationAnalysisResult,
     PronunciationCandidate,
@@ -70,6 +71,7 @@ from app.story.validation import (
     idiom_story_generation_prompt,
     validate_topic,
 )
+from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 from app.tts.duration import LEGACY_PACING_POLICY_VERSION, pacing_policy_for_prompt_version
 from app.tts.providers import AzureTTSAdapter, MOCK_SAMPLE_RATE, MockTTSAdapter
 from app.tts.service import TTSService, make_tts_request
@@ -603,7 +605,7 @@ class JobRunner:
         if manifest.request.story_kind is StoryKind.IDIOM:
             # Edited drafts lose the generated phase split; only structural,
             # language and narration-purity checks may gate saving here.
-            IdiomStoryValidator().validate(updated_story)
+            IdiomStoryValidator(manifest.request.effective_narrative_style).validate(updated_story)
         else:
             StoryValidator().validate(updated_story)
         return self.jobs.save_edited_draft(job_id, updated_story)
@@ -759,7 +761,8 @@ class JobRunner:
             story_service=story_service,
             revision_notes=notes,
         )
-        status, reasons = IdiomStoryValidator().review(story, research)
+        validator = IdiomStoryValidator(manifest.request.effective_narrative_style)
+        status, reasons = validator.review(story, research)
         attempt = 0
         while status is ReviewStatus.NEEDS_REVISION and attempt < self.MAX_IDIOM_REVISIONS:
             attempt += 1
@@ -781,7 +784,7 @@ class JobRunner:
                 revision_notes=notes,
                 attempt=attempt,
             )
-            status, reasons = IdiomStoryValidator().review(story, research)
+            status, reasons = validator.review(story, research)
         if status is ReviewStatus.NEEDS_REVISION:
             reasons = tuple(dict.fromkeys((*reasons, "已達自動修正上限，保留目前草稿供人工判斷。")))
         return story, (status, reasons)
@@ -801,7 +804,9 @@ class JobRunner:
         "reached revision limit" note survives the save; otherwise review once.
         Key risk: UNVERIFIED research can never yield PASS.
         """
-        status, reasons = final_review or IdiomStoryValidator().review(story, research)
+        manifest = self.jobs.load(job_id)
+        validator = IdiomStoryValidator(manifest.request.effective_narrative_style)
+        status, reasons = final_review or validator.review(story, research)
         self.jobs.save_review(job_id, status, reasons)
         progress({
             "job_id": job_id,
@@ -1138,6 +1143,11 @@ class JobRunner:
         processor_version = "story-validation-v1"
         if pacing_policy.version != LEGACY_PACING_POLICY_VERSION:
             processor_version = f"{processor_version}:{pacing_policy.version}"
+        if (
+            is_idiom
+            and manifest.request.effective_narrative_style is NarrativeStyle.BEDTIME
+        ):
+            processor_version = f"{processor_version}:{IDIOM_BEDTIME_PROMPT_VERSION}"
         key = self.cache.story_key_for_manifest(
             manifest,
             model_version=f"{self.settings.llm.provider}:{self.settings.llm.model}",
@@ -1160,12 +1170,13 @@ class JobRunner:
                     prompt_version=manifest.request.prompt_version,
                     rate=manifest.request.rate,
                     story_kind=manifest.request.story_kind,
+                    narrative_style=manifest.request.narrative_style,
                     research=manifest.research if is_idiom else None,
                     revision_notes=revision_notes,
                 )
                 story = story_service.generate(request, authorization=authorization)
                 if is_idiom:
-                    IdiomStoryValidator().validate(story)
+                    IdiomStoryValidator(request.effective_narrative_style).validate(story)
                 else:
                     story.validate_generated_phases()
                     StoryValidator().validate(story)
@@ -1194,7 +1205,7 @@ class JobRunner:
         ):
             story.validate_generated_phases()
         if is_idiom:
-            IdiomStoryValidator().validate(story)
+            IdiomStoryValidator(manifest.request.effective_narrative_style).validate(story)
         else:
             StoryValidator().validate(story)
         return story

@@ -23,6 +23,7 @@ from app.models import (
     IdiomResearch,
     JobRequest,
     JobState,
+    NarrativeStyle,
     ProcessingMode,
     ResearchSource,
     ResearchVerificationStatus,
@@ -189,6 +190,29 @@ def test_generate_draft_persists_research_review_and_no_tts(tmp_path: Path) -> N
     assert recorder.texts == []
     output_dir = runner.paths.default_output_dir
     assert not output_dir.exists() or not any(output_dir.iterdir())
+
+
+def test_bedtime_idiom_workflow_keeps_research_and_applies_only_phase_order(tmp_path: Path) -> None:
+    research = verified_research()
+    fake = FakeLLMAdapter(research_response=research_payload(research))
+    researcher = IdiomResearchService(fake, StaticSourceProvider((SOURCE,)))
+    runner, recorder = make_runner(tmp_path, fake, researcher=researcher)
+
+    outcome = runner.generate_draft(
+        idiom_request(narrative_style=NarrativeStyle.BEDTIME)
+    )
+
+    manifest = runner.jobs.load(outcome.job_id)
+    assert manifest.request.story_kind is StoryKind.IDIOM
+    assert manifest.request.narrative_style is NarrativeStyle.BEDTIME
+    assert manifest.research == research
+    assert manifest.story is not None
+    assert [segment.phase for segment in manifest.story.segments] == list(StoryPhase)
+    assert manifest.review_status is ReviewStatus.PASS
+    assert fake.research_calls == [IDIOM]
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0].effective_narrative_style is NarrativeStyle.BEDTIME
+    assert recorder.texts == []
 
 
 def test_verified_research_can_pass_but_different_research_misses_the_story_cache(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ from app.models import (
     LLMAttemptDiagnostic,
     LLMDiagnostics,
     JobManifest,
+    NarrativeStyle,
     PronunciationAnalysisChunk,
     PronunciationCandidate,
     PronunciationCandidateState,
@@ -340,10 +341,56 @@ def test_legacy_manifest_without_story_kind_loads_as_original():
     restored = JobManifest.from_dict(legacy)
 
     assert restored.request.story_kind is StoryKind.ORIGINAL
+    assert restored.request.narrative_style is None
+    assert restored.request.effective_narrative_style is NarrativeStyle.BEDTIME
     assert restored.research is None
     assert restored.storyboard is None
     assert restored.review_status is None
     assert restored.review_reasons == ()
+
+
+def test_legacy_idiom_manifest_defaults_to_standard_narrative_style_without_migration():
+    from app.models import StoryKind
+
+    manifest = _idiom_manifest()
+    legacy = manifest.to_dict()
+    legacy["request"].pop("narrative_style", None)
+
+    restored = JobManifest.from_dict(legacy)
+
+    assert restored.request.story_kind is StoryKind.IDIOM
+    assert restored.request.narrative_style is None
+    assert restored.request.effective_narrative_style is NarrativeStyle.STANDARD
+    assert restored.to_dict() == legacy
+
+
+def test_explicit_narrative_style_is_validated_and_round_trips():
+    request = JobRequest(
+        SourceType.PROMPT,
+        ProcessingMode.GENERATE,
+        "畫蛇添足",
+        story_kind="idiom",
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    restored = JobRequest.from_dict(request.to_manifest_dict())
+
+    assert restored.narrative_style is NarrativeStyle.BEDTIME
+    assert restored.effective_narrative_style is NarrativeStyle.BEDTIME
+    with pytest.raises(ContractError, match="unsupported narrative style"):
+        JobRequest(
+            SourceType.PROMPT,
+            ProcessingMode.GENERATE,
+            "topic",
+            narrative_style="dramatic",
+        )
+    with pytest.raises(ContractError, match="only valid for prompt/generate"):
+        JobRequest(
+            SourceType.PASTE,
+            ProcessingMode.DIRECT,
+            "story",
+            rights_confirmed=True,
+            narrative_style=NarrativeStyle.BEDTIME,
+        )
 
 
 def test_manifest_rejects_a_storyboard_bound_to_a_different_story():

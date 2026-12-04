@@ -110,3 +110,10 @@ DreamStory 目前只有「原創睡前故事」一種 LLM 生成政策：固定 
 
 - 品質審查採「決定性規則 + 可注入 reviewer」：不額外呼叫付費 LLM。`NEEDS_REVISION` 會驅動一個**最多 2 輪**的自動修正迴圈（`JobRunner.MAX_IDIOM_REVISIONS = 2`），修正要求會寫入下一輪提示詞。達到上限後保留目前草稿、保存完整問題清單，並在理由中標註「已達自動修正上限」。`UNVERIFIED` 與 `PASS` 不觸發迴圈。
 
+## 14. 睡前敘事風格補充（2026-12-04）
+
+- `StoryKind` 仍只表達內容來源政策（`original`／`idiom`）；`NarrativeStyle` 獨立表達一般或睡前敘事。
+- 一般成語故事維持 phase 選填；成語睡前故事沿用相同研究、史實審查與兒童安全檢查，另要求 opening、exploration、winding_down、ending 依序出現。
+- 20/40/25/15 比例是提示中的軟性節奏指引，不是驗證拒絕條件；史實與研究不確定性優先，角色數不受 2–4 限制。
+- 舊 manifest 缺少 `narrative_style` 時，`original` 推導為 `bedtime`、`idiom` 推導為 `standard`；讀取時不改寫舊欄位或快取識別。
+

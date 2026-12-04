@@ -24,6 +24,7 @@ from app.models import (
     IdiomResearch,
     JobManifest,
     JobRequest,
+    NarrativeStyle,
     ProcessingMode,
     ResearchSource,
     ResearchVerificationStatus,
@@ -159,6 +160,8 @@ def test_story_kind_labels_default_to_original() -> None:
     assert MainWindow._story_kind_label(StoryKind.IDIOM) == "成語典故故事"
     assert MainWindow._story_kind_tree_label(None) == "原創"
     assert MainWindow._story_kind_tree_label(StoryKind.IDIOM) == "成語"
+    assert MainWindow._story_option_label(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == "成語睡前故事"
+    assert MainWindow._story_option_tree_label(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == "成語睡前"
 
 
 def test_storyboard_status_text_covers_missing_current_and_stale(tmp_path: Path) -> None:
@@ -227,13 +230,24 @@ def test_idiom_mode_switches_topic_label_and_request_kind(
         window._generate_story()
         assert len(launched) == 1
         assert launched[0]["request"].story_kind is StoryKind.IDIOM
+        assert launched[0]["request"].narrative_style is NarrativeStyle.STANDARD
         assert launched[0]["request"].content == "守株待兔"
         assert launched[0]["action"] == "generate_draft"
+
+        window.story_kind_var.set("成語睡前故事")
+        window._story_kind_changed()
+        assert window._selected_story_kind() is StoryKind.IDIOM
+        assert window._selected_narrative_style() is NarrativeStyle.BEDTIME
+        assert "睡前節奏" in window.status_var.get()
+        window._generate_story()
+        assert len(launched) == 2
+        assert launched[1]["request"].story_kind is StoryKind.IDIOM
+        assert launched[1]["request"].narrative_style is NarrativeStyle.BEDTIME
 
         window.topic_text.delete("1.0", "end")
         window.topic_text.insert("1.0", "兔" * 101)
         window._generate_story()
-        assert len(launched) == 1
+        assert len(launched) == 2
         assert window.status_var.get().startswith("TOPIC_TOO_LONG：")
     finally:
         _close_window(window, root)
@@ -367,6 +381,15 @@ def test_history_shows_kind_column_and_restores_story_kind(
             story_kind=StoryKind.IDIOM,
         )
         idiom = runner.jobs.create_job(idiom_request)
+        bedtime = runner.jobs.create_job(
+            JobRequest(
+                source_type=SourceType.PROMPT,
+                processing_mode=ProcessingMode.GENERATE,
+                content="畫蛇添足",
+                story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.BEDTIME,
+            )
+        )
 
         legacy_request = JobRequest(
             source_type=SourceType.PROMPT,
@@ -386,13 +409,20 @@ def test_history_shows_kind_column_and_restores_story_kind(
         assert "kind" in columns
         assert window.history_tree.heading("kind")["text"] == "類型"
         assert window.history_tree.set(idiom.job_id, "kind") == "成語"
-        assert window.history_tree.set(legacy.job_id, "kind") == "原創"
+        assert window.history_tree.set(bedtime.job_id, "kind") == "成語睡前"
+        assert window.history_tree.set(legacy.job_id, "kind") == "原創睡前"
 
         window.history_tree.selection_set(idiom.job_id)
         root.update()
         assert window.story_kind_var.get() == "成語典故故事"
         assert window._selected_story_kind() is StoryKind.IDIOM
         assert window.topic_frame.cget("text") == "成語典故"
+
+        window.history_tree.selection_set(bedtime.job_id)
+        root.update()
+        assert window.story_kind_var.get() == "成語睡前故事"
+        assert window._selected_story_kind() is StoryKind.IDIOM
+        assert window._selected_narrative_style() is NarrativeStyle.BEDTIME
 
         window.history_tree.selection_set(legacy.job_id)
         root.update()

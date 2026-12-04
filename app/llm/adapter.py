@@ -265,7 +265,7 @@ class OpenAICompatibleAdapter:
         content = self._complete(body, api_key, authorization=authorization)
         try:
             if request.story_kind is StoryKind.IDIOM:
-                return IdiomStoryValidator().parse(content)
+                return IdiomStoryValidator(request.effective_narrative_style).parse(content)
             return StoryValidator().parse(content)
         except StoryValidationError:
             raise LLMError(
