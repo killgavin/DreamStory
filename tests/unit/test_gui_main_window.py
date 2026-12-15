@@ -661,3 +661,43 @@ def test_polish_pronunciation_entry_saves_offline_draft_without_tts(tmp_path: Pa
             window._pronunciation_dialog.close()
         window._close()
 
+
+def test_completed_story_keeps_synthesize_button_enabled_for_repress() -> None:
+    """Completed work can be re-synthesized; only a running worker disables it."""
+    from types import SimpleNamespace
+
+    class FakeWidget:
+        def __init__(self) -> None:
+            self.kwargs: dict = {}
+
+        def configure(self, **kwargs) -> None:
+            self.kwargs.update(kwargs)
+
+    manifest = SimpleNamespace(
+        state=JobState.COMPLETED,
+        story=StoryResult(
+            title="星光小徑",
+            language="zh-TW",
+            segments=(StorySegment(index=0, text="小鹿慢慢走回家。"),),
+        ),
+    )
+    window = SimpleNamespace(
+        source_var=SimpleNamespace(get=lambda: "主題生成"),
+        start_button=FakeWidget(),
+        mock_warning=SimpleNamespace(set=lambda _value: None),
+        _history={"job-1": manifest},
+        _current_draft_job_id="job-1",
+        _worker=None,
+        generate_story_button=FakeWidget(),
+        save_draft_button=FakeWidget(),
+        _draft_dirty=True,
+        _refresh_idiom_labels=lambda: None,
+    )
+    MainWindow._refresh_tts_mode_text(window)
+    assert window.start_button.kwargs["state"] == "normal"
+    # Saving never overwrites a completed work, even with edits pending.
+    assert window.save_draft_button.kwargs["state"] == "disabled"
+
+    window._worker = SimpleNamespace(is_alive=lambda: True)
+    MainWindow._refresh_tts_mode_text(window)
+    assert window.start_button.kwargs["state"] == "disabled"

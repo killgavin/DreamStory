@@ -20,6 +20,7 @@ DreamStory 是依據 SDD v1.0-RC6 建置的 Windows x64 / Python 3.12 繁體中�
 - 規劃快照存進 manifest 的可選欄位 `plan`，舊 manifest 照常載入；`prompt_version="v3"` 的 pacing 語意不變，生成流程版本與規劃摘要另外加入故事快取鍵，舊快取鍵形狀不變。
 - 本機自動檢查（重複句子、單句過長、「的」密度）整合進審查理由驅動修正，規劃的 refrain 重複豁免。每次生成操作最多遠端呼叫：原創 7 次、成語睡前 7 次、成語一般 8 次（含查證），確認對話框會如實寫明；授權與 NT$0 政策不變。詳見 [`specs/32-story-planning-review.md`](specs/32-story-planning-review.md) 與 [`specs/33-direct-metaphor-filler-bgm.md`](specs/33-direct-metaphor-filler-bgm.md)。
 - 背景音樂由本機程式合成 alpha 風格輕音樂（緩慢和弦 pad＋稀疏旋律、約 10 Hz 極淺振幅調變；標準函式庫、確定性種子、無費用，僅為風格描述、不宣稱療效），混在旁白下方約 -15 dB 並淡入淡出；設定頁「故事輸出設定」可開關，預設開，開啟時輸出檔名加 `-bgm`。
+- 「產生語音」可重複按：故事完成後按鈕與編輯器保持可用，切換人聲或速度（或編輯文字）再按，會以目前 UI 選擇建立修正版子工作（檔名加 `-rN`，歷史列表掛在原工作下），舊 MP3 與原工作保留不覆寫；同文字／人聲／速度重按走 TTS 快取不重複呼叫。詳見 [`specs/34-resynthesize-revision.md`](specs/34-resynthesize-revision.md)。
 
 ## 成語典故故事模式
 

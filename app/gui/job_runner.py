@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -607,17 +608,14 @@ class JobRunner:
         path.write_text(storyboard_to_markdown(board, title=story.title), encoding="utf-8", newline="\n")
         return path
 
-    def update_draft(self, job_id: str, editable_text: str) -> JobManifest:
-        """Persist edited text as the canonical story and invalidate old segments."""
+    def _validated_edited_story(self, manifest: JobManifest, editable_text: str) -> StoryResult:
+        """Validate editor text into a story without persisting anything."""
         if not isinstance(editable_text, str) or not editable_text.strip():
             raise ValueError("draft text cannot be empty")
-        manifest = self.jobs.load(job_id)
-        if manifest.request.source_type is not SourceType.PROMPT or manifest.story is None:
+        if manifest.story is None:
             raise ValueError("job does not have a generated draft")
-        if manifest.state is JobState.COMPLETED:
-            raise ValueError("completed jobs cannot be edited")
-        if editable_text == self.get_draft_text(job_id):
-            return manifest
+        if editable_text == "".join(segment.text for segment in manifest.story.segments):
+            return manifest.story
         chunks = segment_text(editable_text, self.jobs.segment_chars)
         updated_story = StoryResult(
             title=manifest.story.title,
@@ -631,6 +629,20 @@ class JobRunner:
             IdiomStoryValidator(manifest.request.effective_narrative_style).validate(updated_story)
         else:
             StoryValidator().validate(updated_story)
+        return updated_story
+
+    def update_draft(self, job_id: str, editable_text: str) -> JobManifest:
+        """Persist edited text as the canonical story and invalidate old segments."""
+        if not isinstance(editable_text, str) or not editable_text.strip():
+            raise ValueError("draft text cannot be empty")
+        manifest = self.jobs.load(job_id)
+        if manifest.request.source_type is not SourceType.PROMPT or manifest.story is None:
+            raise ValueError("job does not have a generated draft")
+        if manifest.state is JobState.COMPLETED:
+            raise ValueError("completed jobs cannot be edited")
+        if editable_text == self.get_draft_text(job_id):
+            return manifest
+        updated_story = self._validated_edited_story(manifest, editable_text)
         return self.jobs.save_edited_draft(job_id, updated_story)
 
     def synthesize_draft(
@@ -638,15 +650,72 @@ class JobRunner:
         job_id: str,
         editable_text: str,
         *,
+        voice_id: str | None = None,
+        rate: float | None = None,
         progress: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         azure_key_provider: AzureKeyProvider | None = None,
     ) -> JobOutcome:
-        """Save the current editor text and synthesize it without invoking LLM."""
+        """Synthesize the editor text, applying the UI voice/rate selection.
+
+        Core logic: a not-yet-completed draft synthesizes in place; a
+        completed work spawns a revision child (parent MP3/manifest kept),
+        so the button can be pressed repeatedly after switching voice or
+        speed. Same text/voice/rate reuses the cross-job TTS cache.
+        Key risk: pronunciation overrides bound to the old text must be
+        re-bound only when their exact span still matches, never silently
+        applied to shifted text.
+        """
         manifest = self.jobs.load(job_id)
         if manifest.request.source_type is not SourceType.PROMPT or manifest.story is None:
             raise ValueError("job does not have a generated draft")
+        if manifest.state is JobState.COMPLETED:
+            story = self._validated_edited_story(manifest, editable_text)
+            request = replace(
+                manifest.request,
+                voice_id=voice_id if voice_id is not None else manifest.request.voice_id,
+                rate=rate if rate is not None else manifest.request.rate,
+            )
+            digest = hashlib.sha256(editable_text.encode("utf-8")).hexdigest()
+            overrides: list[PronunciationOverride] = []
+            dropped = 0
+            for item in manifest.pronunciation_overrides:
+                if not item.active:
+                    overrides.append(item)
+                elif editable_text[item.start:item.end] == item.matched_text:
+                    overrides.append(replace(item, source_text_sha256=digest))
+                else:
+                    overrides.append(replace(item, active=False))
+                    dropped += 1
+            child = self.jobs.create_resynthesis_revision_job(
+                job_id,
+                story=story,
+                request=request,
+                pronunciation_overrides=tuple(overrides),
+            )
+            if progress:
+                progress({
+                    "job_id": child.job_id,
+                    "state": child.state.value,
+                    "message": f"建立修正版 #{child.revision_number} 重新產生語音",
+                })
+            outcome = self._execute(
+                child.job_id,
+                progress=progress,
+                cancel_event=cancel_event,
+                azure_key_provider=azure_key_provider,
+            )
+            if dropped:
+                outcome = replace(
+                    outcome,
+                    warnings=outcome.warnings + (
+                        f"{dropped} 個發音設定因文字位置改變未套用到新版本（已保留為停用紀錄）。",
+                    ),
+                )
+            return outcome
         manifest = self.update_draft(job_id, editable_text)
+        if voice_id is not None or rate is not None:
+            manifest = self.jobs.update_request_voice_rate(job_id, voice_id=voice_id, rate=rate)
         if manifest.state is JobState.DRAFT_READY:
             self.jobs.transition(job_id, JobState.SEGMENTING)
         elif manifest.state not in {JobState.FAILED, JobState.CANCELLED, JobState.SEGMENTING, JobState.SYNTHESIZING}:
@@ -1214,7 +1283,11 @@ class JobRunner:
             output_dir = self.paths.output_dir(self.settings.output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)
             bgm_enabled = self.settings.audio.background_music_enabled
-            output_path = output_dir / f"{_safe_stem(title)}-{job_id[:8]}{'-bgm' if bgm_enabled else ''}.mp3"
+            revision_suffix = f"-r{manifest.revision_number}" if manifest.parent_job_id else ""
+            output_path = output_dir / (
+                f"{_safe_stem(title)}-{job_id[:8]}{revision_suffix}"
+                f"{'-bgm' if bgm_enabled else ''}.mp3"
+            )
             emit({"job_id": job_id, "state": JobState.POSTPROCESSING.value, "message": "合併並驗證 MP3"})
             try:
                 audio_output = self.audio.process_segments(

@@ -378,7 +378,11 @@ class MainWindow:
         imported = source in {"貼上故事", "匯入 TXT"}
         is_txt = source == "匯入 TXT"
         if self._current_draft_job_id and self._draft_dirty:
-            if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
+            if not self._persist_draft(
+                self._current_draft_job_id,
+                self.input_text.get("1.0", "end-1c"),
+                allow_discard_completed=True,
+            ):
                 self.source_var.set("主題生成")
                 return
         if imported and self._selected_story_kind() is not StoryKind.ORIGINAL:
@@ -423,7 +427,11 @@ class MainWindow:
             self.story_kind_var.set(self._STORY_OPTION_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)])
             return
         if self._current_draft_job_id and self._draft_dirty:
-            if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
+            if not self._persist_draft(
+                self._current_draft_job_id,
+                self.input_text.get("1.0", "end-1c"),
+                allow_discard_completed=True,
+            ):
                 self.story_kind_var.set(
                     self._STORY_OPTION_LABELS[(self._applied_story_kind, self._applied_narrative_style)]
                 )
@@ -683,7 +691,11 @@ class MainWindow:
         if not self._current_draft_job_id:
             return
         self._draft_dirty = True
-        self.save_draft_button.configure(state="normal")
+        manifest = self._history.get(self._current_draft_job_id or "")
+        completed = manifest is not None and manifest.state is JobState.COMPLETED
+        self.save_draft_button.configure(state="disabled" if completed else "normal")
+        if completed:
+            self.status_var.set("已編輯完成版文字；按「產生語音」會建立新版本，原版保留。")
 
     @staticmethod
     def _format_mmss(seconds: float) -> str:
@@ -795,8 +807,26 @@ class MainWindow:
             )
         return bool(messagebox.askyesno("預估朗讀時長提醒", message, parent=self.root))
 
-    def _persist_draft(self, job_id: str, text: str) -> bool:
+    def _persist_draft(
+        self, job_id: str, text: str, *, allow_discard_completed: bool = False
+    ) -> bool:
         previous = self._manifest_for_job(job_id)
+        if previous is not None and previous.state is JobState.COMPLETED:
+            # Completed work is immutable; edited text only lives in the
+            # editor until 「產生語音」turns it into a revision child.
+            if allow_discard_completed and messagebox.askyesno(
+                "捨棄尚未產生語音的編輯",
+                "目前編輯尚未產生語音，切換後將被捨棄。\n"
+                "若要保留，請選「否」並按「產生語音」建立新版本。\n仍要捨棄嗎？",
+                parent=self.root,
+                default="no",
+            ):
+                self._draft_dirty = False
+                return True
+            self.history_status_var.set(
+                "已完成工作的編輯不會覆寫原版；按「產生語音」會建立新版本。"
+            )
+            return False
         had_storyboard = bool(previous is not None and previous.storyboard is not None)
         try:
             manifest = self.runner.update_draft(job_id, text)
@@ -819,6 +849,10 @@ class MainWindow:
         job_id = self._current_draft_job_id
         if not job_id:
             self.status_var.set("目前沒有可儲存的故事草稿。")
+            return
+        manifest = self._manifest_for_job(job_id)
+        if manifest is not None and manifest.state is JobState.COMPLETED:
+            self.status_var.set("已完成工作不覆寫儲存；按「產生語音」會建立新版本。")
             return
         if self._persist_draft(job_id, self.input_text.get("1.0", "end-1c")):
             self.status_var.set("故事草稿已儲存至工作歷史。")
@@ -929,7 +963,20 @@ class MainWindow:
                 return
             if self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
                 return
-            if self._current_pronunciation_job_id == job_id:
+            voice_id = self.voice_var.get()
+            try:
+                rate = float(self.rate_var.get())
+            except (ValueError, TypeError):
+                self._show_error("REQUEST_INVALID")
+                return
+            current = self._manifest_for_job(job_id)
+            voice_rate_unchanged = bool(
+                current
+                and current.request.voice_id == voice_id
+                and current.request.rate == rate
+                and current.state is not JobState.COMPLETED
+            )
+            if self._current_pronunciation_job_id == job_id and voice_rate_unchanged:
                 try:
                     prepared_text, prepared_hash = self.runner.get_pronunciation_snapshot(job_id)
                     if prepared_text == story_text and prepared_hash == hashlib.sha256(story_text.encode("utf-8")).hexdigest():
@@ -938,7 +985,13 @@ class MainWindow:
                 except (OSError, ValueError, TypeError):
                     pass
                 self._current_pronunciation_job_id = None
-            self._launch_job(job_id=job_id, action="synthesize_draft", draft_text=story_text)
+            self._launch_job(
+                job_id=job_id,
+                action="synthesize_draft",
+                draft_text=story_text,
+                voice_id=voice_id,
+                rate=rate,
+            )
             return
         raw_text = self.input_text.get("1.0", "end-1c")
         try:
@@ -1005,6 +1058,12 @@ class MainWindow:
                 story_text = self.input_text.get("1.0", "end-1c")
                 if not job_id or not story_text.strip():
                     self.status_var.set("請先生成非空故事草稿。")
+                    return
+                manifest = self._manifest_for_job(job_id)
+                if manifest is not None and manifest.state is JobState.COMPLETED and self._draft_dirty:
+                    self.status_var.set(
+                        "已完成版文字已編輯；請先按「產生語音」建立新版本，再對新版本做發音檢查。"
+                    )
                     return
                 if self._draft_dirty:
                     self.runner.update_draft(job_id, story_text)
@@ -1131,6 +1190,8 @@ class MainWindow:
                 job_id=selected,
                 action="synthesize_draft",
                 draft_text=self.input_text.get("1.0", "end-1c"),
+                voice_id=self.voice_var.get(),
+                rate=float(self.rate_var.get()),
             )
             return
         self._launch_job(job_id=selected, action="resume", authorization=authorization)
@@ -1143,6 +1204,8 @@ class MainWindow:
         action: str = "run",
         authorization: RemoteAuthorization | None = None,
         draft_text: str | None = None,
+        voice_id: str | None = None,
+        rate: float | None = None,
         research: IdiomResearch | None = None,
     ) -> None:
         self._cancel_event = threading.Event()
@@ -1186,13 +1249,20 @@ class MainWindow:
                         outcome = self.runner.synthesize_draft(
                             job_id,
                             draft_text,
+                            voice_id=voice_id,
+                            rate=rate,
                             progress=report,
                             cancel_event=self._cancel_event,
                             azure_key_provider=self.azure_credentials.current_key,
                         )
                     else:
                         outcome = self.runner.synthesize_draft(
-                            job_id, draft_text, progress=report, cancel_event=self._cancel_event
+                            job_id,
+                            draft_text,
+                            voice_id=voice_id,
+                            rate=rate,
+                            progress=report,
+                            cancel_event=self._cancel_event,
                         )
                 elif action == "resume" and job_id:
                     if self.settings.tts.provider == "azure":
@@ -1272,12 +1342,31 @@ class MainWindow:
                         self.status_var.set(message)
                     elif self._active_action == "generate_draft":
                         self.status_var.set(f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。")
-                    elif self.settings.tts.provider == "azure":
-                        self.status_var.set(f"Azure Speech 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。")
                     else:
-                        self.status_var.set(
-                            f"Mock 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。此 MP3 為提示音測試產物。"
-                        )
+                        if payload.state is JobState.COMPLETED and self.source_var.get() == "主題生成":
+                            # Adopt the finished job (a revision child when
+                            # re-synthesizing) so the next press creates the
+                            # next revision instead of touching the parent.
+                            try:
+                                text = self.runner.get_draft_text(payload.job_id)
+                            except (OSError, ValueError, TypeError):
+                                text = ""
+                            if text:
+                                self._current_draft_job_id = payload.job_id
+                                self._set_story_editor_text(text)
+                                self._draft_dirty = False
+                        if self.settings.tts.provider == "azure":
+                            message = f"Azure Speech 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。"
+                        else:
+                            message = (
+                                f"Mock 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。"
+                                "此 MP3 為提示音測試產物。"
+                            )
+                        if payload.warnings:
+                            message = f"{message} {' '.join(payload.warnings)}"
+                        if payload.state is JobState.COMPLETED:
+                            message = f"{message} 可切換人聲或速度，再按「產生語音」建立新版本。"
+                        self.status_var.set(message)
                     self._finish_job()
                 elif kind == "error" and isinstance(payload, tuple):
                     job_id, code, detail = payload
@@ -1338,11 +1427,10 @@ class MainWindow:
             self.refresh_history()
 
     def _finish_job(self) -> None:
+        # Editor stays editable after completion: edits plus another
+        # 「產生語音」press create a revision child, never overwrite.
         self.input_text.configure(state="normal")
         self.topic_text.configure(state="normal")
-        selected_manifest = self._history.get(self._current_draft_job_id or "")
-        if self.source_var.get() == "主題生成" and selected_manifest and selected_manifest.state is JobState.COMPLETED:
-            self.input_text.configure(state="disabled")
         self.start_button.configure(state="normal")
         self.pronunciation_button.configure(state="normal")
         self.generate_story_button.configure(state="normal" if self.source_var.get() == "主題生成" else "disabled")
@@ -1442,7 +1530,9 @@ class MainWindow:
         manifest = self._history.get(job_id or "")
         if self._current_draft_job_id and self._current_draft_job_id != job_id and self._draft_dirty:
             old_job_id = self._current_draft_job_id
-            if not self._persist_draft(old_job_id, self.input_text.get("1.0", "end-1c")):
+            if not self._persist_draft(
+                old_job_id, self.input_text.get("1.0", "end-1c"), allow_discard_completed=True
+            ):
                 if self.history_tree.exists(old_job_id):
                     self.history_tree.selection_set(old_job_id)
                 return
@@ -1465,10 +1555,7 @@ class MainWindow:
             self.rate_var.set(f"{manifest.request.rate:.2f}")
             if manifest.story is not None:
                 self._current_draft_job_id = manifest.job_id
-                self._set_story_editor_text(
-                    self.runner.get_draft_text(manifest.job_id),
-                    editable=manifest.state is not JobState.COMPLETED,
-                )
+                self._set_story_editor_text(self.runner.get_draft_text(manifest.job_id))
                 self._draft_dirty = False
             else:
                 self._current_draft_job_id = None
@@ -1706,7 +1793,14 @@ class MainWindow:
             can_synthesize = bool(
                 self._current_draft_job_id
                 and manifest
-                and manifest.state is not JobState.COMPLETED
+                and manifest.story is not None
+                and manifest.state
+                in {
+                    JobState.DRAFT_READY,
+                    JobState.COMPLETED,
+                    JobState.FAILED,
+                    JobState.CANCELLED,
+                }
             )
             self.start_button.configure(
                 state="normal" if can_synthesize and not (self._worker and self._worker.is_alive()) else "disabled"
@@ -1715,7 +1809,14 @@ class MainWindow:
                 state="normal" if not (self._worker and self._worker.is_alive()) else "disabled"
             )
             self.save_draft_button.configure(
-                state="normal" if self._draft_dirty and can_synthesize else "disabled"
+                state=(
+                    "normal"
+                    if self._draft_dirty
+                    and can_synthesize
+                    and manifest is not None
+                    and manifest.state is not JobState.COMPLETED
+                    else "disabled"
+                )
             )
         else:
             if self.settings.tts.provider == "azure":
@@ -1784,7 +1885,11 @@ class MainWindow:
             self.cancel_button.configure(state="disabled")
             return
         if self._current_draft_job_id and self._draft_dirty:
-            if not self._persist_draft(self._current_draft_job_id, self.input_text.get("1.0", "end-1c")):
+            if not self._persist_draft(
+                self._current_draft_job_id,
+                self.input_text.get("1.0", "end-1c"),
+                allow_discard_completed=True,
+            ):
                 self.status_var.set("草稿儲存失敗，視窗保持開啟；請先複製文字或重試儲存。")
                 return
         self._destroy_root()

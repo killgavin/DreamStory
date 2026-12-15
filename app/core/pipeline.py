@@ -813,6 +813,99 @@ class JobStore:
                 pass
             raise
 
+    def root_job_id(self, job_id: str) -> str:
+        """Walk parent links to the original work a revision belongs to."""
+        seen: set[str] = set()
+        current = self.load(job_id)
+        while current.parent_job_id is not None and current.parent_job_id not in seen:
+            seen.add(current.job_id)
+            try:
+                current = self.load(current.parent_job_id)
+            except (OSError, ValueError):
+                break
+        return current.job_id
+
+    def create_resynthesis_revision_job(
+        self,
+        parent_job_id: str,
+        *,
+        story: StoryResult,
+        request: JobRequest,
+        pronunciation_overrides: tuple[PronunciationOverride, ...],
+    ) -> JobManifest:
+        """Create a child revision for re-synthesizing a completed story.
+
+        Core logic: the parent manifest and MP3 stay untouched; the child
+        carries the (possibly edited) story, the caller's voice/rate request
+        and re-bound pronunciation overrides, attached to the root work with
+        the next revision number shared with pronunciation revisions.
+        Key risk: never mutate or overwrite the completed parent, and never
+        carry text-derived artifacts (storyboard/review/candidates) across
+        an edit that invalidates them.
+        """
+        parent = self.load(parent_job_id)
+        if parent.state is not JobState.COMPLETED:
+            raise ValueError("only completed jobs can be re-synthesized as a revision")
+        if parent.story is None:
+            raise ValueError("parent job has no saved story")
+        root_id = self.root_job_id(parent_job_id)
+        revision_number = max(
+            (item.revision_number for item in self.list_revisions(root_id)), default=0
+        ) + 1
+        text = "".join(item.text for item in story.segments)
+        digest = sha256_text(text)
+        text_unchanged = digest == parent.source_text_sha256
+        child_id = str(uuid4())
+        directory = self.job_dir(child_id)
+        resource_check = check_resources(directory.parent, 0, reserve_bytes=self.reserve_bytes)
+        if not resource_check.sufficient:
+            raise InsufficientResources("insufficient disk space to create a revision job")
+        directory.mkdir(parents=True, exist_ok=False)
+        records = tuple(
+            SegmentRecord(index=item.index, text_hash=sha256_text(item.text))
+            for item in story.segments
+        )
+        child = JobManifest(
+            job_id=child_id,
+            state=JobState.CREATED,
+            request=request,
+            source_content_sha256=parent.source_content_sha256,
+            source_text_sha256=digest,
+            story=story,
+            segments=records,
+            parent_job_id=root_id,
+            revision_number=revision_number,
+            pronunciation_candidates=parent.pronunciation_candidates if text_unchanged else (),
+            pronunciation_overrides=pronunciation_overrides,
+            pronunciation_chunks=parent.pronunciation_chunks if text_unchanged else (),
+            research=parent.research,
+            storyboard=parent.storyboard if text_unchanged else None,
+            plan=parent.plan,
+            review_status=parent.review_status if text_unchanged else None,
+            review_reasons=parent.review_reasons if text_unchanged else (),
+        )
+        write_manifest(child, self.manifest_path(child_id))
+        self.record_story_identity(child_id, story.title, text)
+        return self.transition(child_id, JobState.SEGMENTING)
+
+    def update_request_voice_rate(
+        self, job_id: str, *, voice_id: str | None = None, rate: float | None = None
+    ) -> JobManifest:
+        """Apply the UI-selected voice/rate to a not-yet-completed job."""
+        manifest = self.load(job_id)
+        if manifest.state is JobState.COMPLETED:
+            raise ValueError("completed jobs keep their recorded voice and rate")
+        request = replace(
+            manifest.request,
+            voice_id=voice_id if voice_id is not None else manifest.request.voice_id,
+            rate=rate if rate is not None else manifest.request.rate,
+        )
+        if request == manifest.request:
+            return manifest
+        updated = replace(manifest, request=request, updated_at=utc_now())
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
     def segment_cache_key(self, job_id: str, index: int, *, voice_id: str, rate: float, pitch: float = 0.0,
                           provider: str = "mock", parameters: dict | None = None, version: str = "v1",
                           pronunciation_digest: str | None = None) -> str:
