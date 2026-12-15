@@ -1110,6 +1110,7 @@ class JobManifest:
     review_reasons: tuple[str, ...] = ()
     background_music_enabled: bool | None = None
     background_music_version: str | None = None
+    background_music_volume_db: float | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -1190,6 +1191,13 @@ class JobManifest:
         if any(not isinstance(item, str) or not item.strip() for item in reasons):
             raise ContractError("review reasons must be nonempty strings")
         object.__setattr__(self, "review_reasons", reasons)
+        if self.background_music_volume_db is not None:
+            volume_db = self.background_music_volume_db
+            if isinstance(volume_db, bool) or not isinstance(volume_db, (int, float)):
+                raise ContractError("background_music_volume_db must be a number when provided")
+            if not -24.0 <= float(volume_db) <= -6.0:
+                raise ContractError("background_music_volume_db must be between -24 and -6 dB")
+            object.__setattr__(self, "background_music_volume_db", float(volume_db))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1222,6 +1230,7 @@ class JobManifest:
             "review_reasons": list(self.review_reasons),
             "background_music_enabled": self.background_music_enabled,
             "background_music_version": self.background_music_version,
+            "background_music_volume_db": self.background_music_volume_db,
         }
 
     @classmethod
@@ -1269,6 +1278,7 @@ class JobManifest:
             review_reasons=tuple(value.get("review_reasons", ())),
             background_music_enabled=value.get("background_music_enabled"),
             background_music_version=value.get("background_music_version"),
+            background_music_volume_db=value.get("background_music_volume_db"),
         )
 
 

@@ -14,8 +14,8 @@ from app.audio.bgm import (
     alpha_tremolo_gain,
     synthesize_bgm_wav,
 )
-from app.audio.processor import BGM_LEVEL_DB, BGM_VOLUME
-from app.config.settings import AppSettings, AudioSettings
+from app.audio.processor import BGM_LEVEL_DB, BGM_VOLUME, bgm_volume_for_db
+from app.config.settings import AppSettings, AudioSettings, SettingsError
 from app.models import JobManifest
 
 
@@ -35,22 +35,48 @@ def test_bgm_synthesis_is_deterministic_and_valid_wav(tmp_path: Path) -> None:
 
 def test_background_music_setting_defaults_on_and_roundtrips() -> None:
     assert AudioSettings().background_music_enabled is True
+    assert AudioSettings().background_music_volume_db == -12.0
     settings = AppSettings.from_dict({"schema_version": 2, "audio": {"background_music_enabled": False}})
     assert settings.audio.background_music_enabled is False
+    assert settings.audio.background_music_volume_db == -12.0
     legacy = AppSettings.from_dict({"schema_version": 2, "audio": {}})
     assert legacy.audio.background_music_enabled is True
+    assert legacy.audio.background_music_volume_db == -12.0
+    custom = AppSettings.from_dict(
+        {"schema_version": 2, "audio": {"background_music_volume_db": -9}}
+    )
+    assert custom.audio.background_music_volume_db == -9.0
+    restored = AppSettings.from_dict(custom.to_dict())
+    assert restored.audio.background_music_volume_db == -9.0
+
+
+def test_background_music_volume_validation() -> None:
+    import pytest
+
+    for invalid in (-25, -5, "loud", True, None):
+        with pytest.raises(SettingsError):
+            AudioSettings(background_music_volume_db=invalid)  # type: ignore[arg-type]
+    assert AudioSettings(background_music_volume_db=-24).background_music_volume_db == -24.0
+    assert AudioSettings(background_music_volume_db=-6).background_music_volume_db == -6.0
 
 
 def test_manifest_background_music_fields_legacy_compat() -> None:
-    manifest = JobManifest(background_music_enabled=True, background_music_version=BGM_VERSION)
+    manifest = JobManifest(
+        background_music_enabled=True,
+        background_music_version=BGM_VERSION,
+        background_music_volume_db=-9,
+    )
     restored = JobManifest.from_dict(manifest.to_dict())
     assert restored.background_music_enabled is True
     assert restored.background_music_version == BGM_VERSION
+    assert restored.background_music_volume_db == -9.0
     legacy = manifest.to_dict()
     legacy.pop("background_music_enabled")
     legacy.pop("background_music_version")
+    legacy.pop("background_music_volume_db")
     restored_legacy = JobManifest.from_dict(legacy)
     assert restored_legacy.background_music_enabled is None
+    assert restored_legacy.background_music_volume_db is None
 
 
 def test_alpha_style_parameters_are_slow_and_shallow() -> None:
@@ -67,8 +93,20 @@ def test_alpha_style_parameters_are_slow_and_shallow() -> None:
     assert abs(alpha_tremolo_gain(0.013) - alpha_tremolo_gain(0.013 + period)) < 1e-9
 
 
-def test_bgm_mix_level_is_about_minus_15_db() -> None:
+def test_bgm_mix_level_defaults_to_minus_12_db() -> None:
     import math
 
-    assert BGM_LEVEL_DB == -15
+    assert BGM_LEVEL_DB == -12.0
     assert abs(20 * math.log10(BGM_VOLUME) - BGM_LEVEL_DB) < 0.1
+    for level_db in (-24.0, -18.0, -15.0, -12.0, -9.0, -6.0):
+        assert abs(20 * math.log10(bgm_volume_for_db(level_db)) - level_db) < 1e-9
+    # Louder setting means a larger linear factor.
+    assert bgm_volume_for_db(-6) > bgm_volume_for_db(-12) > bgm_volume_for_db(-24)
+
+
+def test_bgm_volume_for_db_rejects_out_of_range() -> None:
+    import pytest
+
+    for invalid in (-25, -5, "loud", True, None):
+        with pytest.raises(ValueError):
+            bgm_volume_for_db(invalid)  # type: ignore[arg-type]

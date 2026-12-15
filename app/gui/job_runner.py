@@ -1283,6 +1283,7 @@ class JobRunner:
             output_dir = self.paths.output_dir(self.settings.output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)
             bgm_enabled = self.settings.audio.background_music_enabled
+            bgm_volume_db = self.settings.audio.background_music_volume_db
             revision_suffix = f"-r{manifest.revision_number}" if manifest.parent_job_id else ""
             output_path = output_dir / (
                 f"{_safe_stem(title)}-{job_id[:8]}{revision_suffix}"
@@ -1297,6 +1298,7 @@ class JobRunner:
                     duration_tolerance=0.15,
                     background_music=bgm_enabled,
                     background_music_seed=job_id,
+                    background_music_volume_db=bgm_volume_db,
                 )
             except TypeError:
                 # Injected legacy processors without BGM kwargs.
@@ -1318,6 +1320,7 @@ class JobRunner:
                 duration_sec=audio_output.duration_sec,
                 background_music_enabled=bgm_enabled,
                 background_music_version=BGM_VERSION if bgm_enabled else None,
+                background_music_volume_db=bgm_volume_db if bgm_enabled else None,
                 updated_at=utc_now(),
             )
             write_manifest(updated, self.jobs.manifest_path(job_id))

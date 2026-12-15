@@ -20,6 +20,12 @@ class SettingsError(ValueError):
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+#: Background-music bed level under narration, in dB. The default moved from
+#: -15 dB to -12 dB after listening feedback that the bed was still too quiet.
+BACKGROUND_MUSIC_VOLUME_DB_MIN = -24.0
+BACKGROUND_MUSIC_VOLUME_DB_MAX = -6.0
+BACKGROUND_MUSIC_VOLUME_DB_DEFAULT = -12.0
+
 
 def validate_environment_variable_name(name: str) -> str:
     """Return a safe environment variable name without interpolating it into a shell."""
@@ -138,6 +144,7 @@ class AudioSettings:
     fade_out_sec: float = 4.0
     long_silence_warning_sec: float = 8.0
     background_music_enabled: bool = True
+    background_music_volume_db: float = BACKGROUND_MUSIC_VOLUME_DB_DEFAULT
 
     def __post_init__(self) -> None:
         if self.bitrate_kbps != 128 or self.sample_rate_hz != 44100 or self.channels != 1:
@@ -146,6 +153,15 @@ class AudioSettings:
             raise SettingsError("audio timing settings must be positive")
         if not isinstance(self.background_music_enabled, bool):
             raise SettingsError("background_music_enabled must be a boolean")
+        volume_db = self.background_music_volume_db
+        if isinstance(volume_db, bool) or not isinstance(volume_db, (int, float)):
+            raise SettingsError("background_music_volume_db must be a number")
+        if not BACKGROUND_MUSIC_VOLUME_DB_MIN <= float(volume_db) <= BACKGROUND_MUSIC_VOLUME_DB_MAX:
+            raise SettingsError(
+                "background_music_volume_db must be between "
+                f"{BACKGROUND_MUSIC_VOLUME_DB_MIN:g} and {BACKGROUND_MUSIC_VOLUME_DB_MAX:g} dB"
+            )
+        object.__setattr__(self, "background_music_volume_db", float(volume_db))
 
 
 @dataclass(frozen=True)

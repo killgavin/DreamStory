@@ -23,10 +23,27 @@ BITRATE = "128k"
 TARGET_LUFS = -19
 MAX_TRUE_PEAK_DBTP = -2
 FADE_SECONDS = 4.0
-#: Music bed level under narration: about -15 dB (raised ~3 dB from -18 dB
-#: after listening feedback that the bed was slightly too quiet).
-BGM_VOLUME = 0.178
-BGM_LEVEL_DB = -15
+#: Default music bed level under narration: -12 dB (raised from -18 dB, then
+#: -15 dB, after listening feedback that the bed was still too quiet). The
+#: level is user-configurable in settings between -24 and -6 dB; see
+#: ``background_music_volume_db`` in ``app.config.settings``.
+BGM_LEVEL_DB = -12.0
+BGM_VOLUME_DB_MIN = -24.0
+BGM_VOLUME_DB_MAX = -6.0
+
+
+def bgm_volume_for_db(level_db: float) -> float:
+    """Convert a music-bed level in dB to a linear FFmpeg ``volume`` factor."""
+    if isinstance(level_db, bool) or not isinstance(level_db, (int, float)):
+        raise ValueError("background music volume must be a number of dB")
+    if not BGM_VOLUME_DB_MIN <= float(level_db) <= BGM_VOLUME_DB_MAX:
+        raise ValueError(
+            f"background music volume must be between {BGM_VOLUME_DB_MIN:g} and {BGM_VOLUME_DB_MAX:g} dB"
+        )
+    return 10 ** (float(level_db) / 20.0)
+
+
+BGM_VOLUME = bgm_volume_for_db(BGM_LEVEL_DB)
 LONG_SILENCE_SECONDS = 8.0
 MERGE_BATCH_SIZE = 100
 
@@ -88,6 +105,7 @@ class AudioProcessor:
         duration_tolerance: float = 0.15,
         background_music: bool = False,
         background_music_seed: str = "",
+        background_music_volume_db: float = BGM_LEVEL_DB,
     ) -> AudioOutput:
         """Merge WAV segments and atomically replace output only after validation.
 
@@ -120,6 +138,8 @@ class AudioProcessor:
         target.parent.mkdir(parents=True, exist_ok=True)
         if (expected_duration_sec is not None and expected_duration_sec <= 0) or duration_tolerance < 0:
             raise ValueError("expected duration must be positive and tolerance non-negative")
+        if background_music:
+            bgm_volume_for_db(background_music_volume_db)  # validate before mixing
 
         with tempfile.TemporaryDirectory(prefix=".dreamstory-audio-", dir=target.parent) as temp_name:
             work_dir = Path(temp_name)
@@ -132,7 +152,10 @@ class AudioProcessor:
                         bgm_wav = synthesize_bgm_wav(
                             work_dir / "bgm.wav", sum(durations), seed=background_music_seed
                         )
-                        duration = self._encode_mp3_with_bgm(merged_wav, bgm_wav, staged_mp3, durations)
+                        duration = self._encode_mp3_with_bgm(
+                            merged_wav, bgm_wav, staged_mp3, durations,
+                            volume_db=background_music_volume_db,
+                        )
                     except Exception:
                         # Music must never break narration output.
                         bgm_warnings = ("背景音樂產生失敗，已輸出無音樂版本。",)
@@ -202,9 +225,10 @@ class AudioProcessor:
         return total_duration
 
     def _encode_mp3_with_bgm(
-        self, wav_path: Path, bgm_path: Path, mp3_path: Path, durations: Sequence[float]
+        self, wav_path: Path, bgm_path: Path, mp3_path: Path, durations: Sequence[float],
+        *, volume_db: float = BGM_LEVEL_DB,
     ) -> float:
-        """Mix the local music bed ~15 dB under narration, then loudnorm.
+        """Mix the local music bed under narration at ``volume_db``, then loudnorm.
 
         Core logic: music fades in/out and is attenuated before ``amix``
         (normalize=0 keeps narration level), then the shared loudnorm/fade
@@ -214,7 +238,7 @@ class AudioProcessor:
         fade_duration = min(FADE_SECONDS, total_duration)
         fade_start = max(0.0, total_duration - fade_duration)
         graph = (
-            f"[1:a]volume={BGM_VOLUME},afade=t=in:st=0:d=3,"
+            f"[1:a]volume={bgm_volume_for_db(volume_db):.6f},afade=t=in:st=0:d=3,"
             f"afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}[bgm];"
             f"[0:a][bgm]amix=inputs=2:duration=first:normalize=0,"
             f"loudnorm=I={TARGET_LUFS}:TP={MAX_TRUE_PEAK_DBTP}:LRA=11,"

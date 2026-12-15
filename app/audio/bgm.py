@@ -9,8 +9,9 @@ bed carries a very shallow ~10 Hz amplitude modulation as a slow alpha
 rhythm. This is a musical style description only; no therapeutic or
 sleep-aid effect is claimed. Output stays mono to match the existing
 narration spec, so no headphone-only binaural beats are used. A short loop
-is rendered once and tiled; fades and the -15 dB bed level are applied
-later by FFmpeg in ``app.audio.processor``.
+is rendered once and tiled; fades and the configured bed level (default
+-12 dB, adjustable -24 to -6 dB in settings) are applied later by FFmpeg
+in ``app.audio.processor``.
 
 Key risk: this is an ambient bed, not a rich score. Notes stay sparse,
 low and soft, and the modulation depth stays shallow, so narration always

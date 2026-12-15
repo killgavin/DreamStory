@@ -51,6 +51,8 @@ def make_dialog(tmp_path):
     dialog.candidate_voice_list = FakeList(("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"))
     dialog.duration_options = FakeVar("10 | 15 | 20")
     dialog.output_dir = FakeVar(str(tmp_path / "output"))
+    dialog.background_music = FakeVar(True)
+    dialog.background_music_volume = FakeVar(-9.0)
     dialog.status = FakeVar()
     dialog.on_saved = lambda value: None
     return dialog
@@ -73,6 +75,8 @@ def test_save_nonsecret_settings_without_persisting_key_fields(tmp_path):
     assert persisted.tts.api_key_env_var == "CUSTOM_AZURE_KEY"
     assert persisted.tts.voice_candidates == ("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural")
     assert persisted.story.duration_options_min == (10, 15, 20)
+    assert persisted.audio.background_music_enabled is True
+    assert persisted.audio.background_music_volume_db == -9.0
     payload = dialog.paths.settings_file.read_text(encoding="utf-8")
     assert "mock_mode" not in payload
     assert "never-persist-this-sentinel" not in payload

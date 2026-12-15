@@ -22,9 +22,9 @@
 ## 3. 本機背景音樂（可開關）
 
 - `app/audio/bgm.py`：Python 標準函式庫確定性合成 alpha 風格輕音樂循環：緩慢和弦 pad（每 6 秒一和弦、約 40 BPM 感覺、慢起音慢釋放、無明顯節拍）＋每小節 1–2 個輕柔低音域旋律音，全床帶約 10 Hz、深度 0.06（約 ±0.5 dB）的極淺振幅調變作為 alpha 律動；僅為音樂風格描述，不宣稱醫療或助眠療效。維持 mono，不做需耳機的雙耳節拍（binaural），避免破壞現有 mono 規格，種子為 job id，同故事同音樂；無網路、無費用、無新元件。
-- `AudioProcessor` 以 FFmpeg 混音：音樂約 -15 dB 墊在旁白下方、淡入淡出，再走既有 loudnorm（-19 LUFS、TP -2）與 mono 44.1 kHz 128 kbps；音樂失敗時自動退回無音樂輸出並附警告，不破壞原輸出。
-- 設定 `audio.background_music_enabled` 預設開，設定頁「故事輸出設定」可勾選；舊設定檔無此欄位時預設開。
-- manifest 新增可選欄位 `background_music_enabled`／`background_music_version`，舊 manifest 可載入；開啟時輸出檔名加 `-bgm` 後綴區分輸出身分。
+- `AudioProcessor` 以 FFmpeg 混音：音樂依設定音量（預設 -12 dB，可調 -24～-6 dB）墊在旁白下方、淡入淡出，再走既有 loudnorm（-19 LUFS、TP -2）與 mono 44.1 kHz 128 kbps；音樂失敗時自動退回無音樂輸出並附警告，不破壞原輸出。
+- 設定 `audio.background_music_enabled` 預設開，`audio.background_music_volume_db` 預設 -12 dB（Gavin 試聽覺得 -15 dB 仍太小而提高一階），可調範圍 -24～-6 dB，超出範圍或非數值在設定驗證時擋下。設定頁（主畫面右下「設定…」）「故事輸出設定」區有勾選框與其下方的音量滑桿（整數 dB、顯示「-12 dB（旁白下方，數字越大背景音越明顯）」），關閉背景音樂時滑桿停用。舊設定檔無此欄位時預設開、-12 dB。改音量後重按「產生語音」走既有 revision 新版本（-rN）不覆寫舊檔，TTS 快取不受影響、只重新混音。
+- manifest 新增可選欄位 `background_music_enabled`／`background_music_version`／`background_music_volume_db`（記錄實際混音音量，關閉時為 null），舊 manifest 可載入；開啟時輸出檔名加 `-bgm` 後綴區分輸出身分。
 
 ## 4. 驗收
 

@@ -6,12 +6,14 @@ import os
 import queue
 import threading
 from dataclasses import replace
-from tkinter import BooleanVar, Canvas, Listbox, StringVar, filedialog, messagebox, ttk, Toplevel
+from tkinter import BooleanVar, Canvas, DoubleVar, Listbox, StringVar, filedialog, messagebox, ttk, Toplevel
 from urllib.parse import urlsplit
 
 from app.config.azure_regions import AZURE_REGION_CHOICES, region_display, region_slug
 from app.config.paths import DreamStoryPaths
 from app.config.settings import (
+    BACKGROUND_MUSIC_VOLUME_DB_MAX,
+    BACKGROUND_MUSIC_VOLUME_DB_MIN,
     AppSettings,
     SettingsError,
     load_settings,
@@ -111,6 +113,9 @@ class SettingsDialog:
         # Show the effective default when the JSON setting remains empty.
         self.output_dir = StringVar(value=settings.output_dir or str(paths.default_output_dir))
         self.background_music = BooleanVar(value=settings.audio.background_music_enabled)
+        self.background_music_volume = DoubleVar(value=settings.audio.background_music_volume_db)
+        self.background_music_volume_label = StringVar()
+        self._refresh_background_music_volume_label()
         self.status = StringVar(value="API Key 只保存在 Windows 使用者環境變數；一般設定儲存不會儲存 Key。")
         self.model_options: tuple[str, ...] = ()
         self.llm_key_env_name.trace_add("write", lambda *_: self._refresh_environment_key("llm"))
@@ -284,8 +289,26 @@ class SettingsDialog:
         ttk.Entry(output, textvariable=self.output_dir).grid(row=0, column=0, sticky="ew")
         ttk.Button(output, text="瀏覽…", command=self._choose_output).grid(row=0, column=1, padx=(6, 0))
         ttk.Checkbutton(
-            story, text="背景音樂（本機產生，混在旁白下方）", variable=self.background_music
+            story, text="背景音樂（本機產生，混在旁白下方）", variable=self.background_music,
+            command=self._refresh_background_music_volume_state,
         ).grid(row=2, column=1, sticky="w", pady=3)
+        ttk.Label(story, text="背景音量").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        volume_row = ttk.Frame(story)
+        volume_row.grid(row=3, column=1, sticky="ew", pady=3)
+        volume_row.columnconfigure(0, weight=1)
+        self.background_music_volume_scale = ttk.Scale(
+            volume_row,
+            from_=BACKGROUND_MUSIC_VOLUME_DB_MIN,
+            to=BACKGROUND_MUSIC_VOLUME_DB_MAX,
+            orient="horizontal",
+            variable=self.background_music_volume,
+            command=self._on_background_music_volume_changed,
+        )
+        self.background_music_volume_scale.grid(row=0, column=0, sticky="ew")
+        ttk.Label(volume_row, textvariable=self.background_music_volume_label).grid(
+            row=0, column=1, sticky="w", padx=(8, 0)
+        )
+        self._refresh_background_music_volume_state()
 
         add_scroll_binding(scroll_frame)
 
@@ -557,6 +580,22 @@ class SettingsDialog:
             MOCK_PROVIDER_NOTICE if self.azure_provider.get() == "mock" else AZURE_PROVIDER_NOTICE
         )
 
+    def _refresh_background_music_volume_label(self) -> None:
+        volume_db = round(float(self.background_music_volume.get()))
+        self.background_music_volume_label.set(
+            f"{volume_db} dB（旁白下方，數字越大背景音越明顯）"
+        )
+
+    def _on_background_music_volume_changed(self, _value=None) -> None:
+        # Snap the slider to whole dB steps so the saved value is predictable.
+        self.background_music_volume.set(round(float(self.background_music_volume.get())))
+        self._refresh_background_music_volume_label()
+
+    def _refresh_background_music_volume_state(self) -> None:
+        scale = getattr(self, "background_music_volume_scale", None)
+        if scale is not None:
+            scale.configure(state="normal" if self.background_music.get() else "disabled")
+
     def _save(self) -> None:
         try:
             durations = parse_duration_options(self.duration_options.get())
@@ -596,6 +635,11 @@ class SettingsDialog:
                 audio=replace(
                     self.settings.audio,
                     background_music_enabled=bool(getattr(self, "background_music", None).get()) if getattr(self, "background_music", None) is not None else self.settings.audio.background_music_enabled,
+                    background_music_volume_db=(
+                        float(round(float(self.background_music_volume.get())))
+                        if getattr(self, "background_music_volume", None) is not None
+                        else self.settings.audio.background_music_volume_db
+                    ),
                 ),
                 story=replace(
                     self.settings.story,
