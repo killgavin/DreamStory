@@ -159,13 +159,17 @@ def test_standard_idiom_plan_strips_bedtime_and_derives_handling() -> None:
     assert unverified.idiom_handling == "unverified_fictional_fallback"
     assert any("不是成語由來" in note for note in unverified.must_not_do)
 
+    # Idiom bedtime is direct metaphor: research is ignored, bridge fields
+    # are stripped and topic_type is forced, even if the planner filled them.
     verified = parse_story_plan(
         payload,
         story_kind=StoryKind.IDIOM,
         narrative_style=NarrativeStyle.BEDTIME,
         research=verified_research(),
     )
-    assert verified.idiom_handling == "verified_core_bridge"
+    assert verified.idiom_handling == "bedtime_metaphor"
+    assert verified.topic_type is TopicType.IDIOM_METAPHOR
+    assert verified.bridge_note == "" and verified.modern_usage_example == ""
     assert verified.bedtime_template is BedtimeTemplate.SMALL_PROBLEM
 
     with pytest.raises(StoryPlanError):
@@ -215,7 +219,9 @@ def test_structure_review_parse_and_call_counts() -> None:
         parse_structure_review('{"status":"UNVERIFIED","reasons":[]}')
     assert max_remote_llm_calls(StoryKind.ORIGINAL) == 7
     assert max_remote_llm_calls(StoryKind.IDIOM) == 8
+    assert max_remote_llm_calls(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == 7
     assert "成語查證 1 次" in remote_call_breakdown(StoryKind.IDIOM)
+    assert "查證" not in remote_call_breakdown(StoryKind.IDIOM, NarrativeStyle.BEDTIME)
 
 
 def test_manifest_plan_roundtrip_and_legacy_compat() -> None:
@@ -285,8 +291,9 @@ def test_writing_prompts_include_plan_and_revision_notes() -> None:
             plan=idiom_plan,
         )
     )
-    assert "寓意橋接" in idiom_prompt
-    assert "現代用法例子" in idiom_prompt
+    assert "直接寓意" in idiom_prompt
+    assert "【研究資料" not in idiom_prompt
+    assert "寓意橋接：" not in idiom_prompt
     for name in ("story_plan_v1.txt", "story_writing_v1.txt", "story_structure_review_v1.txt"):
         assert load_prompt(name)
 
@@ -361,7 +368,7 @@ def test_revision_loop_is_bounded_at_two_rounds(tmp_path: Path) -> None:
     assert manifest.story is not None  # Draft is kept for manual judgement.
 
 
-def test_unverified_idiom_stays_unverified_without_revision_loop(tmp_path: Path) -> None:
+def test_idiom_bedtime_skips_research_and_can_pass(tmp_path: Path) -> None:
     fake = FakeLLMAdapter()
     runner = make_runner(tmp_path, fake)
     outcome = runner.generate_draft(
@@ -373,7 +380,28 @@ def test_unverified_idiom_stays_unverified_without_revision_loop(tmp_path: Path)
     )
     manifest = runner.jobs.load(outcome.job_id)
     assert manifest.plan is not None
-    assert manifest.plan.idiom_handling == "unverified_fictional_fallback"
-    assert manifest.review_status is ReviewStatus.UNVERIFIED
+    assert manifest.plan.idiom_handling == "bedtime_metaphor"
+    assert manifest.research is None
+    assert fake.research_calls == []
+    assert manifest.review_status is ReviewStatus.PASS
     assert len(fake.calls) == 1
     assert len(fake.structure_review_calls) == 1
+
+
+def test_local_text_checks_flag_de_density_but_not_normal_text() -> None:
+    filler = "溫暖的燈光照著小小的房間，慢慢的風吹著輕輕的窗簾，孩子的眼睛亮亮的。" * 12
+    story = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, filler, StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    reasons = local_text_reasons(story)
+    assert any("密度過高" in reason for reason in reasons)
+    assert any("單句「的」過多" in reason for reason in reasons)
+
+    normal = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, "小安走進中庭，看見長椅下有一個布包。她撿起來，走到管理室交給阿姨。" * 6, StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    assert not any("的" in reason for reason in local_text_reasons(normal))

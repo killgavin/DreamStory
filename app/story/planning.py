@@ -39,7 +39,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v1"
+GENERATION_FLOW_VERSION = "plan-review-v2"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -109,20 +109,32 @@ def mode_key(story_kind: StoryKind | str, narrative_style: NarrativeStyle | str)
     return "original-bedtime" if style is NarrativeStyle.BEDTIME else "original-standard"
 
 
-def max_remote_llm_calls(story_kind: StoryKind | str) -> int:
+def is_idiom_bedtime(story_kind: StoryKind | str, narrative_style: NarrativeStyle | str) -> bool:
+    """Idiom bedtime is direct-metaphor fiction and never researches origins."""
+    return StoryKind(story_kind) is StoryKind.IDIOM and NarrativeStyle(narrative_style) is NarrativeStyle.BEDTIME
+
+
+def max_remote_llm_calls(
+    story_kind: StoryKind | str,
+    narrative_style: NarrativeStyle | str = NarrativeStyle.STANDARD,
+) -> int:
     """Worst-case logical LLM calls for one generate operation.
 
-    Original: plan 1 + writing up to 3 (initial + 2 revisions) + structure
-    review up to 3 = 7. Idiom adds one research call = 8. Cache hits and
-    early passes use fewer; transient-error HTTP retries are separate and
-    already bounded by the adapter contract.
+    Plan 1 + writing up to 3 + structure review up to 3 = 7. Only standard
+    idiom adds one research call = 8; idiom bedtime is direct metaphor and
+    does not research, so it stays at 7 like original.
     """
-    return 8 if StoryKind(story_kind) is StoryKind.IDIOM else 7
+    if StoryKind(story_kind) is StoryKind.IDIOM and not is_idiom_bedtime(story_kind, narrative_style):
+        return 8
+    return 7
 
 
-def remote_call_breakdown(story_kind: StoryKind | str) -> str:
+def remote_call_breakdown(
+    story_kind: StoryKind | str,
+    narrative_style: NarrativeStyle | str = NarrativeStyle.STANDARD,
+) -> str:
     """Human-readable worst-case call breakdown for the confirmation dialog."""
-    if StoryKind(story_kind) is StoryKind.IDIOM:
+    if StoryKind(story_kind) is StoryKind.IDIOM and not is_idiom_bedtime(story_kind, narrative_style):
         return "成語查證 1 次、故事規劃 1 次、寫作最多 3 次、架構審查最多 3 次"
     return "故事規劃 1 次、寫作最多 3 次、架構審查最多 3 次"
 
@@ -156,7 +168,13 @@ def planning_user_prompt(
         f"目標時長：{duration_min} 分鐘",
         "語言：zh-TW",
     ]
-    if kind is StoryKind.IDIOM:
+    if is_idiom_bedtime(kind, style):
+        lines.append(
+            "成語睡前走直接寓意：topic_type 固定 idiom_metaphor，不查證、不講出處、不編典故；"
+            "開頭輕輕標明是編的故事，寓意由情節演出，結尾只用一句話自然帶出成語正確用法，"
+            "不要寓意橋接段、現代例子段或長篇免責說明。bridge_note 與 modern_usage_example 填空字串。"
+        )
+    elif kind is StoryKind.IDIOM:
         lines.append(_research_evidence_block(research))
         if research is None or research.verification_status is ResearchVerificationStatus.UNVERIFIED:
             lines.append(
@@ -175,8 +193,8 @@ def planning_user_prompt(
             "resolution_position 填 null，bedtime_adaptation、small_problem、"
             "refrain、landing_image、sensory_dimming 填空字串。"
         )
-    if kind is StoryKind.IDIOM:
-        lines.append("成語模式必須填 bridge_note（寓意橋接）與 modern_usage_example（現代用法例子）。")
+    if kind is StoryKind.IDIOM and not is_idiom_bedtime(kind, style):
+        lines.append("成語一般模式必須填 bridge_note（寓意橋接）與 modern_usage_example（現代用法例子）。")
     lines.append(
         "只輸出 JSON 物件，欄位：topic_type、interpretation、must_preserve、"
         "must_not_do、bedtime_adaptation、bedtime_template、small_problem、"
@@ -260,7 +278,13 @@ def parse_story_plan(
         )
 
     idiom_handling = ""
-    if kind is StoryKind.IDIOM:
+    if is_idiom_bedtime(kind, style):
+        values["topic_type"] = TopicType.IDIOM_METAPHOR
+        values["bridge_note"] = ""
+        values["modern_usage_example"] = ""
+        idiom_handling = "bedtime_metaphor"
+        _append_guardrail(values, *_GUARDRAILS[TopicType.IDIOM_METAPHOR])
+    elif kind is StoryKind.IDIOM:
         if not str(values["bridge_note"]).strip() or not str(values["modern_usage_example"]).strip():
             raise StoryPlanError(
                 "STORY_PLAN_INVALID: 成語規劃必須包含 bridge_note 與 modern_usage_example"
@@ -324,6 +348,8 @@ def plan_prompt_block(plan: StoryPlan) -> str:
         lines.append(f"成語處理方式（程式判定）：{plan.idiom_handling}")
         if plan.idiom_handling == "unverified_fictional_fallback":
             lines.append("研究未查證：故事須明說是編的故事、不是成語由來。")
+        if plan.idiom_handling == "bedtime_metaphor":
+            lines.append("成語睡前直接寓意：開頭輕輕標明是編的故事，不講出處；結尾一句話自然帶出成語正確用法，不要橋接段或長篇免責。")
     return "\n".join(lines)
 
 
@@ -341,7 +367,7 @@ def structure_review_user_prompt(
         f"【模式】{mode_key(kind, narrative_style)}",
         plan_prompt_block(plan),
     ]
-    if kind is StoryKind.IDIOM:
+    if kind is StoryKind.IDIOM and not is_idiom_bedtime(kind, narrative_style):
         lines.append(_research_evidence_block(research))
     lines.append("\n【故事草稿】")
     lines.append(f"標題：{story.title}")
@@ -384,6 +410,28 @@ def local_text_reasons(story: StoryResult, *, refrain: str = "") -> tuple[str, .
     for key, count in counts.items():
         if count > 1:
             reasons.append(f"句子重複出現 {count} 次：「{key[:24]}…」，請改寫或刪除重複內容（refrain 除外）。")
+    # Filler check calibrated on a real draft: 93 的 in 2027 chars
+    # (4.59/100) with 30 reduplicated-adjective+的. Normal narration sits
+    # well under 3/100, so >3.0/100 or a sentence with >=3 的 is a revision
+    # reason. Refrain sentences are exempt; length must be kept, not cut.
+    full_text = "".join(segment.text for segment in story.segments)
+    de_count = full_text.count("的")
+    if len(full_text) >= 300 and de_count / len(full_text) * 100 > 3.0:
+        reasons.append(
+            f"「的」密度過高（每百字 {de_count / len(full_text) * 100:.1f} 個，超過 3.0 個）："
+            "請減少「的」串連的修飾語與疊字形容詞（如慢慢的、暖暖的），改用動詞與具體動作；"
+            "保持故事長度，不要刪減內容。"
+        )
+    de_sentences = [
+        sentence for sentence in sentences
+        if sentence.count("的") >= 3 and _normalize_sentence(sentence) != refrain_key
+        and not (refrain_key and refrain_key in _normalize_sentence(sentence))
+    ]
+    for sentence in de_sentences[:3]:
+        reasons.append(
+            f"單句「的」過多（{sentence.count('的')} 個）：「{sentence.strip()[:24]}…」，"
+            "請拆開修飾語、改用動詞敘述，保持原意與長度。"
+        )
     for sentence in sentences:
         if len(sentence.strip()) > MAX_SENTENCE_CHARS:
             reasons.append(

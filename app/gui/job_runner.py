@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 from uuid import uuid4
 
+from app.audio.bgm import BGM_VERSION
 from app.audio.processor import AudioProcessor
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
@@ -133,6 +134,14 @@ def _deserialize_story(payload: bytes) -> StoryResult:
 def _safe_stem(value: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .")
     return (cleaned[:48].strip(" .") or "DreamStory")
+
+
+def _idiom_bedtime(manifest: JobManifest) -> bool:
+    """Idiom bedtime is direct-metaphor fiction: no research anywhere."""
+    return (
+        manifest.request.story_kind is StoryKind.IDIOM
+        and manifest.request.effective_narrative_style is NarrativeStyle.BEDTIME
+    )
 
 
 class JobRunner:
@@ -702,7 +711,10 @@ class JobRunner:
                         LLMErrorCode.COST_POLICY_BLOCKED,
                         "remote generation requires explicit per-call authorization and verified NT$0 cost",
                     )
-            if manifest.request.story_kind is StoryKind.IDIOM:
+            if (
+                manifest.request.story_kind is StoryKind.IDIOM
+                and manifest.request.effective_narrative_style is not NarrativeStyle.BEDTIME
+            ):
                 manifest = self._research_idiom_job(
                     job_id,
                     manifest,
@@ -781,7 +793,7 @@ class JobRunner:
                 duration_min=manifest.request.duration_min,
                 story_kind=manifest.request.story_kind,
                 narrative_style=manifest.request.effective_narrative_style,
-                research=manifest.research,
+                research=None if _idiom_bedtime(manifest) else manifest.research,
             ),
             authorization=authorization,
             cancel_event=cancel_event,
@@ -792,7 +804,7 @@ class JobRunner:
             raw,
             story_kind=manifest.request.story_kind,
             narrative_style=manifest.request.effective_narrative_style,
-            research=manifest.research,
+            research=None if _idiom_bedtime(manifest) else manifest.research,
         )
         return self.jobs.save_plan(job_id, plan)
 
@@ -882,7 +894,7 @@ class JobRunner:
         unverified_notes: tuple[str, ...] = ()
         if manifest.request.story_kind is StoryKind.IDIOM:
             validator = IdiomStoryValidator(manifest.request.effective_narrative_style)
-            base_status, base_reasons = validator.review(story, manifest.research)
+            base_status, base_reasons = validator.review(story, None if _idiom_bedtime(manifest) else manifest.research)
             if base_status is ReviewStatus.NEEDS_REVISION:
                 revision_reasons.extend(base_reasons)
             elif base_status is ReviewStatus.UNVERIFIED:
@@ -902,7 +914,7 @@ class JobRunner:
                     plan=plan,
                     story_kind=manifest.request.story_kind,
                     narrative_style=manifest.request.effective_narrative_style,
-                    research=manifest.research,
+                    research=None if _idiom_bedtime(manifest) else manifest.research,
                 ),
                 authorization=authorization,
                 cancel_event=cancel_event,
@@ -1201,14 +1213,26 @@ class JobRunner:
                 raise JobCancelled("cancel requested before audio processing")
             output_dir = self.paths.output_dir(self.settings.output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = output_dir / f"{_safe_stem(title)}-{job_id[:8]}.mp3"
+            bgm_enabled = self.settings.audio.background_music_enabled
+            output_path = output_dir / f"{_safe_stem(title)}-{job_id[:8]}{'-bgm' if bgm_enabled else ''}.mp3"
             emit({"job_id": job_id, "state": JobState.POSTPROCESSING.value, "message": "合併並驗證 MP3"})
-            audio_output = self.audio.process_segments(
-                staged_segments,
-                output_path,
-                expected_duration_sec=expected_duration,
-                duration_tolerance=0.15,
-            )
+            try:
+                audio_output = self.audio.process_segments(
+                    staged_segments,
+                    output_path,
+                    expected_duration_sec=expected_duration,
+                    duration_tolerance=0.15,
+                    background_music=bgm_enabled,
+                    background_music_seed=job_id,
+                )
+            except TypeError:
+                # Injected legacy processors without BGM kwargs.
+                audio_output = self.audio.process_segments(
+                    staged_segments,
+                    output_path,
+                    expected_duration_sec=expected_duration,
+                    duration_tolerance=0.15,
+                )
             manifest = self.jobs.load(job_id)
             if manifest.state is JobState.POSTPROCESSING:
                 self.jobs.transition(job_id, JobState.VERIFYING)
@@ -1219,6 +1243,8 @@ class JobRunner:
                 manifest,
                 output_path=str(Path(audio_output.path).resolve()),
                 duration_sec=audio_output.duration_sec,
+                background_music_enabled=bgm_enabled,
+                background_music_version=BGM_VERSION if bgm_enabled else None,
                 updated_at=utc_now(),
             )
             write_manifest(updated, self.jobs.manifest_path(job_id))
@@ -1279,7 +1305,7 @@ class JobRunner:
             model_version=f"{self.settings.llm.provider}:{self.settings.llm.model}",
             processor_version=processor_version,
             research_digest=(
-                canonical_hash(manifest.research.to_dict()) if is_idiom and manifest.research else None
+                canonical_hash(manifest.research.to_dict()) if is_idiom and manifest.research and not _idiom_bedtime(manifest) else None
             ),
             generation_flow_version=(
                 GENERATION_FLOW_VERSION
@@ -1303,7 +1329,7 @@ class JobRunner:
                     rate=manifest.request.rate,
                     story_kind=manifest.request.story_kind,
                     narrative_style=manifest.request.narrative_style,
-                    research=manifest.research if is_idiom else None,
+                    research=manifest.research if is_idiom and not _idiom_bedtime(manifest) else None,
                     revision_notes=revision_notes,
                     plan=plan,
                 )

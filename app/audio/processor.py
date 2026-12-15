@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from app.audio.bgm import BGM_VERSION, synthesize_bgm_wav
 from app.models import safe_error_detail
 from app.tts.errors import TTSValidationError
 from app.tts.providers import _validate_wav
@@ -22,6 +23,10 @@ BITRATE = "128k"
 TARGET_LUFS = -19
 MAX_TRUE_PEAK_DBTP = -2
 FADE_SECONDS = 4.0
+#: Music bed level under narration: about -15 dB (raised ~3 dB from -18 dB
+#: after listening feedback that the bed was slightly too quiet).
+BGM_VOLUME = 0.178
+BGM_LEVEL_DB = -15
 LONG_SILENCE_SECONDS = 8.0
 MERGE_BATCH_SIZE = 100
 
@@ -81,6 +86,8 @@ class AudioProcessor:
         output_path: str | Path,
         expected_duration_sec: float | None = None,
         duration_tolerance: float = 0.15,
+        background_music: bool = False,
+        background_music_seed: str = "",
     ) -> AudioOutput:
         """Merge WAV segments and atomically replace output only after validation.
 
@@ -119,11 +126,23 @@ class AudioProcessor:
             try:
                 merged_wav = self._merge_in_batches(inputs, durations, work_dir)
                 staged_mp3 = work_dir / "verified-output.mp3"
-                duration = self._encode_mp3(merged_wav, staged_mp3, durations)
+                bgm_warnings: tuple[str, ...] = ()
+                if background_music:
+                    try:
+                        bgm_wav = synthesize_bgm_wav(
+                            work_dir / "bgm.wav", sum(durations), seed=background_music_seed
+                        )
+                        duration = self._encode_mp3_with_bgm(merged_wav, bgm_wav, staged_mp3, durations)
+                    except Exception:
+                        # Music must never break narration output.
+                        bgm_warnings = ("背景音樂產生失敗，已輸出無音樂版本。",)
+                        duration = self._encode_mp3(merged_wav, staged_mp3, durations)
+                else:
+                    duration = self._encode_mp3(merged_wav, staged_mp3, durations)
                 info = self._probe(staged_mp3)
                 self._validate_mp3(info, staged_mp3)
                 actual_duration = float(info["format"]["duration"])
-                warnings = self._silence_warnings(staged_mp3)
+                warnings = [*bgm_warnings, *self._silence_warnings(staged_mp3)]
                 # This is the only operation touching the destination; source survives failures.
                 os.replace(staged_mp3, target)
                 return AudioOutput(str(target), actual_duration, tuple(warnings))
@@ -179,6 +198,33 @@ class AudioProcessor:
         self._run(
             [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(wav_path), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
              "-af", filters, "-c:a", "libmp3lame", "-b:a", BITRATE, "-write_xing", "1", str(mp3_path)]
+        )
+        return total_duration
+
+    def _encode_mp3_with_bgm(
+        self, wav_path: Path, bgm_path: Path, mp3_path: Path, durations: Sequence[float]
+    ) -> float:
+        """Mix the local music bed ~15 dB under narration, then loudnorm.
+
+        Core logic: music fades in/out and is attenuated before ``amix``
+        (normalize=0 keeps narration level), then the shared loudnorm/fade
+        chain runs on the mix so the final target stays -19 LUFS mono.
+        """
+        total_duration = sum(durations)
+        fade_duration = min(FADE_SECONDS, total_duration)
+        fade_start = max(0.0, total_duration - fade_duration)
+        graph = (
+            f"[1:a]volume={BGM_VOLUME},afade=t=in:st=0:d=3,"
+            f"afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}[bgm];"
+            f"[0:a][bgm]amix=inputs=2:duration=first:normalize=0,"
+            f"loudnorm=I={TARGET_LUFS}:TP={MAX_TRUE_PEAK_DBTP}:LRA=11,"
+            f"afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}[out]"
+        )
+        self._run(
+            [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(wav_path),
+             "-i", str(bgm_path), "-filter_complex", graph, "-map", "[out]",
+             "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+             "-c:a", "libmp3lame", "-b:a", BITRATE, "-write_xing", "1", str(mp3_path)]
         )
         return total_duration
 

@@ -58,6 +58,21 @@ class FakeLLMAdapter:
     @staticmethod
     def _idiom_fixture(request: StoryRequest) -> StoryResult:
         """Return a source-faithful idiom fixture shaped for the selected style."""
+        if request.effective_narrative_style is NarrativeStyle.BEDTIME:
+            return StoryResult(
+                title=f"{request.topic}的小故事",
+                language="zh-TW",
+                segments=tuple(
+                    StorySegment(index, text, phase=tuple(StoryPhase)[index])
+                    for index, text in enumerate((
+                        "先說好，這是編出來的小故事。今晚月光落在窗台上，小安抱著枕頭聽風聲。",
+                        "小安遇到一件小事，心裡閃過想偷懶的念頭，又慢慢把事情做好。",
+                        "事情解決了，房間安靜下來，呼吸也變得平穩。",
+                        f"媽媽輕聲說，這就叫「{request.topic}」。晚安，慢慢來。",
+                    ))
+                ),
+                metadata={"source": "fake-idiom-bedtime", "manual_review_required": True, "characters": ["小安"]},
+            )
         research = request.research
         people = list(research.people) if research is not None and research.people else ["農夫"]
         event = research.core_event if research is not None else "農夫在田裡工作"
@@ -146,7 +161,7 @@ class FakeLLMAdapter:
     def _plan_fixture(user_prompt: str) -> dict[str, object]:
         """Return a mode-shaped valid plan so offline flows need no network."""
         idiom = "idiom-" in user_prompt
-        bedtime = "bedtime" in user_prompt
+        bedtime = "idiom-bedtime" in user_prompt or "original-bedtime" in user_prompt
         plan: dict[str, object] = {
             "topic_type": "idiom_metaphor" if idiom else "imagery",
             "interpretation": "依主題核心創作一則完整故事。",
@@ -174,7 +189,7 @@ class FakeLLMAdapter:
                 landing_image="月光安靜地落在窗台上。",
                 sensory_dimming="燈光變柔、聲音變小、腳步變慢。",
             )
-        if idiom:
+        if idiom and not bedtime:
             plan.update(
                 bridge_note="先講典故核心，再自然走到成語寓意。",
                 modern_usage_example="在學校做勞作時，提醒自己恰如其分就好。",

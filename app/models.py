@@ -1108,6 +1108,8 @@ class JobManifest:
     plan: StoryPlan | None = None
     review_status: str | None = None
     review_reasons: tuple[str, ...] = ()
+    background_music_enabled: bool | None = None
+    background_music_version: str | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -1218,6 +1220,8 @@ class JobManifest:
             "plan": to_primitive(self.plan),
             "review_status": self.review_status.value if self.review_status is not None else None,
             "review_reasons": list(self.review_reasons),
+            "background_music_enabled": self.background_music_enabled,
+            "background_music_version": self.background_music_version,
         }
 
     @classmethod
@@ -1263,6 +1267,8 @@ class JobManifest:
             plan=StoryPlan.from_dict(value["plan"]) if value.get("plan") else None,
             review_status=value.get("review_status"),
             review_reasons=tuple(value.get("review_reasons", ())),
+            background_music_enabled=value.get("background_music_enabled"),
+            background_music_version=value.get("background_music_version"),
         )
 
 

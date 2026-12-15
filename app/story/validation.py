@@ -373,8 +373,10 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
     )
     length_guidance = (
         f"\n目標字數：約 {target_chars} 字；建議範圍 {lower_chars}–{upper_chars} 字（含上下界）。"
-        "字數僅為軟性指引：史實完整優先於字數，不得為了達到字數而虛構重要歷史事件；"
-        "偏離此範圍仍是有效故事，不得因此拒絕輸出或要求額外重寫。"
+        + ("字數僅為軟性指引；偏離此範圍仍是有效故事，不得因此拒絕輸出或要求額外重寫。"
+           if bedtime else
+           "字數僅為軟性指引：史實完整優先於字數，不得為了達到字數而虛構重要歷史事件；"
+           "偏離此範圍仍是有效故事，不得因此拒絕輸出或要求額外重寫。")
     )
     hints = tuple(hint for hint in duplicate_hints if hint)
     suffix = "\n避免與先前作品過度相似；僅將下列雜湊作為去重訊號，不得推測或重建原文：\n"
@@ -385,6 +387,8 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
             "不得因此新增或改寫原典史實：\n"
             + "\n".join(f"- {note}" for note in request.revision_notes)
         )
+    if bedtime:
+        suffix = suffix.replace("不得因此新增或改寫原典史實", "不得因此講出處或編造典故")
     plan_block = ""
     if request.plan is not None:
         from app.story.planning import plan_prompt_block, writing_guidance_prompt
@@ -394,7 +398,7 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
     return (
         f"{base}\n\n成語：{request.topic}\n目標時長：{request.duration_min} 分鐘"
         f"{length_guidance}"
-        f"\n語言：{request.locale}{_research_evidence_block(request.research)}{plan_block}{suffix}"
+        f"\n語言：{request.locale}{'' if bedtime else _research_evidence_block(request.research)}{plan_block}{suffix}"
         f"\n\n輸出 JSON Schema：\n{schema}"
     )
 
@@ -509,12 +513,16 @@ class IdiomStoryValidator:
                 story.validate_generated_phases()
             except ContractError:
                 reasons.append("睡前成語故事必須依序包含 opening、exploration、winding_down、ending 四個階段。")
-        if research is not None:
+        if research is not None and self.narrative_style is not NarrativeStyle.BEDTIME:
             reasons.extend(self._research_reasons(story, research))
         unique = list(dict.fromkeys(reason for reason in reasons if reason))
         fact_reasons = [reason for reason in unique if "研究資料" not in reason]
         if fact_reasons:
             return ReviewStatus.NEEDS_REVISION, tuple(unique)
+        if self.narrative_style is NarrativeStyle.BEDTIME:
+            # Direct-metaphor bedtime never researches origins, so there is
+            # no verification status to report; clean drafts can PASS.
+            return ReviewStatus.PASS, ()
         if research is None:
             return ReviewStatus.UNVERIFIED, tuple(unique or ["沒有典故查證資料，故事只能標示為未查證。"])
         if research.verification_status is ResearchVerificationStatus.UNVERIFIED:

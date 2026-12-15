@@ -137,12 +137,15 @@ class AudioSettings:
     true_peak_limit_dbtp: float = -2.0
     fade_out_sec: float = 4.0
     long_silence_warning_sec: float = 8.0
+    background_music_enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.bitrate_kbps != 128 or self.sample_rate_hz != 44100 or self.channels != 1:
             raise SettingsError("audio output must be mono, 44.1 kHz, 128 kbps")
         if self.fade_out_sec <= 0 or self.long_silence_warning_sec <= 0:
             raise SettingsError("audio timing settings must be positive")
+        if not isinstance(self.background_music_enabled, bool):
+            raise SettingsError("background_music_enabled must be a boolean")
 
 
 @dataclass(frozen=True)

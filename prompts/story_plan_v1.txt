@@ -28,11 +28,11 @@
 - 現有四階段 opening／exploration／winding_down／ending 與 20/40/25/15 比例不變，規劃要與它相容：高峰落在 exploration 尾段之前，解決落在 winding_down 之前或開頭，ending 只剩安頓。
 
 
-- 史實以系統提供的研究資料為準，規劃不得改動核心人物、事件、因果與結果；研究未確認的部分維持不確定。
-- bridge_note（寓意橋接）：寫明如何從典故核心自然走到寓意，讓孩子分得清「典故發生什麼事」與「這個成語提醒我們什麼」。
-- modern_usage_example：一個短短的現代生活用法例子（例如學校或家庭場景），讓孩子知道成語現在怎麼用；例子必須是現代情境，不得混進典故事件裡冒充史實。
-- 成語睡前另加晚安降落：典故講完、橋接與例子之後，用 landing_image 與 sensory_dimming 安靜收尾；降落段只能旁白收束，不能改動典故結局。
-- 研究未查證時：規劃必須寫明退回純寓意虛構，並在故事中明說這是編的故事、不是成語由來；不得把未查證內容規劃成確定史實。
+- 成語一般模式：史實以系統提供的研究資料為準，規劃不得改動核心人物、事件、因果與結果；研究未確認的部分維持不確定。
+- bridge_note（寓意橋接，僅成語一般模式）：寫明如何從典故核心自然走到寓意。
+- modern_usage_example（僅成語一般模式）：一個短短的現代生活用法例子；例子必須是現代情境，不得混進典故事件裡冒充史實。
+- 成語睡前走直接寓意：不查證、不講出處、不編典故，topic_type 固定 idiom_metaphor；開頭輕輕標明是編的故事，寓意由情節演出，結尾只用一句話自然帶出成語正確用法。bridge_note 與 modern_usage_example 填空字串，不要橋接段、現代例子段或長篇免責說明；晚安降落用 landing_image 與 sensory_dimming 安靜收尾。
+- 成語一般模式研究未查證時：規劃必須寫明退回純寓意虛構，並在故事中明說這是編的故事、不是成語由來；不得把未查證內容規劃成確定史實。
 - 成語一般模式不套睡前約束：bedtime_template、peak_position、resolution_position 填 null，bedtime_adaptation、small_problem、refrain、landing_image、sensory_dimming 填空字串。
 
 

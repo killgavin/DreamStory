@@ -847,12 +847,16 @@ class MainWindow:
         except (ValueError, TypeError):
             self._show_error("REQUEST_INVALID")
             return
-        authorization = self._prepare_llm_authorization(story_kind)
+        authorization = self._prepare_llm_authorization(story_kind, narrative_style)
         if authorization is None:
             return
         self._launch_job(request=request, action="generate_draft", authorization=authorization)
 
-    def _prepare_llm_authorization(self, story_kind: StoryKind = StoryKind.ORIGINAL) -> RemoteAuthorization | None:
+    def _prepare_llm_authorization(
+        self,
+        story_kind: StoryKind = StoryKind.ORIGINAL,
+        narrative_style: NarrativeStyle = NarrativeStyle.STANDARD,
+    ) -> RemoteAuthorization | None:
         base_url = self.settings.llm.base_url.strip()
         try:
             parsed = urlsplit(base_url)
@@ -869,8 +873,8 @@ class MainWindow:
         if not is_loopback and not messagebox.askyesno(
             "確認遠端 LLM 故事生成",
             f"這次會將主題文字與生成要求送到 {host}，並使用設定的 LLM API Key。\n\n"
-            f"本次操作最多送出 {max_remote_llm_calls(story_kind)} 次 LLM 呼叫"
-            f"（{remote_call_breakdown(story_kind)}）；提早通過審查或命中快取時會更少。"
+            f"本次操作最多送出 {max_remote_llm_calls(story_kind, narrative_style)} 次 LLM 呼叫"
+            f"（{remote_call_breakdown(story_kind, narrative_style)}）；提早通過審查或命中快取時會更少。"
             "每次呼叫遇暫時性錯誤時，最多再重試 2 次。\n\n"
             "只有在你已核實此服務符合 NT$0 費用與額度政策時才繼續；費用或額度未知時請取消。\n"
             "是否繼續？",
@@ -1114,7 +1118,10 @@ class MainWindow:
             manifest and manifest.request.source_type is SourceType.PROMPT and manifest.story is None
         )
         if retrying_story_generation:
-            authorization = self._prepare_llm_authorization(manifest.request.story_kind if manifest else StoryKind.ORIGINAL)
+            authorization = self._prepare_llm_authorization(
+                manifest.request.story_kind if manifest else StoryKind.ORIGINAL,
+                manifest.request.effective_narrative_style if manifest else NarrativeStyle.STANDARD,
+            )
             if authorization is None:
                 return
         if not retrying_story_generation and self.settings.tts.provider == "azure" and not self._prepare_azure_operation():

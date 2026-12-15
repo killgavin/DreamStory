@@ -1,7 +1,7 @@
 # 故事規劃與架構審查流程
 
 > 分類：S2（生成政策、資料契約、快取、GUI 確認文字與驗證流程跨模組變更）
-> 狀態：已依 2026-12-15 定案規格實作；只做本機修改與離線測試，未推送、未呼叫真實 API。
+> 狀態：已依 2026-12-15 定案規格實作；成語睡前部分已由 `specs/33-direct-metaphor-filler-bgm.md`（2026-12-16 直接寓意）取代，其餘維持。
 > 相關文件：`specs/27-idiom-story-mode.md`、`specs/29-story-duration-pacing-unification.md`、`specs/31-idiom-bedtime-story-plan.md`
 
 ## 1. 目的

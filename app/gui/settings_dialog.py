@@ -110,6 +110,7 @@ class SettingsDialog:
         self.duration_options = StringVar(value="|".join(str(item) for item in settings.story.duration_options_min))
         # Show the effective default when the JSON setting remains empty.
         self.output_dir = StringVar(value=settings.output_dir or str(paths.default_output_dir))
+        self.background_music = BooleanVar(value=settings.audio.background_music_enabled)
         self.status = StringVar(value="API Key 只保存在 Windows 使用者環境變數；一般設定儲存不會儲存 Key。")
         self.model_options: tuple[str, ...] = ()
         self.llm_key_env_name.trace_add("write", lambda *_: self._refresh_environment_key("llm"))
@@ -282,6 +283,9 @@ class SettingsDialog:
         output.columnconfigure(0, weight=1)
         ttk.Entry(output, textvariable=self.output_dir).grid(row=0, column=0, sticky="ew")
         ttk.Button(output, text="瀏覽…", command=self._choose_output).grid(row=0, column=1, padx=(6, 0))
+        ttk.Checkbutton(
+            story, text="背景音樂（本機產生，混在旁白下方）", variable=self.background_music
+        ).grid(row=2, column=1, sticky="w", pady=3)
 
         add_scroll_binding(scroll_frame)
 
@@ -588,6 +592,10 @@ class SettingsDialog:
                     api_key_env_var=azure_env_name,
                     voice_candidates=candidates,
                     voice_id=self.settings.tts.voice_id if self.settings.tts.voice_id in candidates else candidates[0],
+                ),
+                audio=replace(
+                    self.settings.audio,
+                    background_music_enabled=bool(getattr(self, "background_music", None).get()) if getattr(self, "background_music", None) is not None else self.settings.audio.background_music_enabled,
                 ),
                 story=replace(
                     self.settings.story,

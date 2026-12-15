@@ -192,7 +192,7 @@ def test_generate_draft_persists_research_review_and_no_tts(tmp_path: Path) -> N
     assert not output_dir.exists() or not any(output_dir.iterdir())
 
 
-def test_bedtime_idiom_workflow_keeps_research_and_applies_only_phase_order(tmp_path: Path) -> None:
+def test_bedtime_idiom_workflow_skips_research_direct_metaphor(tmp_path: Path) -> None:
     research = verified_research()
     fake = FakeLLMAdapter(research_response=research_payload(research))
     researcher = IdiomResearchService(fake, StaticSourceProvider((SOURCE,)))
@@ -205,11 +205,11 @@ def test_bedtime_idiom_workflow_keeps_research_and_applies_only_phase_order(tmp_
     manifest = runner.jobs.load(outcome.job_id)
     assert manifest.request.story_kind is StoryKind.IDIOM
     assert manifest.request.narrative_style is NarrativeStyle.BEDTIME
-    assert manifest.research == research
+    assert manifest.research is None
     assert manifest.story is not None
     assert [segment.phase for segment in manifest.story.segments] == list(StoryPhase)
     assert manifest.review_status is ReviewStatus.PASS
-    assert fake.research_calls == [IDIOM]
+    assert fake.research_calls == []
     assert len(fake.calls) == 1
     assert fake.calls[0][0].effective_narrative_style is NarrativeStyle.BEDTIME
     assert recorder.texts == []
