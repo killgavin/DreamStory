@@ -861,3 +861,42 @@ def test_generate_clears_editor_and_restores_backup_on_failure_or_cancel(
         assert "已還原生成前的文字" in window.status_var.get()
     finally:
         window._close()
+
+
+def test_main_window_is_single_page_without_notebook_tabs(tmp_path: Path) -> None:
+    """All workflow areas are visible at once; no tab switching remains."""
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk desktop session is unavailable: {exc}")
+    paths = DreamStoryPaths(
+        local_root=tmp_path / "state",
+        jobs_dir=tmp_path / "state" / "data" / "jobs",
+        story_cache_dir=tmp_path / "state" / "data" / "cache" / "story",
+        tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
+        default_output_dir=tmp_path / "audio",
+    )
+    window = MainWindow(root, paths=paths)
+    try:
+        root.update_idletasks()
+        root.update()
+        assert not hasattr(window, "notebook")
+        for name in (
+            "story_kind_combo", "source_combo", "duration_combo", "voice_combo",
+            "rate_combo", "topic_text", "generate_story_button", "input_text",
+            "save_draft_button", "pronunciation_button", "start_button",
+            "cancel_button", "history_tree", "resume_button",
+            "pronunciation_history_button",
+        ):
+            assert getattr(window, name).winfo_ismapped(), name
+        assert root.minsize() == (1000, 700)
+        # Editor and history absorb extra space when the window grows.
+        editor_width = window.input_text.winfo_width()
+        history_height = window.history_tree.winfo_height()
+        root.geometry("1600x1000")
+        root.update()
+        assert window.input_text.winfo_width() > editor_width
+        assert window.history_tree.winfo_height() > history_height
+    finally:
+        window._close()

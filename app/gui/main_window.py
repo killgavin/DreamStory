@@ -170,8 +170,8 @@ class MainWindow:
         self._pronunciation_prepare_operation = 0
 
         self.root.title("DreamStory｜離線 Mock 原型")
-        self.root.geometry("980x900")
-        self.root.minsize(820, 720)
+        self.root.geometry("1280x900")
+        self.root.minsize(1000, 700)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self._build_ui()
         self.refresh_history()
@@ -183,60 +183,84 @@ class MainWindow:
         return _ERROR_MESSAGES.get(code, f"工作失敗（{code}）；可檢查歷史工作後重試。")
 
     def _build_ui(self) -> None:
+        """Single-page layout: settings + history on the left, editor right.
+
+        Everything lives on one page (no Notebook tabs) so the workflow --
+        set up, generate, edit, synthesize, pick from history -- never needs
+        a tab switch.  Both columns stretch with the window; the editor and
+        the history tree absorb the extra space.
+        """
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
-        self.create_tab = ttk.Frame(self.notebook, padding=12)
-        self.history_tab = ttk.Frame(self.notebook, padding=12)
-        self.notebook.add(self.create_tab, text="建立故事")
-        self.notebook.add(self.history_tab, text="工作歷史")
-        self._build_create_tab()
-        self._build_history_tab()
+        main = ttk.Frame(self.root, padding=12)
+        main.grid(row=0, column=0, sticky="nsew")
+        main.columnconfigure(0, weight=2, minsize=430)
+        main.columnconfigure(1, weight=3, minsize=520)
+        main.rowconfigure(0, weight=1)
 
-    def _build_create_tab(self) -> None:
-        tab = self.create_tab
-        tab.columnconfigure(3, weight=1)
-        tab.rowconfigure(5, weight=1)
+        left = ttk.Frame(main)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(1, weight=1)
+        self._build_create_panel(left)
+        self._build_history_panel(left)
 
-        ttk.Label(tab, text="故事類型").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
+        right = ttk.Frame(main)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(0, weight=1)
+        self._build_editor_panel(right)
+
+        self._source_changed()
+        self._refresh_tts_mode_text()
+
+    def _build_create_panel(self, parent: ttk.Frame) -> None:
+        panel = ttk.LabelFrame(parent, text="建立故事", padding=10)
+        panel.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        panel.columnconfigure(1, weight=1)
+
+        ttk.Label(panel, text="故事類型").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
         self.story_kind_var = StringVar(
             value=self._STORY_OPTION_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)]
         )
         self.story_kind_combo = ttk.Combobox(
-            tab,
+            panel,
             textvariable=self.story_kind_var,
             state="readonly",
             values=tuple(self._STORY_OPTION_LABELS.values()),
-            width=14,
+            width=16,
         )
-        self.story_kind_combo.grid(row=0, column=1, sticky="w", padx=(0, 12), pady=4)
+        self.story_kind_combo.grid(row=0, column=1, sticky="ew", pady=4)
         self.story_kind_combo.bind("<<ComboboxSelected>>", self._story_kind_changed)
-        ttk.Label(tab, text="內容來源").grid(row=0, column=2, sticky="w", padx=(0, 6), pady=4)
+        ttk.Label(panel, text="內容來源").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=4)
         self.source_var = StringVar(value="主題生成")
         self.source_combo = ttk.Combobox(
-            tab, textvariable=self.source_var, state="readonly", values=("主題生成", "貼上故事", "匯入 TXT"), width=20
+            panel, textvariable=self.source_var, state="readonly", values=("主題生成", "貼上故事", "匯入 TXT"), width=16
         )
-        self.source_combo.grid(row=0, column=3, sticky="w", pady=4)
+        self.source_combo.grid(row=1, column=1, sticky="ew", pady=4)
         self.source_combo.bind("<<ComboboxSelected>>", self._source_changed)
-        self.file_button = ttk.Button(tab, text="選擇 UTF-8 TXT…", command=self._choose_txt, state="disabled")
-        self.file_button.grid(row=0, column=4, sticky="e", padx=(8, 0), pady=4)
+        self.file_button = ttk.Button(panel, text="選擇 UTF-8 TXT…", command=self._choose_txt, state="disabled")
+        self.file_button.grid(row=2, column=1, sticky="e", pady=(0, 2))
         self.file_label = StringVar(value="")
-        ttk.Label(tab, textvariable=self.file_label, foreground="#555555").grid(
-            row=1, column=3, columnspan=2, sticky="w"
+        ttk.Label(panel, textvariable=self.file_label, foreground="#555555", wraplength=380).grid(
+            row=3, column=1, sticky="w"
         )
 
-        options = ttk.LabelFrame(tab, text="輸出設定", padding=8)
-        options.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 10))
-        for column in range(6):
-            options.columnconfigure(column, weight=1 if column in (1, 3, 5) else 0)
+        options = ttk.LabelFrame(panel, text="輸出設定", padding=8)
+        options.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 10))
+        options.columnconfigure(1, weight=1)
+        options.columnconfigure(3, weight=1)
         ttk.Label(options, text="時長").grid(row=0, column=0, sticky="w")
         duration_options = tuple(str(value) for value in self.settings.story.duration_options_min)
         default_duration = "15" if "15" in duration_options else (duration_options[0] if duration_options else "15")
         self.duration_var = StringVar(value=default_duration)
         self.duration_combo = ttk.Combobox(options, textvariable=self.duration_var, state="readonly", values=duration_options, width=8)
         self.duration_combo.grid(row=0, column=1, sticky="w", padx=(4, 16))
-        ttk.Label(options, text="聲線候選").grid(row=0, column=2, sticky="w")
+        ttk.Label(options, text="語速").grid(row=0, column=2, sticky="w")
+        self.rate_var = StringVar(value="0.90")
+        self.rate_combo = ttk.Combobox(options, textvariable=self.rate_var, state="readonly", values=("0.80", "0.85", "0.90", "0.95", "1.00"), width=8)
+        self.rate_combo.grid(row=0, column=3, sticky="w", padx=(4, 0))
+        ttk.Label(options, text="聲線候選").grid(row=1, column=0, sticky="w", pady=(6, 0))
         voice_options = tuple(self.settings.tts.voice_candidates)
         default_voice = self.settings.tts.voice_id if self.settings.tts.voice_id in voice_options else (
             voice_options[0] if voice_options else "zh-TW-HsiaoChenNeural"
@@ -245,37 +269,34 @@ class MainWindow:
         self.voice_combo = ttk.Combobox(
             options, textvariable=self.voice_var, state="readonly", values=voice_options or (default_voice,), width=26
         )
-        self.voice_combo.grid(row=0, column=3, sticky="w", padx=(4, 16))
-        ttk.Label(options, text="語速").grid(row=0, column=4, sticky="w")
-        self.rate_var = StringVar(value="0.90")
-        self.rate_combo = ttk.Combobox(options, textvariable=self.rate_var, state="readonly", values=("0.80", "0.85", "0.90", "0.95", "1.00"), width=8)
-        self.rate_combo.grid(row=0, column=5, sticky="w", padx=(4, 0))
+        self.voice_combo.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(4, 0), pady=(6, 0))
         self.duration_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
         self.rate_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
 
-        self.mode_frame = ttk.LabelFrame(tab, text="既有故事處理方式", padding=8)
-        self.mode_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(0, 8))
+        self.mode_frame = ttk.LabelFrame(panel, text="既有故事處理方式", padding=8)
+        self.mode_frame.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self.mode_var = StringVar(value=ProcessingMode.DIRECT.value)
-        ttk.Radiobutton(self.mode_frame, text="直接朗讀（不呼叫 LLM）", variable=self.mode_var, value=ProcessingMode.DIRECT.value).grid(row=0, column=0, sticky="w", padx=(0, 18))
-        ttk.Radiobutton(self.mode_frame, text="本機 Mock 修飾（保留原文）", variable=self.mode_var, value=ProcessingMode.POLISH.value).grid(row=0, column=1, sticky="w")
+        ttk.Radiobutton(self.mode_frame, text="直接朗讀（不呼叫 LLM）", variable=self.mode_var, value=ProcessingMode.DIRECT.value).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(self.mode_frame, text="本機 Mock 修飾（保留原文）", variable=self.mode_var, value=ProcessingMode.POLISH.value).grid(row=1, column=0, sticky="w", pady=(4, 0))
         self.rights_var = BooleanVar(value=False)
         self.rights_check = ttk.Checkbutton(
             self.mode_frame, text="我確認對匯入文字具有適當使用權", variable=self.rights_var
         )
-        self.rights_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.rights_check.grid(row=2, column=0, sticky="w", pady=(6, 0))
 
-        self.topic_frame = ttk.LabelFrame(tab, text="故事主題", padding=8)
-        self.topic_frame.grid(row=4, column=0, columnspan=5, sticky="ew", pady=(0, 8))
+        self.topic_frame = ttk.LabelFrame(panel, text="故事主題", padding=8)
+        self.topic_frame.grid(row=6, column=0, columnspan=2, sticky="ew")
         self.topic_frame.columnconfigure(0, weight=1)
         self.topic_text = Text(self.topic_frame, height=2, wrap="word", undo=True)
-        self.topic_text.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.topic_text.grid(row=0, column=0, sticky="ew")
         self.generate_story_button = ttk.Button(
             self.topic_frame, text="生成故事文字", command=self._generate_story
         )
-        self.generate_story_button.grid(row=0, column=1, sticky="e")
+        self.generate_story_button.grid(row=1, column=0, sticky="e", pady=(6, 0))
 
-        text_frame = ttk.LabelFrame(tab, text="故事文字（可編輯）", padding=8)
-        text_frame.grid(row=5, column=0, columnspan=5, sticky="nsew", pady=(0, 8))
+    def _build_editor_panel(self, parent: ttk.Frame) -> None:
+        text_frame = ttk.LabelFrame(parent, text="故事文字（可編輯）", padding=8)
+        text_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
         self.input_text = Text(text_frame, height=14, wrap="word", undo=True)
@@ -301,21 +322,21 @@ class MainWindow:
         self.review_status_label.grid(row=3, column=0, columnspan=2, sticky="w")
 
         self.mock_warning = StringVar()
-        ttk.Label(tab, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=900).grid(
-            row=6, column=0, columnspan=5, sticky="w", pady=(2, 6)
+        ttk.Label(parent, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=900).grid(
+            row=1, column=0, sticky="w", pady=(2, 6)
         )
-        ttk.Label(tab, text="本機 API 新增費用上限：NT$0；未知或正費用一律阻擋。", foreground="#8a1c1c").grid(
-            row=7, column=0, columnspan=5, sticky="w", pady=(0, 8)
+        ttk.Label(parent, text="本機 API 新增費用上限：NT$0；未知或正費用一律阻擋。", foreground="#8a1c1c").grid(
+            row=2, column=0, sticky="w", pady=(0, 8)
         )
 
-        controls = ttk.Frame(tab)
-        controls.grid(row=8, column=0, columnspan=5, sticky="ew")
+        controls = ttk.Frame(parent)
+        controls.grid(row=3, column=0, sticky="ew")
+        controls.columnconfigure(4, weight=1)
         self.status_var = StringVar(value="已就緒。請輸入主題生成故事草稿，再編輯並產生語音。")
-        self.status_label = ttk.Label(controls, textvariable=self.status_var, wraplength=610)
-        self.status_label.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self.status_label = ttk.Label(controls, textvariable=self.status_var, wraplength=760)
+        self.status_label.grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 8))
         self.progress = ttk.Progressbar(controls, mode="determinate", maximum=100)
-        self.progress.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-        controls.columnconfigure(0, weight=1)
+        self.progress.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(0, 8))
         self.save_draft_button = ttk.Button(controls, text="儲存草稿", command=self._save_current_draft, state="disabled")
         self.save_draft_button.grid(row=2, column=0, sticky="w")
         self.pronunciation_button = ttk.Button(
@@ -325,56 +346,57 @@ class MainWindow:
         self.start_button = ttk.Button(controls, text="產生語音", command=self._start_new, state="disabled")
         self.start_button.grid(row=2, column=2, sticky="w", padx=(8, 0))
         self.cancel_button = ttk.Button(controls, text="取消", command=self._cancel, state="disabled")
-        self.cancel_button.grid(row=2, column=3, sticky="w", padx=8)
+        self.cancel_button.grid(row=2, column=3, sticky="w", padx=(8, 0))
         self.storyboard_button = ttk.Button(
             controls, text="產生分鏡", command=self._generate_storyboard, state="disabled"
         )
-        self.storyboard_button.grid(row=2, column=4, sticky="w", padx=(0, 8))
+        self.storyboard_button.grid(row=3, column=0, sticky="w", pady=(8, 0))
         self.export_storyboard_button = ttk.Button(
             controls, text="匯出分鏡…", command=self._export_storyboard, state="disabled"
         )
-        self.export_storyboard_button.grid(row=2, column=5, sticky="w", padx=(0, 8))
-        ttk.Button(controls, text="設定…", command=self._open_settings).grid(row=2, column=6, sticky="e")
-        controls.columnconfigure(0, weight=1)
+        self.export_storyboard_button.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        ttk.Button(controls, text="設定…", command=self._open_settings).grid(
+            row=3, column=4, sticky="e", pady=(8, 0)
+        )
 
-        self._source_changed()
-        self._refresh_tts_mode_text()
-
-    def _build_history_tab(self) -> None:
-        tab = self.history_tab
-        tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(0, weight=1)
+    def _build_history_panel(self, parent: ttk.Frame) -> None:
+        panel = ttk.LabelFrame(parent, text="工作歷史", padding=10)
+        panel.grid(row=1, column=0, sticky="nsew")
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(0, weight=1)
         columns = ("title", "kind", "state", "created", "output")
-        self.history_tree = ttk.Treeview(tab, columns=columns, show="headings", selectmode="browse")
-        for column, label, width in (
-            ("title", "標題", 260),
-            ("kind", "類型", 70),
-            ("state", "狀態", 120),
-            ("created", "建立時間", 160),
-            ("output", "輸出檔案", 300),
+        self.history_tree = ttk.Treeview(panel, columns=columns, show="headings", selectmode="browse")
+        for column, label, width, stretch in (
+            ("title", "標題", 150, True),
+            ("kind", "類型", 64, False),
+            ("state", "狀態", 92, False),
+            ("created", "建立時間", 132, False),
+            ("output", "輸出檔案", 180, False),
         ):
             self.history_tree.heading(column, text=label)
-            self.history_tree.column(column, width=width, anchor="w")
+            self.history_tree.column(column, width=width, minwidth=width, stretch=stretch, anchor="w")
         self.history_tree.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(tab, orient="vertical", command=self.history_tree.yview)
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=self.history_tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
-        self.history_tree.configure(yscrollcommand=scroll.set)
+        hscroll = ttk.Scrollbar(panel, orient="horizontal", command=self.history_tree.xview)
+        hscroll.grid(row=1, column=0, sticky="ew")
+        self.history_tree.configure(yscrollcommand=scroll.set, xscrollcommand=hscroll.set)
         self.history_tree.bind("<<TreeviewSelect>>", self._history_selected)
-        buttons = ttk.Frame(tab)
-        buttons.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Button(buttons, text="重新整理", command=self.refresh_history).grid(row=0, column=0, padx=(0, 8))
+        buttons = ttk.Frame(panel)
+        buttons.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="重新整理", command=self.refresh_history).grid(row=0, column=0, padx=(0, 8), pady=(0, 6))
         self.resume_button = ttk.Button(buttons, text="重試／恢復工作", command=self._resume_selected, state="disabled")
-        self.resume_button.grid(row=0, column=1, padx=(0, 8))
-        ttk.Button(buttons, text="開啟工作資料夾", command=self._open_work_folder).grid(row=0, column=2, padx=(0, 8))
-        ttk.Button(buttons, text="開啟輸出資料夾", command=self._open_output_folder).grid(row=0, column=3, padx=(0, 8))
-        ttk.Button(buttons, text="刪除工作", command=self._delete_selected).grid(row=0, column=4, padx=(0, 8))
-        ttk.Button(buttons, text="播放 MP3", command=self._play_selected).grid(row=0, column=5)
+        self.resume_button.grid(row=0, column=1, padx=(0, 8), pady=(0, 6))
+        ttk.Button(buttons, text="播放 MP3", command=self._play_selected).grid(row=0, column=2, pady=(0, 6))
+        ttk.Button(buttons, text="開啟工作資料夾", command=self._open_work_folder).grid(row=1, column=0, padx=(0, 8), pady=(0, 6))
+        ttk.Button(buttons, text="開啟輸出資料夾", command=self._open_output_folder).grid(row=1, column=1, padx=(0, 8), pady=(0, 6))
+        ttk.Button(buttons, text="刪除工作", command=self._delete_selected).grid(row=1, column=2, pady=(0, 6))
         self.pronunciation_history_button = ttk.Button(
             buttons, text="校正發音／建立修正版", command=self._open_pronunciation_after, state="disabled"
         )
-        self.pronunciation_history_button.grid(row=0, column=6, padx=(8, 0))
+        self.pronunciation_history_button.grid(row=2, column=0, columnspan=3, sticky="w")
         self.history_status_var = StringVar(value="")
-        ttk.Label(tab, textvariable=self.history_status_var, wraplength=800).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(panel, textvariable=self.history_status_var, wraplength=400).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     def _source_changed(self, _event=None) -> None:
         source = self.source_var.get()
