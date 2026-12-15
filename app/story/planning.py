@@ -42,7 +42,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v2"
+GENERATION_FLOW_VERSION = "plan-review-v3"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"

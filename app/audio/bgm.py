@@ -52,7 +52,7 @@ ALPHA_TREMOLO_DEPTH = PHASE_RHYTHM_DEPTH[0]
 #: Nominal chord length at the default 40 BPM feel (one chord per bar).
 CHORD_SECONDS = 6.0
 TEMPO_BPM = 40
-DEFAULT_PHASE_FRACTIONS = (0.20, 0.40, 0.25, 0.15)
+DEFAULT_PHASE_FRACTIONS = (0.20, 0.45, 0.25, 0.10)
 _PHASE_LOOP_SECONDS = (24.0, 48.0, 24.0, 24.0)
 _CROSSFADE_SECONDS = 8.0
 # Major-key chord roots (semitone offsets) I-vi-IV-V, one chord per bar.
@@ -96,7 +96,7 @@ def alpha_tremolo_gain(time_sec: float) -> float:
 
 
 def normalize_phase_fractions(fractions: Sequence[float] | None) -> tuple[float, float, float, float]:
-    """Validate/normalize four phase fractions, defaulting to 20/40/25/15."""
+    """Validate/normalize four phase fractions, defaulting to 20/45/25/10."""
     if fractions is None:
         return DEFAULT_PHASE_FRACTIONS
     values = tuple(float(value) for value in fractions)

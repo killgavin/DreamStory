@@ -25,7 +25,7 @@
 - refrain：一句會重複出現的安頓句（例如晚安巡禮的招呼語），讓孩子有熟悉感；重複是刻意的。
 - landing_image：結尾停留的安靜畫面（例如「月光落在窗台上」）。
 - sensory_dimming：感官如何逐步變暗、變輕、變慢（例如「燈光變柔、聲音變小、腳步變慢」），能量一路往下走。
-- 現有四階段 opening／exploration／winding_down／ending 與 20/40/25/15 比例不變，規劃要與它相容：高峰落在 exploration 尾段之前，解決落在 winding_down 之前或開頭，ending 只剩安頓。
+- 四階段 opening／exploration／winding_down／ending 比例為 20/45/25/10（exploration 到全篇 65%、winding_down 65%–90%、ending 最後 10%），規劃要與它相容：高峰落在 exploration 尾段之前（不晚於 70%），解決落在 winding_down 之前或開頭（不晚於 75%），ending 只剩安頓、不要拖長。
 
 
 - 成語一般模式：史實以系統提供的研究資料為準，規劃不得改動核心人物、事件、因果與結果；研究未確認的部分維持不確定。

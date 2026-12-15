@@ -122,7 +122,7 @@ def test_bgm_volume_for_db_rejects_out_of_range() -> None:
 def test_rhythm_slows_across_phases_with_shallower_depth() -> None:
     assert PHASE_RHYTHM_HZ == (10.0, 8.0, 6.0, 4.0)
     assert list(PHASE_RHYTHM_DEPTH) == sorted(PHASE_RHYTHM_DEPTH, reverse=True)
-    centers = [rhythm_at(fraction) for fraction in (0.10, 0.40, 0.725, 0.925)]
+    centers = [rhythm_at(fraction) for fraction in (0.10, 0.425, 0.775, 0.95)]
     assert all(abs(hz - expected) < 0.1 for (hz, _), expected in zip(centers, PHASE_RHYTHM_HZ))
     assert all(abs(depth - expected) < 0.005 for (_, depth), expected in zip(centers, PHASE_RHYTHM_DEPTH))
     # Between centers the frequency eases down instead of jumping.
@@ -132,7 +132,7 @@ def test_rhythm_slows_across_phases_with_shallower_depth() -> None:
     assert normalize_phase_fractions((2, 4.5, 2.5, 1.0)) == (0.2, 0.45, 0.25, 0.10)
     # Stored legacy fractions are preserved as-is, not rewritten.
     assert normalize_phase_fractions((2, 4, 2.5, 1.5)) == (0.2, 0.4, 0.25, 0.15)
-    assert normalize_phase_fractions((1, 1)) == (0.20, 0.40, 0.25, 0.15)
+    assert normalize_phase_fractions((1, 1)) == (0.20, 0.45, 0.25, 0.10)
 
 
 def test_phase_params_follow_story_curve() -> None:

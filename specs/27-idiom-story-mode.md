@@ -114,6 +114,6 @@ DreamStory 目前只有「原創睡前故事」一種 LLM 生成政策：固定 
 
 - `StoryKind` 仍只表達內容來源政策（`original`／`idiom`）；`NarrativeStyle` 獨立表達一般或睡前敘事。
 - 一般成語故事維持 phase 選填；成語睡前故事沿用相同研究、史實審查與兒童安全檢查，另要求 opening、exploration、winding_down、ending 依序出現。
-- 20/40/25/15 比例是提示中的軟性節奏指引，不是驗證拒絕條件；史實與研究不確定性優先，角色數不受 2–4 限制。
+- 20/45/25/10 比例是提示中的軟性節奏指引，不是驗證拒絕條件；史實與研究不確定性優先，角色數不受 2–4 限制。
 - 舊 manifest 缺少 `narrative_style` 時，`original` 推導為 `bedtime`、`idiom` 推導為 `standard`；讀取時不改寫舊欄位或快取識別。
 

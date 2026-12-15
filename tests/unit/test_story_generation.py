@@ -98,7 +98,7 @@ def test_invalid_json_schema_and_unsafe_content_are_rejected():
             "segments": [
                 {"index": i, "text": f"這是第{i}段安靜的繁體故事。", "phase": phase, "estimated_sec": seconds}
                 for i, (phase, seconds) in enumerate(zip(
-                    ("opening", "exploration", "winding_down", "ending"), (20, 40, 25, 15)
+                    ("opening", "exploration", "winding_down", "ending"), (20, 45, 25, 10)
                 ))
             ],
         })
@@ -113,7 +113,7 @@ def test_story_requires_two_to_four_characters_and_target_phase_ratios():
         "segments": [
             {"index": index, "text": f"第{index}段故事。", "phase": phase, "estimated_sec": seconds}
             for index, (phase, seconds) in enumerate(zip(
-                ("opening", "exploration", "winding_down", "ending"), (20, 40, 25, 15)
+                ("opening", "exploration", "winding_down", "ending"), (20, 45, 25, 10)
             ))
         ],
     }

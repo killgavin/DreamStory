@@ -44,9 +44,9 @@ class FakeLLMAdapter:
             language="zh-TW",
             segments=(
                 StorySegment(0, "小鹿和小熊在山谷邊看著星光，微風帶來淡淡花香。", StoryPhase.OPENING, 120),
-                StorySegment(1, "他們沿著溪流散步，聽見水聲，也遇見提著燈籠的小狐狸。", StoryPhase.EXPLORATION, 240),
+                StorySegment(1, "他們沿著溪流散步，聽見水聲，也遇見提著燈籠的小狐狸。", StoryPhase.EXPLORATION, 270),
                 StorySegment(2, "三位朋友坐在草地上分享點心，遠方的雲慢慢染上月色。", StoryPhase.WINDING_DOWN, 150),
-                StorySegment(3, "他們道別後各自回家，記得這趟安靜而溫暖的夜間旅行。", StoryPhase.ENDING, 90),
+                StorySegment(3, "他們道別後各自回家，記得這趟安靜而溫暖的夜間旅行。", StoryPhase.ENDING, 60),
             ),
             metadata={
                 "source": "fake",

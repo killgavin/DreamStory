@@ -9,7 +9,7 @@
 4. 能量是否一路往下走：後段不應比前段更刺激，不應在解決之後又出現新高潮、新情節或新人物。
 5. 最刺激時刻是否不晚於規劃的 peak_position；小問題是否在 resolution_position 前解決。
 6. 降落段是否乾淨：結尾是否停在安靜畫面（landing_image 的方向），感官是否逐步變輕（sensory_dimming），refrain 是否自然出現；結尾是否安頓完整，沒有懸念式收尾。
-7. 四階段 opening／exploration／winding_down／ending 是否依序出現。
+7. 四階段 opening／exploration／winding_down／ending 是否依序出現，時長比例是否約為 20/45/25/10；ending 是否只占最後約一成、沒有拖長成第二段降落。
 
 
 8. 史實是否忠實：重要人物、核心事件、因果與結果是否與研究資料一致；是否把虛構對話、心理或場景寫成確定史實；研究未確認的部分是否維持不確定。

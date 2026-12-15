@@ -1367,7 +1367,7 @@ class JobRunner:
     def _phase_fractions(manifest: JobManifest) -> tuple[float, float, float, float] | None:
         """Story-phase shares from estimated seconds or text length.
 
-        Returns None (processor defaults 20/40/25/15) when the story has
+        Returns None (processor defaults 20/45/25/10) when the story has
         no phased segments, e.g. imported text.
         """
         if manifest.story is None:

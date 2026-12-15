@@ -11,7 +11,7 @@
 - 寫作：開頭輕輕標明是編的故事，寓意由情節演出，結尾只用一句話自然帶出成語正確用法；不講出處、不編典故、不要橋接段／現代例子段／長篇免責。
 - 成語一般模式行為不變（查證、橋接、未查證不能 PASS）。
 - 最多遠端呼叫：原創 7、成語睡前 7、成語一般 8；確認對話框依敘事風格顯示。
-- 生成流程版本升為 `plan-review-v2`，避免新舊草稿快取混用；舊 manifest 相容。
+- 生成流程版本升為 `plan-review-v2`，避免新舊草稿快取混用；舊 manifest 相容。（2026-12-16 四階段比例改 20/45/25/10 後再升為 `plan-review-v3`。）
 
 ## 2. 贅詞處理（三模式）
 
@@ -22,7 +22,7 @@
 ## 3. 本機背景音樂（可開關、依內容配樂）
 
 - 配樂提示：規劃階段同一次呼叫順便產出 `music` 物件（不新增 LLM 呼叫、不影響故事文字）：`mood`（warm 溫暖／calm 寧靜／curious 好奇／gentle_tension 微微緊張）、`texture`（none／ocean_breath 海浪呼吸／rain_soft 細雨沙沙／forest_breeze 森林微風／night_crickets 夜晚蟲鳴，皆為程式可合成質地）、`tempo_bpm` 32–52、`brightness`／`melody_density` 0–1、`phase_intensity` 四個 0–1（opening／exploration／winding_down／ending）。`StoryPlan.music`（`MusicCue`）由程式正規化：中文標籤對應、數值 clamp、壞值退預設不使規劃失敗；舊 plan／manifest 缺欄位用預設 cue。
-- `app/audio/bgm.py`（`BGM_VERSION=local-bgm-content-v2`）：Python 標準函式庫確定性合成。不再是單一 24 秒循環平鋪：四階段各渲染一段床（exploration 48 秒、其餘 24 秒，短故事依階段長度截短），依實際階段比例（estimated_sec 或字數，預設 20/40/25/15）鋪放並在邊界 8 秒 smoothstep 交叉淡化，無接縫爆音。參數隨情節：開場較明亮、小問題（exploration）段和弦轉暗（強度高時小三度）且密度提高、解決（winding_down）回暖、降落（ending）旋律稀疏且速度放慢（tempo factor 1.0／1.05／0.92／0.80）。場景質地以濾波噪聲／門控高音合成（海浪慢湧、細雨沙沙、微風起伏、蟲鳴脈衝），音量克制不蓋旁白。
+- `app/audio/bgm.py`（`BGM_VERSION=local-bgm-content-v2`）：Python 標準函式庫確定性合成。不再是單一 24 秒循環平鋪：四階段各渲染一段床（exploration 48 秒、其餘 24 秒，短故事依階段長度截短），依實際階段比例（estimated_sec 或字數，預設 20/45/25/10）鋪放並在邊界 8 秒 smoothstep 交叉淡化，無接縫爆音。參數隨情節：開場較明亮、小問題（exploration）段和弦轉暗（強度高時小三度）且密度提高、解決（winding_down）回暖、降落（ending）旋律稀疏且速度放慢（tempo factor 1.0／1.05／0.92／0.80）。場景質地以濾波噪聲／門控高音合成（海浪慢湧、細雨沙沙、微風起伏、蟲鳴脈衝），音量克制不蓋旁白。
 - 律動漸慢（睡前節奏設計）：振幅調變頻率隨階段由開場約 10 Hz（alpha）→探索約 8 Hz→降落約 6 Hz→結尾約 4 Hz（theta 下緣），在階段中心之間線性漸變；深度同步變淺（0.06→0.045→0.03→0.018），避免低頻脈動感。僅為風格／節奏設計，不宣稱助眠或醫療療效。維持 mono，不做需耳機的雙耳節拍，種子為 job id，同故事同音樂；無網路、無費用、無新元件。
 - 備援：舊故事／匯入文字無 plan cue 時，以文字關鍵字判斷場景與氛圍（如海／雨／森林／夜、緊張／好奇／安靜），判斷不到維持原 alpha 版預設 cue。
 - `AudioProcessor` 以 FFmpeg 混音：音樂依設定音量（預設 -12 dB，可調 -24～-6 dB）墊在旁白下方、淡入淡出，再走既有 loudnorm（-19 LUFS、TP -2）與 mono 44.1 kHz 128 kbps；音樂失敗時自動退回無音樂輸出並附警告，不破壞原輸出。

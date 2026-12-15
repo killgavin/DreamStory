@@ -64,9 +64,9 @@ _UNSAFE_PHRASES = (
 )
 _PHASE_RATIOS = {
     StoryPhase.OPENING: 0.20,
-    StoryPhase.EXPLORATION: 0.40,
+    StoryPhase.EXPLORATION: 0.45,
     StoryPhase.WINDING_DOWN: 0.25,
-    StoryPhase.ENDING: 0.15,
+    StoryPhase.ENDING: 0.10,
 }
 
 
@@ -220,7 +220,7 @@ class StoryValidator:
             if phrase in whole_text:
                 reasons.append(f"unsafe or coercive wording: {phrase}")
         if self._phase_ratio_error(story):
-            reasons.append("estimated phase duration should follow 20/40/25/15 percent pacing")
+            reasons.append("estimated phase duration should follow 20/45/25/10 percent pacing")
         if self.semantic_reviewer:
             try:
                 reasons.extend(str(reason) for reason in self.semantic_reviewer(story) if reason)
