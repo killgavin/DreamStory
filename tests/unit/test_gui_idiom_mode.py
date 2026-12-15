@@ -353,7 +353,7 @@ def test_export_storyboard_writes_markdown(
         _close_window(window, root)
 
 
-def test_original_jobs_show_not_applicable_review_and_hide_storyboard(
+def test_original_jobs_show_structure_review_and_hide_storyboard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, _paths, _runner, window = _create_window(tmp_path, monkeypatch)
@@ -361,7 +361,7 @@ def test_original_jobs_show_not_applicable_review_and_hide_storyboard(
         window.topic_text.insert("1.0", "海邊夜晚的星星")
         window._generate_story()
         _wait_for_worker(root, window)
-        assert window.review_status_var.get() == "審查狀態：不適用（原創睡前故事）"
+        assert window.review_status_var.get().startswith("審查狀態：PASS")
         assert window.storyboard_status_var.get() == "分鏡：尚未產生"
         assert str(window.storyboard_button.cget("state")) == "disabled"
         assert str(window.export_storyboard_button.cget("state")) == "disabled"

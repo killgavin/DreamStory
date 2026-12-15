@@ -47,6 +47,7 @@ from app.models import (
     SegmentState,
     SourceType,
     StoryKind,
+    StoryPlan,
     StoryRequest,
     StoryResult,
     StorySegment,
@@ -70,6 +71,17 @@ from app.story.validation import (
     StoryValidator,
     idiom_story_generation_prompt,
     validate_topic,
+)
+from app.story.planning import (
+    GENERATION_FLOW_VERSION,
+    StoryPlanError,
+    local_text_reasons,
+    parse_story_plan,
+    parse_structure_review,
+    planning_system_prompt,
+    planning_user_prompt,
+    structure_review_system_prompt,
+    structure_review_user_prompt,
 )
 from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 from app.tts.duration import LEGACY_PACING_POLICY_VERSION, pacing_policy_for_prompt_version
@@ -126,8 +138,10 @@ def _safe_stem(value: str) -> str:
 class JobRunner:
     """Coordinate configured story and TTS services with persisted job recovery."""
 
-    # Specification 27 §9: at most two automatic correction rounds.
-    MAX_IDIOM_REVISIONS = 2
+    # At most two automatic correction rounds for every generated mode
+    # (specification 27 §9 for idiom; the same bound now covers original).
+    MAX_STORY_REVISIONS = 2
+    MAX_IDIOM_REVISIONS = MAX_STORY_REVISIONS
 
     def __init__(
         self,
@@ -698,30 +712,25 @@ class JobRunner:
                     cancel_event=cancel_event,
                 )
             manifest = self._move_to_generation(manifest)
-            progress({"job_id": job_id, "state": JobState.GENERATING.value, "message": "準備故事文字"})
-            if manifest.request.story_kind is StoryKind.IDIOM:
-                story, final_review = self._generate_reviewed_idiom_story(
-                    job_id,
-                    manifest,
-                    cancel_event,
-                    authorization=authorization,
-                    story_service=service,
-                    progress=progress,
-                )
-            else:
-                final_review = None
-                story = self._resolve_story(
-                    job_id,
-                    manifest,
-                    manifest.request.content,
-                    cancel_event,
-                    authorization=authorization,
-                    story_service=service,
-                )
+            manifest = self._plan_story_job(
+                job_id,
+                manifest,
+                authorization=authorization,
+                story_service=service,
+                progress=progress,
+                cancel_event=cancel_event,
+            )
+            story, final_review = self._generate_reviewed_story(
+                job_id,
+                manifest,
+                cancel_event,
+                authorization=authorization,
+                story_service=service,
+                progress=progress,
+            )
             self.jobs.save_generated_story(job_id, story)
             self.jobs.transition(job_id, JobState.VALIDATING)
-            if manifest.request.story_kind is StoryKind.IDIOM:
-                self._review_idiom_story(job_id, story, manifest.research, progress, final_review=final_review)
+            self._save_story_review(job_id, progress, final_review=final_review)
             ready = self.jobs.transition(job_id, JobState.DRAFT_READY)
             progress({"job_id": job_id, "state": JobState.DRAFT_READY.value, "message": "故事草稿已產生，可編輯後產生語音"})
             return self._draft_outcome(ready)
@@ -732,7 +741,62 @@ class JobRunner:
             self._mark_failed(job_id, None, self._error_code(exc), self._error_detail(exc), self._error_diagnostics(exc))
             raise
 
-    def _generate_reviewed_idiom_story(
+    def _plan_story_job(
+        self,
+        job_id: str,
+        manifest: JobManifest,
+        *,
+        authorization: RemoteAuthorization | None,
+        story_service: LLMGenerationService,
+        progress: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> JobManifest:
+        """Run topic reading + planning and persist the plan snapshot.
+
+        Core logic: one planning call covers topic interpretation and the
+        bedtime/idiom shape for every mode (no extra UI category, no extra
+        call beyond the skeleton). A plan saved by an earlier attempt is
+        reused so an explicit retry does not pay for planning twice.
+        Key risk: an invalid plan fails the job loudly instead of steering
+        writing and review with half a plan.
+        """
+        if manifest.plan is not None:
+            progress({
+                "job_id": job_id,
+                "state": JobState.GENERATING.value,
+                "message": "沿用已保存的故事規劃",
+            })
+            return manifest
+        if cancel_event.is_set():
+            raise JobCancelled("cancel requested")
+        progress({
+            "job_id": job_id,
+            "state": JobState.GENERATING.value,
+            "message": "判讀主題並規劃故事架構",
+        })
+        raw = story_service.complete_json(
+            planning_system_prompt(),
+            planning_user_prompt(
+                topic=manifest.request.content,
+                duration_min=manifest.request.duration_min,
+                story_kind=manifest.request.story_kind,
+                narrative_style=manifest.request.effective_narrative_style,
+                research=manifest.research,
+            ),
+            authorization=authorization,
+            cancel_event=cancel_event,
+        )
+        if cancel_event.is_set():
+            raise JobCancelled("cancel requested")
+        plan = parse_story_plan(
+            raw,
+            story_kind=manifest.request.story_kind,
+            narrative_style=manifest.request.effective_narrative_style,
+            research=manifest.research,
+        )
+        return self.jobs.save_plan(job_id, plan)
+
+    def _generate_reviewed_story(
         self,
         job_id: str,
         manifest: JobManifest,
@@ -742,37 +806,27 @@ class JobRunner:
         story_service: LLMGenerationService,
         progress: ProgressCallback,
     ) -> tuple[StoryResult, tuple[ReviewStatus, tuple[str, ...]]]:
-        """Generate, review, and revise an idiom draft within a bounded loop.
+        """Write, structure-review, and revise within a bounded loop.
 
-        Core logic: at most ``MAX_IDIOM_REVISIONS`` extra attempts. A review that
-        is UNVERIFIED or PASS ends the loop immediately (unverified research is
-        not a story defect); only NEEDS_REVISION feeds its reasons into the next
-        prompt. The failing reasons are always persisted with the final draft.
-        Key risk: this must never become an unbounded or cost-unbounded loop.
+        Core logic: shared by original bedtime, idiom standard and idiom
+        bedtime. At most ``MAX_STORY_REVISIONS`` extra attempts; only
+        NEEDS_REVISION feeds its reasons into the next writing prompt.
+        UNVERIFIED idiom research ends the loop without revision (it is not
+        a story defect) and can never become PASS. The final reasons are
+        always persisted with the draft.
+        Key risk: this must never become an unbounded or cost-unbounded loop;
+        worst case is 3 writing + 3 review calls (see planning.max_remote_llm_calls).
         """
-        research = manifest.research
+        plan = manifest.plan
         notes: tuple[str, ...] = ()
-        story = self._resolve_story(
-            job_id,
-            manifest,
-            manifest.request.content,
-            cancel_event,
-            authorization=authorization,
-            story_service=story_service,
-            revision_notes=notes,
-        )
-        validator = IdiomStoryValidator(manifest.request.effective_narrative_style)
-        status, reasons = validator.review(story, research)
         attempt = 0
-        while status is ReviewStatus.NEEDS_REVISION and attempt < self.MAX_IDIOM_REVISIONS:
-            attempt += 1
+        while True:
             if cancel_event.is_set():
                 raise JobCancelled("cancel requested")
-            notes = tuple(reasons)
             progress({
                 "job_id": job_id,
                 "state": JobState.GENERATING.value,
-                "message": f"成語故事需要修正，第 {attempt} 輪（最多 {self.MAX_IDIOM_REVISIONS} 輪）",
+                "message": "寫作故事草稿" if attempt == 0 else f"依審查意見修正故事，第 {attempt} 輪（最多 {self.MAX_STORY_REVISIONS} 輪）",
             })
             story = self._resolve_story(
                 job_id,
@@ -783,35 +837,106 @@ class JobRunner:
                 story_service=story_service,
                 revision_notes=notes,
                 attempt=attempt,
+                plan=plan,
             )
-            status, reasons = validator.review(story, research)
+            progress({
+                "job_id": job_id,
+                "state": JobState.VALIDATING.value,
+                "message": "架構審查故事草稿",
+            })
+            status, reasons = self._review_story_once(
+                manifest,
+                story,
+                authorization=authorization,
+                story_service=story_service,
+                cancel_event=cancel_event,
+            )
+            if status is not ReviewStatus.NEEDS_REVISION or attempt >= self.MAX_STORY_REVISIONS:
+                break
+            attempt += 1
+            notes = tuple(reasons)
         if status is ReviewStatus.NEEDS_REVISION:
             reasons = tuple(dict.fromkeys((*reasons, "已達自動修正上限，保留目前草稿供人工判斷。")))
         return story, (status, reasons)
 
-    def _review_idiom_story(
+    def _review_story_once(
+        self,
+        manifest: JobManifest,
+        story: StoryResult,
+        *,
+        authorization: RemoteAuthorization | None,
+        story_service: LLMGenerationService,
+        cancel_event: threading.Event,
+    ) -> tuple[ReviewStatus, tuple[str, ...]]:
+        """Combine deterministic checks with one remote structure review.
+
+        Core logic: idiom drafts keep the existing factual review (including
+        UNVERIFIED handling); every mode adds local repeated/long-sentence
+        checks and one structure-review call against the saved plan.
+        Key risk: an invalid review payload becomes a revision reason, never
+        a silent pass; provider failures still fail the job.
+        """
+        plan = manifest.plan
+        refrain = plan.refrain if plan is not None else ""
+        revision_reasons: list[str] = []
+        unverified_notes: tuple[str, ...] = ()
+        if manifest.request.story_kind is StoryKind.IDIOM:
+            validator = IdiomStoryValidator(manifest.request.effective_narrative_style)
+            base_status, base_reasons = validator.review(story, manifest.research)
+            if base_status is ReviewStatus.NEEDS_REVISION:
+                revision_reasons.extend(base_reasons)
+            elif base_status is ReviewStatus.UNVERIFIED:
+                unverified_notes = base_reasons
+        # Local repeated/long-sentence checks apply to every mode here in
+        # the review loop (not in the validators, whose length-advisory
+        # contract must stay intact); findings drive bounded revision.
+        revision_reasons.extend(local_text_reasons(story, refrain=refrain))
+
+        if plan is not None:
+            if cancel_event.is_set():
+                raise JobCancelled("cancel requested")
+            raw = story_service.complete_json(
+                structure_review_system_prompt(),
+                structure_review_user_prompt(
+                    story,
+                    plan=plan,
+                    story_kind=manifest.request.story_kind,
+                    narrative_style=manifest.request.effective_narrative_style,
+                    research=manifest.research,
+                ),
+                authorization=authorization,
+                cancel_event=cancel_event,
+            )
+            if cancel_event.is_set():
+                raise JobCancelled("cancel requested")
+            try:
+                passed, review_reasons = parse_structure_review(raw)
+            except StoryPlanError:
+                passed, review_reasons = False, ("架構審查回傳格式無效，請依規劃重新檢查故事架構。",)
+            if not passed:
+                revision_reasons.extend(review_reasons)
+
+        unique = tuple(dict.fromkeys(reason for reason in revision_reasons if reason))
+        if unique:
+            return ReviewStatus.NEEDS_REVISION, unique
+        if unverified_notes:
+            return ReviewStatus.UNVERIFIED, unverified_notes
+        return ReviewStatus.PASS, ()
+
+    def _save_story_review(
         self,
         job_id: str,
-        story: StoryResult,
-        research: IdiomResearch | None,
         progress: ProgressCallback,
         *,
-        final_review: tuple[ReviewStatus, tuple[str, ...]] | None = None,
+        final_review: tuple[ReviewStatus, tuple[str, ...]],
     ) -> None:
-        """Persist PASS/NEEDS_REVISION/UNVERIFIED after independent comparison.
-
-        Core logic: reuse the bounded loop's verdict when present so the
-        "reached revision limit" note survives the save; otherwise review once.
-        Key risk: UNVERIFIED research can never yield PASS.
-        """
-        manifest = self.jobs.load(job_id)
-        validator = IdiomStoryValidator(manifest.request.effective_narrative_style)
-        status, reasons = final_review or validator.review(story, research)
+        """Persist PASS/NEEDS_REVISION/UNVERIFIED for every generated mode."""
+        status, reasons = final_review
         self.jobs.save_review(job_id, status, reasons)
         progress({
             "job_id": job_id,
             "state": JobState.VALIDATING.value,
-            "message": f"成語故事審查：{status.value}",
+            "message": f"故事審查：{status.value}",
         })
 
     def _research_idiom_job(
@@ -1128,6 +1253,7 @@ class JobRunner:
         story_service: LLMGenerationService,
         revision_notes: tuple[str, ...] = (),
         attempt: int = 0,
+        plan: StoryPlan | None = None,
     ) -> StoryResult:
         if cancel_event.is_set():
             raise JobCancelled("cancel requested")
@@ -1155,6 +1281,12 @@ class JobRunner:
             research_digest=(
                 canonical_hash(manifest.research.to_dict()) if is_idiom and manifest.research else None
             ),
+            generation_flow_version=(
+                GENERATION_FLOW_VERSION
+                if manifest.request.processing_mode is ProcessingMode.GENERATE and plan is not None
+                else None
+            ),
+            plan_digest=canonical_hash(plan.to_dict()) if plan is not None else None,
         )
         if attempt:
             # A revised draft must never be served from the un-revised cache entry.
@@ -1173,6 +1305,7 @@ class JobRunner:
                     narrative_style=manifest.request.narrative_style,
                     research=manifest.research if is_idiom else None,
                     revision_notes=revision_notes,
+                    plan=plan,
                 )
                 story = story_service.generate(request, authorization=authorization)
                 if is_idiom:

@@ -15,15 +15,21 @@ class FakeLLMAdapter:
     def __init__(self, *, response: StoryResult | None = None,
                  polish_transform: Callable[[str], str] | None = None,
                  research_response: Mapping[str, object] | str | None = None,
-                 review_response: Mapping[str, object] | str | None = None) -> None:
+                 review_response: Mapping[str, object] | str | None = None,
+                 plan_response: Mapping[str, object] | str | None = None,
+                 structure_review_response: Mapping[str, object] | str | None = None) -> None:
         self.response = response
         self.polish_transform = polish_transform or (lambda text: text.strip())
         self.research_response = research_response
         self.review_response = review_response
+        self.plan_response = plan_response
+        self.structure_review_response = structure_review_response
         self.calls: list[tuple[StoryRequest, tuple[str, ...]]] = []
         self.polish_calls: list[str] = []
         self.research_calls: list[str] = []
         self.review_calls: list[str] = []
+        self.plan_calls: list[str] = []
+        self.structure_review_calls: list[str] = []
 
     def generate(self, request: StoryRequest, *, authorization: RemoteAuthorization | None = None,
                  duplicate_hints: tuple[str, ...] = ()) -> StoryResult:
@@ -115,9 +121,19 @@ class FakeLLMAdapter:
         authorization: object | None = None,
         cancel_event: object | None = None,
     ) -> str:
-        """Answer review prompts with a deterministic offline verdict."""
+        """Answer planning/review prompts with deterministic offline fixtures."""
         if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
             raise LLMError(LLMErrorCode.CANCELLED, "operation cancelled; caller may retain the source version")
+        if "故事規劃助手" in system_prompt:
+            self.plan_calls.append(user_prompt)
+            if self.plan_response is not None:
+                payload = self.plan_response
+                return payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+            return json.dumps(self._plan_fixture(user_prompt), ensure_ascii=False)
+        if "架構審查員" in system_prompt:
+            self.structure_review_calls.append(user_prompt)
+            payload = self.structure_review_response or {"status": "PASS", "reasons": []}
+            return payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         if "審查" in system_prompt or "review" in system_prompt.lower():
             self.review_calls.append(user_prompt)
             payload = self.review_response or {"status": "PASS", "reasons": []}
@@ -125,6 +141,45 @@ class FakeLLMAdapter:
         self.review_calls.append(user_prompt)
         payload = self.review_response or {"status": "NEEDS_REVISION", "reasons": ["fake provider requires an explicit review fixture"]}
         return json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _plan_fixture(user_prompt: str) -> dict[str, object]:
+        """Return a mode-shaped valid plan so offline flows need no network."""
+        idiom = "idiom-" in user_prompt
+        bedtime = "bedtime" in user_prompt
+        plan: dict[str, object] = {
+            "topic_type": "idiom_metaphor" if idiom else "imagery",
+            "interpretation": "依主題核心創作一則完整故事。",
+            "must_preserve": ["主題核心"],
+            "must_not_do": ["不加入驚嚇或暴力細節"],
+            "bedtime_adaptation": "",
+            "bedtime_template": None,
+            "small_problem": "",
+            "peak_position": None,
+            "resolution_position": None,
+            "refrain": "",
+            "landing_image": "",
+            "sensory_dimming": "",
+            "bridge_note": "",
+            "modern_usage_example": "",
+        }
+        if bedtime:
+            plan.update(
+                bedtime_adaptation="把主題縮小成睡前小問題，能量逐步往下走。",
+                bedtime_template="small_problem",
+                small_problem="主角遇到一個小小的困難，需要平和地解決。",
+                peak_position=0.6,
+                resolution_position=0.7,
+                refrain="晚安，慢慢來。",
+                landing_image="月光安靜地落在窗台上。",
+                sensory_dimming="燈光變柔、聲音變小、腳步變慢。",
+            )
+        if idiom:
+            plan.update(
+                bridge_note="先講典故核心，再自然走到成語寓意。",
+                modern_usage_example="在學校做勞作時，提醒自己恰如其分就好。",
+            )
+        return plan
 
     def polish_text(self, text: str, *, authorization: RemoteAuthorization | None = None,
                     cancel_event: object | None = None) -> str:

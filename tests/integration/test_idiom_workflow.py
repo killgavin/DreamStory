@@ -395,10 +395,13 @@ def test_original_bedtime_request_still_produces_four_phases(tmp_path: Path) -> 
     manifest = runner.jobs.load(outcome.job_id)
     assert outcome.state is JobState.DRAFT_READY
     assert manifest.research is None
-    assert manifest.review_status is None
+    assert manifest.plan is not None
+    assert manifest.review_status is ReviewStatus.PASS
     assert manifest.story is not None
     assert [segment.phase for segment in manifest.story.segments] == list(StoryPhase)
     assert fake.research_calls == []
+    assert len(fake.plan_calls) == 1
+    assert len(fake.structure_review_calls) == 1
     assert recorder.texts == []
 
 class ScriptedProvider:
@@ -415,6 +418,13 @@ class ScriptedProvider:
 
     def polish_text(self, text, *, authorization=None, cancel_event=None):  # noqa: ANN001
         return text
+
+    def complete_json(self, system_prompt, user_prompt, *, authorization=None, cancel_event=None):  # noqa: ANN001
+        # Planning/structure-review fixtures come from the offline fake.
+        return FakeLLMAdapter().complete_json(
+            system_prompt, user_prompt,
+            authorization=authorization, cancel_event=cancel_event,
+        )
 
 
 def test_revision_loop_is_bounded_and_keeps_the_best_available_draft(tmp_path: Path) -> None:

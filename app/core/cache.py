@@ -74,6 +74,8 @@ class CrossJobCache:
         model_version: str = "",
         processor_version: str = "v1",
         research_digest: str | None = None,
+        generation_flow_version: str | None = None,
+        plan_digest: str | None = None,
     ) -> str:
         """Build story identity, including rate only when it changes generation guidance.
 
@@ -112,6 +114,14 @@ class CrossJobCache:
             "model_version": model_version,
             "processor_version": processor_version,
         }
+        # The plan -> write -> review flow carries its own identity so a
+        # planned draft can never be served for a pre-planning request (or
+        # vice versa). Omitted values keep every legacy key byte-identical;
+        # prompt_version="v3" keeps its pacing meaning either way.
+        if generation_flow_version is not None:
+            identity["generation_flow_version"] = generation_flow_version
+        if plan_digest is not None:
+            identity["plan_digest"] = plan_digest
         if request.story_kind is StoryKind.IDIOM:
             identity["story_kind"] = StoryKind.IDIOM.value
             identity["research_digest"] = research_digest or "unverified"
@@ -144,6 +154,8 @@ class CrossJobCache:
         model_version: str = "",
         processor_version: str = "v1",
         research_digest: str | None = None,
+        generation_flow_version: str | None = None,
+        plan_digest: str | None = None,
     ) -> str:
         return cls.story_key(
             manifest.request,
@@ -152,6 +164,8 @@ class CrossJobCache:
             model_version=model_version,
             processor_version=processor_version,
             research_digest=research_digest,
+            generation_flow_version=generation_flow_version,
+            plan_digest=plan_digest,
         )
 
     @staticmethod

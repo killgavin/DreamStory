@@ -1,0 +1,505 @@
+"""Story planning, structure review and local text checks.
+
+Core logic: every generated story now follows one skeleton — topic reading
+plus planning, writing against the plan, structure review, and at most two
+bounded revisions. This module owns the plan/review prompt assembly, the
+deterministic parsing and mode validation of model output, and the local
+(repeated-sentence / over-long-sentence) checks that feed the same review
+reasons. ``StoryPlan`` itself lives in ``app.models`` with the other shared
+contracts (like ``IdiomResearch``) so requests and manifests can carry it
+without import cycles; it is re-exported here.
+
+Key risk: model output is untrusted. Bedtime constraints are enforced or
+stripped by mode in code, the idiom source handling is derived from the
+research verification status (never from the model), and guardrails for
+idiom-metaphor / knowledge / memory topics are appended deterministically
+so a forgetful planner cannot drop them.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from collections.abc import Mapping
+
+from app.models import (
+    BedtimeTemplate,
+    ContractError,
+    IdiomResearch,
+    NarrativeStyle,
+    ResearchVerificationStatus,
+    StoryKind,
+    StoryPlan,
+    StoryResult,
+    TopicType,
+)
+from app.story.prompts import load_prompt
+from app.story.validation import _research_evidence_block
+
+#: Identifies the plan -> write -> review generation flow in cache keys.
+#: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
+GENERATION_FLOW_VERSION = "plan-review-v1"
+PLAN_PROMPT_FILE = "story_plan_v1.txt"
+WRITING_PROMPT_FILE = "story_writing_v1.txt"
+STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
+
+#: A narration sentence longer than this is hard to read aloud in one breath.
+MAX_SENTENCE_CHARS = 80
+_MIN_REPEATED_SENTENCE_CHARS = 8
+
+_PLAN_FIELDS = frozenset({
+    "topic_type", "interpretation", "must_preserve", "must_not_do",
+    "bedtime_adaptation", "bedtime_template", "small_problem",
+    "peak_position", "resolution_position", "refrain", "landing_image",
+    "sensory_dimming", "bridge_note", "modern_usage_example",
+})
+_TOPIC_TYPE_LABELS = {
+    "意象": TopicType.IMAGERY,
+    "人物場景": TopicType.CHARACTER_SCENE,
+    "情節前提": TopicType.PLOT_PREMISE,
+    "情緒品格": TopicType.EMOTION_VIRTUE,
+    "成語寓意": TopicType.IDIOM_METAPHOR,
+    "知識問題": TopicType.KNOWLEDGE_QUESTION,
+    "個人回憶": TopicType.PERSONAL_MEMORY,
+}
+_TEMPLATE_LABELS = {
+    "出門回家": BedtimeTemplate.GO_AND_RETURN,
+    "小問題": BedtimeTemplate.SMALL_PROBLEM,
+    "晚安巡禮": BedtimeTemplate.GOODNIGHT_TOUR,
+    "圓形重複": BedtimeTemplate.CIRCULAR_REPEAT,
+}
+
+# Deterministic guardrails appended when the planner forgets them. Each entry
+# is (required keyword, guardrail text): if no must_not_do entry mentions the
+# keyword, the guardrail is added so writing/review always see it.
+_GUARDRAILS = {
+    TopicType.IDIOM_METAPHOR: (
+        "虛構",
+        "成語寓意只作虛構發想：標明是編的故事，不講成語出處、不編造典故。",
+    ),
+    TopicType.KNOWLEDGE_QUESTION: (
+        "未查證",
+        "知識主題不編造未查證的數據、年代或專有名詞細節。",
+    ),
+    TopicType.PERSONAL_MEMORY: (
+        "不補造",
+        "個人回憶不補造使用者沒提到的細節、人物或對話。",
+    ),
+}
+_UNVERIFIED_IDIOM_GUARDRAIL = (
+    "未查證",
+    "研究未查證：退回純寓意虛構，故事須明說是編的故事、不是成語由來，"
+    "不得宣稱根據原典改寫。",
+)
+
+
+class StoryPlanError(ValueError):
+    """Planning or structure-review output violates the deterministic contract."""
+
+    code = "STORY_PLAN_INVALID"
+
+
+def mode_key(story_kind: StoryKind | str, narrative_style: NarrativeStyle | str) -> str:
+    """Return the stable mode identifier used in prompts and fixtures."""
+    kind = StoryKind(story_kind)
+    style = NarrativeStyle(narrative_style)
+    if kind is StoryKind.IDIOM:
+        return "idiom-bedtime" if style is NarrativeStyle.BEDTIME else "idiom-standard"
+    return "original-bedtime" if style is NarrativeStyle.BEDTIME else "original-standard"
+
+
+def max_remote_llm_calls(story_kind: StoryKind | str) -> int:
+    """Worst-case logical LLM calls for one generate operation.
+
+    Original: plan 1 + writing up to 3 (initial + 2 revisions) + structure
+    review up to 3 = 7. Idiom adds one research call = 8. Cache hits and
+    early passes use fewer; transient-error HTTP retries are separate and
+    already bounded by the adapter contract.
+    """
+    return 8 if StoryKind(story_kind) is StoryKind.IDIOM else 7
+
+
+def remote_call_breakdown(story_kind: StoryKind | str) -> str:
+    """Human-readable worst-case call breakdown for the confirmation dialog."""
+    if StoryKind(story_kind) is StoryKind.IDIOM:
+        return "成語查證 1 次、故事規劃 1 次、寫作最多 3 次、架構審查最多 3 次"
+    return "故事規劃 1 次、寫作最多 3 次、架構審查最多 3 次"
+
+
+def planning_system_prompt() -> str:
+    return load_prompt(PLAN_PROMPT_FILE)
+
+
+def writing_guidance_prompt() -> str:
+    return load_prompt(WRITING_PROMPT_FILE)
+
+
+def structure_review_system_prompt() -> str:
+    return load_prompt(STRUCTURE_REVIEW_PROMPT_FILE)
+
+
+def planning_user_prompt(
+    *,
+    topic: str,
+    duration_min: int,
+    story_kind: StoryKind | str,
+    narrative_style: NarrativeStyle | str,
+    research: IdiomResearch | None = None,
+) -> str:
+    """Build the planning request with mode, topic and research evidence."""
+    kind = StoryKind(story_kind)
+    style = NarrativeStyle(narrative_style)
+    lines = [
+        f"【模式】{mode_key(kind, style)}",
+        f"主題：{topic}",
+        f"目標時長：{duration_min} 分鐘",
+        "語言：zh-TW",
+    ]
+    if kind is StoryKind.IDIOM:
+        lines.append(_research_evidence_block(research))
+        if research is None or research.verification_status is ResearchVerificationStatus.UNVERIFIED:
+            lines.append(
+                "研究狀態為未查證：規劃須退回純寓意虛構，並安排在故事中明說"
+                "這是編的故事、不是成語由來。"
+            )
+    if style is NarrativeStyle.BEDTIME:
+        lines.append(
+            "本模式為睡前故事：必須填 bedtime_template、small_problem、"
+            "peak_position（≤0.70）、resolution_position（≤0.75）、refrain、"
+            "landing_image、sensory_dimming 與 bedtime_adaptation。"
+        )
+    else:
+        lines.append(
+            "本模式不套睡前約束：bedtime_template、peak_position、"
+            "resolution_position 填 null，bedtime_adaptation、small_problem、"
+            "refrain、landing_image、sensory_dimming 填空字串。"
+        )
+    if kind is StoryKind.IDIOM:
+        lines.append("成語模式必須填 bridge_note（寓意橋接）與 modern_usage_example（現代用法例子）。")
+    lines.append(
+        "只輸出 JSON 物件，欄位：topic_type、interpretation、must_preserve、"
+        "must_not_do、bedtime_adaptation、bedtime_template、small_problem、"
+        "peak_position、resolution_position、refrain、landing_image、"
+        "sensory_dimming、bridge_note、modern_usage_example。"
+    )
+    return "\n".join(lines)
+
+
+def parse_story_plan(
+    payload: str | Mapping[str, object],
+    *,
+    story_kind: StoryKind | str,
+    narrative_style: NarrativeStyle | str,
+    research: IdiomResearch | None = None,
+) -> StoryPlan:
+    """Parse and mode-validate a planner payload into a ``StoryPlan``.
+
+    Core logic: unknown fields are rejected, Chinese enum labels and percent
+    positions are normalized, bedtime fields are required for bedtime modes
+    and stripped for standard idiom, and ``idiom_handling`` plus topic
+    guardrails are derived in code from the research status and topic type.
+    Key risk: a malformed plan must fail loudly here instead of silently
+    steering writing and review with half a plan.
+    """
+    kind = StoryKind(story_kind)
+    style = NarrativeStyle(narrative_style)
+    data = _coerce_object(payload, "故事規劃")
+    unknown = sorted(str(key) for key in data if key not in _PLAN_FIELDS)
+    if unknown:
+        raise StoryPlanError(f"STORY_PLAN_INVALID: 故事規劃包含未允許的欄位：{'、'.join(unknown)}")
+
+    topic_type = _parse_topic_type(data.get("topic_type"))
+    values: dict[str, object] = {
+        "topic_type": topic_type,
+        "interpretation": _required_text(data, "interpretation"),
+        "must_preserve": _text_list(data, "must_preserve"),
+        "must_not_do": list(_text_list(data, "must_not_do")),
+        "bedtime_adaptation": _optional_text(data, "bedtime_adaptation"),
+        "bedtime_template": _parse_template(data.get("bedtime_template")),
+        "small_problem": _optional_text(data, "small_problem"),
+        "peak_position": _parse_position(data.get("peak_position"), "peak_position"),
+        "resolution_position": _parse_position(data.get("resolution_position"), "resolution_position"),
+        "refrain": _optional_text(data, "refrain"),
+        "landing_image": _optional_text(data, "landing_image"),
+        "sensory_dimming": _optional_text(data, "sensory_dimming"),
+        "bridge_note": _optional_text(data, "bridge_note"),
+        "modern_usage_example": _optional_text(data, "modern_usage_example"),
+    }
+
+    if style is NarrativeStyle.BEDTIME:
+        missing = [
+            name for name in (
+                "bedtime_adaptation", "small_problem", "refrain",
+                "landing_image", "sensory_dimming",
+            )
+            if not str(values[name]).strip()
+        ]
+        if values["bedtime_template"] is None:
+            missing.append("bedtime_template")
+        if values["peak_position"] is None:
+            missing.append("peak_position")
+        if values["resolution_position"] is None:
+            missing.append("resolution_position")
+        if missing:
+            raise StoryPlanError(
+                "STORY_PLAN_INVALID: 睡前規劃缺少必要欄位：" + "、".join(missing)
+            )
+    else:
+        # Standard idiom never inherits bedtime constraints, even if the
+        # planner filled them in anyway.
+        values.update(
+            bedtime_adaptation="",
+            bedtime_template=None,
+            small_problem="",
+            peak_position=None,
+            resolution_position=None,
+            refrain="",
+            landing_image="",
+            sensory_dimming="",
+        )
+
+    idiom_handling = ""
+    if kind is StoryKind.IDIOM:
+        if not str(values["bridge_note"]).strip() or not str(values["modern_usage_example"]).strip():
+            raise StoryPlanError(
+                "STORY_PLAN_INVALID: 成語規劃必須包含 bridge_note 與 modern_usage_example"
+            )
+        status = research.verification_status if research is not None else ResearchVerificationStatus.UNVERIFIED
+        if status is ResearchVerificationStatus.VERIFIED:
+            idiom_handling = "verified_core_bridge"
+        elif status is ResearchVerificationStatus.PARTIAL:
+            idiom_handling = "partial_core_bridge"
+        else:
+            idiom_handling = "unverified_fictional_fallback"
+            _append_guardrail(values, *_UNVERIFIED_IDIOM_GUARDRAIL)
+    else:
+        values["bridge_note"] = ""
+        values["modern_usage_example"] = ""
+        guardrail = _GUARDRAILS.get(topic_type)
+        if guardrail is not None:
+            _append_guardrail(values, *guardrail)
+
+    values["must_not_do"] = tuple(values["must_not_do"])  # type: ignore[arg-type]
+    try:
+        return StoryPlan(idiom_handling=idiom_handling, **values)  # type: ignore[arg-type]
+    except ContractError as exc:
+        raise StoryPlanError(f"STORY_PLAN_INVALID: {exc}") from exc
+
+
+def plan_prompt_block(plan: StoryPlan) -> str:
+    """Render the plan as read-only writing/review context."""
+    lines = [
+        "\n【故事規劃】",
+        f"主題判讀：{plan.topic_type.value}",
+        f"理解方式：{plan.interpretation}",
+    ]
+    if plan.must_preserve:
+        lines.append("必須保留：")
+        lines.extend(f"- {item}" for item in plan.must_preserve)
+    if plan.must_not_do:
+        lines.append("不能做的事：")
+        lines.extend(f"- {item}" for item in plan.must_not_do)
+    if plan.bedtime_adaptation:
+        lines.append(f"睡前調整：{plan.bedtime_adaptation}")
+    if plan.bedtime_template is not None:
+        lines.append(f"睡前模板：{plan.bedtime_template.value}")
+    if plan.small_problem:
+        lines.append(f"小問題：{plan.small_problem}")
+    if plan.peak_position is not None:
+        lines.append(f"最刺激時刻位置：不晚於全篇 {plan.peak_position:.0%}")
+    if plan.resolution_position is not None:
+        lines.append(f"小問題解決位置：不晚於全篇 {plan.resolution_position:.0%}，之後不新增情節或人物")
+    if plan.refrain:
+        lines.append(f"重複安頓句（refrain）：{plan.refrain}")
+    if plan.landing_image:
+        lines.append(f"降落畫面：{plan.landing_image}")
+    if plan.sensory_dimming:
+        lines.append(f"感官漸弱：{plan.sensory_dimming}")
+    if plan.bridge_note:
+        lines.append(f"寓意橋接：{plan.bridge_note}")
+    if plan.modern_usage_example:
+        lines.append(f"現代用法例子方向：{plan.modern_usage_example}")
+    if plan.idiom_handling:
+        lines.append(f"成語處理方式（程式判定）：{plan.idiom_handling}")
+        if plan.idiom_handling == "unverified_fictional_fallback":
+            lines.append("研究未查證：故事須明說是編的故事、不是成語由來。")
+    return "\n".join(lines)
+
+
+def structure_review_user_prompt(
+    story: StoryResult,
+    *,
+    plan: StoryPlan,
+    story_kind: StoryKind | str,
+    narrative_style: NarrativeStyle | str,
+    research: IdiomResearch | None = None,
+) -> str:
+    """Build the structure-review request from plan, research and draft."""
+    kind = StoryKind(story_kind)
+    lines = [
+        f"【模式】{mode_key(kind, narrative_style)}",
+        plan_prompt_block(plan),
+    ]
+    if kind is StoryKind.IDIOM:
+        lines.append(_research_evidence_block(research))
+    lines.append("\n【故事草稿】")
+    lines.append(f"標題：{story.title}")
+    for segment in story.segments:
+        phase = segment.phase.value if segment.phase is not None else "（未標階段）"
+        lines.append(f"[{segment.index}][{phase}] {segment.text}")
+    lines.append('\n只輸出 JSON：{"status":"PASS|NEEDS_REVISION","reasons":["..."]}')
+    return "\n".join(lines)
+
+
+def parse_structure_review(payload: str | Mapping[str, object]) -> tuple[bool, tuple[str, ...]]:
+    """Parse a structure-review verdict; invalid output raises StoryPlanError."""
+    data = _coerce_object(payload, "架構審查")
+    status = data.get("status")
+    if status not in {"PASS", "NEEDS_REVISION"}:
+        raise StoryPlanError("STORY_PLAN_INVALID: 架構審查 status 必須是 PASS 或 NEEDS_REVISION")
+    reasons = _text_list(data, "reasons")
+    if status == "PASS":
+        return True, ()
+    return False, reasons or ("架構審查未通過，但未提供具體原因。",)
+
+
+def local_text_reasons(story: StoryResult, *, refrain: str = "") -> tuple[str, ...]:
+    """Deterministic repeated-sentence and over-long-sentence checks.
+
+    Core logic: sentences are split on Chinese/ASCII terminators and compared
+    after whitespace/punctuation normalization; the planned refrain is exempt
+    because its repetition is intentional. Findings become review reasons so
+    the bounded revision loop can act on them instead of rejecting the draft.
+    """
+    sentences = _split_sentences("".join(segment.text for segment in story.segments))
+    refrain_key = _normalize_sentence(refrain)
+    reasons: list[str] = []
+    counts = Counter(
+        key for key in (_normalize_sentence(sentence) for sentence in sentences)
+        if len(key) >= _MIN_REPEATED_SENTENCE_CHARS
+        and key != refrain_key
+        and not (refrain_key and refrain_key in key)
+    )
+    for key, count in counts.items():
+        if count > 1:
+            reasons.append(f"句子重複出現 {count} 次：「{key[:24]}…」，請改寫或刪除重複內容（refrain 除外）。")
+    for sentence in sentences:
+        if len(sentence.strip()) > MAX_SENTENCE_CHARS:
+            reasons.append(
+                f"單句過長（{len(sentence.strip())} 字，超過 {MAX_SENTENCE_CHARS} 字）："
+                f"「{sentence.strip()[:24]}…」，請拆成較短的句子方便朗讀。"
+            )
+    return tuple(dict.fromkeys(reasons))
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[。！？!?…])|\n+", text)
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _normalize_sentence(sentence: str) -> str:
+    return re.sub(r"[\s，。！？!?…、；：,.\"'「」『』（）()]+", "", sentence)
+
+
+def _append_guardrail(values: dict[str, object], keyword: str, text: str) -> None:
+    notes = values["must_not_do"]
+    assert isinstance(notes, list)
+    if not any(keyword in note for note in notes):
+        notes.append(text)
+
+
+def _coerce_object(payload: str | Mapping[str, object], label: str) -> Mapping[str, object]:
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise StoryPlanError(f"STORY_PLAN_INVALID: {label}回傳的內容不是有效 JSON") from exc
+        if not isinstance(parsed, dict):
+            raise StoryPlanError(f"STORY_PLAN_INVALID: {label}回傳的 JSON 必須是物件")
+        return parsed
+    if isinstance(payload, Mapping):
+        return payload
+    raise StoryPlanError(f"STORY_PLAN_INVALID: {label}回傳的內容必須是 JSON 字串或物件")
+
+
+def _required_text(data: Mapping[str, object], name: str) -> str:
+    value = data.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise StoryPlanError(f"STORY_PLAN_INVALID: 故事規劃缺少必要欄位 {name}")
+    return value.strip()
+
+
+def _optional_text(data: Mapping[str, object], name: str) -> str:
+    value = data.get(name, "")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise StoryPlanError(f"STORY_PLAN_INVALID: 故事規劃欄位 {name} 必須是文字")
+    return value.strip()
+
+
+def _text_list(data: Mapping[str, object], name: str) -> tuple[str, ...]:
+    value = data.get(name, ())
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise StoryPlanError(f"STORY_PLAN_INVALID: 欄位 {name} 必須是字串陣列")
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        raise StoryPlanError(f"STORY_PLAN_INVALID: 欄位 {name} 的每個項目都必須是非空字串")
+    return tuple(item.strip() for item in value)
+
+
+def _parse_topic_type(value: object) -> TopicType:
+    if isinstance(value, str):
+        text = value.strip()
+        if text in _TOPIC_TYPE_LABELS:
+            return _TOPIC_TYPE_LABELS[text]
+        try:
+            return TopicType(text)
+        except ValueError:
+            pass
+    raise StoryPlanError("STORY_PLAN_INVALID: 故事規劃 topic_type 不在允許範圍")
+
+
+def _parse_template(value: object) -> BedtimeTemplate | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text in _TEMPLATE_LABELS:
+            return _TEMPLATE_LABELS[text]
+        try:
+            return BedtimeTemplate(text)
+        except ValueError:
+            pass
+    raise StoryPlanError("STORY_PLAN_INVALID: 故事規劃 bedtime_template 不在允許範圍")
+
+
+def _parse_position(value: object, name: str) -> float | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StoryPlanError(f"STORY_PLAN_INVALID: 故事規劃 {name} 必須是數字")
+    position = float(value)
+    if 1 < position <= 100:  # tolerate percent form, e.g. 70 for 0.70
+        position /= 100
+    return position
+
+
+__all__ = [
+    "GENERATION_FLOW_VERSION",
+    "MAX_SENTENCE_CHARS",
+    "StoryPlan",
+    "StoryPlanError",
+    "local_text_reasons",
+    "max_remote_llm_calls",
+    "mode_key",
+    "parse_story_plan",
+    "parse_structure_review",
+    "plan_prompt_block",
+    "planning_system_prompt",
+    "planning_user_prompt",
+    "remote_call_breakdown",
+    "structure_review_system_prompt",
+    "structure_review_user_prompt",
+    "writing_guidance_prompt",
+]

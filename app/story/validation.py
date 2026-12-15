@@ -285,11 +285,22 @@ def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str
         suffix += "\n".join(f"- {hint}" for hint in hints)
     else:
         suffix += "（目前沒有先前作品訊號。）"
+    if request.revision_notes:
+        suffix += (
+            "\n\n【修正要求】上一稿未通過架構審查，請針對下列問題修正；"
+            "不得因此違反規劃的 must_not_do：\n"
+            + "\n".join(f"- {note}" for note in request.revision_notes)
+        )
+    plan_block = ""
+    if request.plan is not None:
+        from app.story.planning import plan_prompt_block, writing_guidance_prompt
+
+        plan_block = f"\n{writing_guidance_prompt()}{plan_prompt_block(request.plan)}"
     schema = json.dumps(story_json_schema(), ensure_ascii=False, separators=(",", ":"))
     return (
         f"{base}\n\n故事主題：{request.topic}\n目標時長：{request.duration_min} 分鐘"
         f"{length_guidance}"
-        f"\n語言：{request.locale}{suffix}\n\n輸出 JSON Schema：\n{schema}"
+        f"\n語言：{request.locale}{plan_block}{suffix}\n\n輸出 JSON Schema：\n{schema}"
     )
 
 
@@ -374,11 +385,16 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
             "不得因此新增或改寫原典史實：\n"
             + "\n".join(f"- {note}" for note in request.revision_notes)
         )
+    plan_block = ""
+    if request.plan is not None:
+        from app.story.planning import plan_prompt_block, writing_guidance_prompt
+
+        plan_block = f"\n{writing_guidance_prompt()}{plan_prompt_block(request.plan)}"
     schema = json.dumps(idiom_json_schema(require_phases=bedtime), ensure_ascii=False, separators=(",", ":"))
     return (
         f"{base}\n\n成語：{request.topic}\n目標時長：{request.duration_min} 分鐘"
         f"{length_guidance}"
-        f"\n語言：{request.locale}{_research_evidence_block(request.research)}{suffix}"
+        f"\n語言：{request.locale}{_research_evidence_block(request.research)}{plan_block}{suffix}"
         f"\n\n輸出 JSON Schema：\n{schema}"
     )
 

@@ -31,6 +31,7 @@ from app.models import (
     SegmentState,
     SourceType,
     StoryKind,
+    StoryPlan,
     StoryResult,
     StorySegment,
     Storyboard,
@@ -367,6 +368,26 @@ class JobStore:
         if not isinstance(research, IdiomResearch):
             raise ValueError("research must use the shared idiom research contract")
         updated = replace(manifest, research=research, updated_at=utc_now())
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
+    def save_plan(self, job_id: str, plan: StoryPlan) -> JobManifest:
+        """Persist the planning snapshot before writing begins.
+
+        Core logic: the plan is saved separately from story text (like the
+        research snapshot) so writing, structure review and later history
+        inspection all trace back to the exact plan that was used. Editing
+        the draft later keeps the snapshot as history; only the review
+        status and storyboard are invalidated by edits.
+        Key risk: only prompt/generate jobs have plans; imported-text work
+        must never gain one implicitly.
+        """
+        manifest = self.load(job_id)
+        if manifest.request.processing_mode is not ProcessingMode.GENERATE:
+            raise ValueError("plan can only be stored for generate jobs")
+        if not isinstance(plan, StoryPlan):
+            raise ValueError("plan must use the shared story plan contract")
+        updated = replace(manifest, plan=plan, updated_at=utc_now())
         write_manifest(updated, self.manifest_path(job_id))
         return updated
 

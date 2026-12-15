@@ -215,6 +215,12 @@ def test_generation_failure_can_retry_before_a_draft_is_saved(tmp_path: Path) ->
         def polish_text(self, text, *, authorization=None, cancel_event=None):
             return text
 
+        def complete_json(self, system_prompt, user_prompt, *, authorization=None, cancel_event=None):
+            return self.fake.complete_json(
+                system_prompt, user_prompt,
+                authorization=authorization, cancel_event=cancel_event,
+            )
+
     provider = FailOnce()
     runner = JobRunner(paths, make_settings(output_dir), story_service=LLMGenerationService(provider))
     events: list[dict[str, object]] = []
@@ -251,6 +257,12 @@ def test_llm_failure_diagnostics_are_persisted_on_the_job(tmp_path: Path) -> Non
             if self.calls == 1:
                 raise LLMError(LLMErrorCode.REQUEST_TIMEOUT, "overall request deadline expired", diagnostics)
             return self.fake.generate(request, authorization=authorization, duplicate_hints=duplicate_hints)
+
+        def complete_json(self, system_prompt, user_prompt, *, authorization=None, cancel_event=None):
+            return self.fake.complete_json(
+                system_prompt, user_prompt,
+                authorization=authorization, cancel_event=cancel_event,
+            )
 
     provider = FailingProvider()
     runner = JobRunner(paths, make_settings(output_dir), story_service=LLMGenerationService(provider))

@@ -748,3 +748,23 @@ class LLMGenerationService:
         if method is None:
             raise LLMError(LLMErrorCode.API_ERROR, "configured story provider does not support polish mode")
         return method(text, authorization=authorization, cancel_event=cancel_event)
+
+    def complete_json(self, system_prompt: str, user_prompt: str, *,
+                      authorization: RemoteAuthorization | None = None,
+                      cancel_event: object | None = None) -> str:
+        """Delegate one planning/review JSON call to the configured provider.
+
+        Core logic: planning and structure review share the provider's
+        authorization-gated ``complete_json`` channel; a provider without it
+        fails loudly instead of silently skipping a stage.
+        """
+        method = getattr(self.provider, "complete_json", None)
+        if method is None:
+            raise LLMError(
+                LLMErrorCode.API_ERROR,
+                "configured story provider does not support planning/review calls",
+            )
+        return method(
+            system_prompt, user_prompt,
+            authorization=authorization, cancel_event=cancel_event,
+        )

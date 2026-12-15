@@ -39,6 +39,9 @@ def self_check() -> int:
         load_prompt("idiom_bedtime_story_v1.txt")
         load_prompt("idiom_review_v1.txt")
         load_prompt("idiom_research_v1.txt")
+        load_prompt("story_plan_v1.txt")
+        load_prompt("story_writing_v1.txt")
+        load_prompt("story_structure_review_v1.txt")
     except Exception:
         failures.append("packaged prompt resources are unavailable")
     if failures:

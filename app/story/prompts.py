@@ -21,6 +21,9 @@ _PROMPT_FILES = frozenset({
     "idiom_bedtime_story_v1.txt",
     "idiom_review_v1.txt",
     "idiom_research_v1.txt",
+    "story_plan_v1.txt",
+    "story_writing_v1.txt",
+    "story_structure_review_v1.txt",
 })
 
 

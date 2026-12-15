@@ -177,6 +177,34 @@ class TTSProvider(StrEnum):
     AZURE = "azure"
 
 
+class TopicType(StrEnum):
+    """Planning-stage reading of a free-form topic; never a UI category.
+
+    Core logic: the planner classifies what the user typed (an image, an
+    idiom, a knowledge question, a memory...) so writing rules can follow
+    the topic instead of forcing the user to pick a mode first.
+    Key risk: idiom-metaphor and knowledge topics must not be written as
+    verified facts; the plan records that boundary in ``must_not_do``.
+    """
+
+    IMAGERY = "imagery"
+    CHARACTER_SCENE = "character_scene"
+    PLOT_PREMISE = "plot_premise"
+    EMOTION_VIRTUE = "emotion_virtue"
+    IDIOM_METAPHOR = "idiom_metaphor"
+    KNOWLEDGE_QUESTION = "knowledge_question"
+    PERSONAL_MEMORY = "personal_memory"
+
+
+class BedtimeTemplate(StrEnum):
+    """Bedtime story shape chosen during planning."""
+
+    GO_AND_RETURN = "go_and_return"
+    SMALL_PROBLEM = "small_problem"
+    GOODNIGHT_TOUR = "goodnight_tour"
+    CIRCULAR_REPEAT = "circular_repeat"
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -337,6 +365,109 @@ class IdiomResearch:
 
 
 @dataclass(frozen=True)
+class StoryPlan:
+    """Planning snapshot shared by writing and structure review.
+
+    Core logic: one immutable plan carries the topic reading
+    (``topic_type``/``interpretation``/``must_preserve``/``must_not_do``/
+    ``bedtime_adaptation``), the bedtime shape (template, small problem,
+    peak/resolution positions, refrain, landing image, sensory dimming)
+    and, for idiom modes, the meaning bridge plus a modern usage example.
+    The same snapshot is persisted in the manifest so a draft can always be
+    traced back to the plan it was written and reviewed against.
+    Key risk: bedtime fields stay empty for standard idiom stories so the
+    general idiom mode never inherits bedtime constraints by accident, and
+    ``idiom_handling`` is set by code from the research status, never
+    trusted from the model.
+    """
+
+    topic_type: str
+    interpretation: str
+    must_preserve: tuple[str, ...] = ()
+    must_not_do: tuple[str, ...] = ()
+    bedtime_adaptation: str = ""
+    bedtime_template: str | None = None
+    small_problem: str = ""
+    peak_position: float | None = None
+    resolution_position: float | None = None
+    refrain: str = ""
+    landing_image: str = ""
+    sensory_dimming: str = ""
+    bridge_note: str = ""
+    modern_usage_example: str = ""
+    idiom_handling: str = ""
+    plan_version: str = "plan-v1"
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "topic_type", TopicType(self.topic_type))
+        except ValueError as exc:
+            raise ContractError("unsupported topic type") from exc
+        if not isinstance(self.interpretation, str) or not self.interpretation.strip():
+            raise ContractError("story plan interpretation is required")
+        for name in ("must_preserve", "must_not_do"):
+            values = getattr(self, name)
+            if not isinstance(values, (list, tuple)):
+                raise ContractError(f"story plan {name} must be a sequence")
+            if any(not isinstance(item, str) or not item.strip() for item in values):
+                raise ContractError(f"story plan {name} entries must be nonempty strings")
+            object.__setattr__(self, name, tuple(item.strip() for item in values))
+        for name in (
+            "bedtime_adaptation", "small_problem", "refrain", "landing_image",
+            "sensory_dimming", "bridge_note", "modern_usage_example",
+            "idiom_handling", "plan_version",
+        ):
+            if not isinstance(getattr(self, name), str):
+                raise ContractError(f"story plan {name} must be text")
+        if not self.plan_version.strip():
+            raise ContractError("story plan version is required")
+        if self.bedtime_template is not None:
+            try:
+                object.__setattr__(self, "bedtime_template", BedtimeTemplate(self.bedtime_template))
+            except ValueError as exc:
+                raise ContractError("unsupported bedtime template") from exc
+        for name, bound in (("peak_position", 0.70), ("resolution_position", 0.75)):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ContractError(f"story plan {name} must be a number")
+            if not 0 < float(value) <= bound:
+                raise ContractError(f"story plan {name} must be within (0, {bound}]")
+            object.__setattr__(self, name, float(value))
+        if (
+            self.peak_position is not None
+            and self.resolution_position is not None
+            and self.resolution_position < self.peak_position
+        ):
+            raise ContractError("story plan resolution cannot precede the peak")
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_primitive(self)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> StoryPlan:
+        return cls(
+            topic_type=value["topic_type"],
+            interpretation=value["interpretation"],
+            must_preserve=tuple(value.get("must_preserve", ())),
+            must_not_do=tuple(value.get("must_not_do", ())),
+            bedtime_adaptation=value.get("bedtime_adaptation", ""),
+            bedtime_template=value.get("bedtime_template"),
+            small_problem=value.get("small_problem", ""),
+            peak_position=value.get("peak_position"),
+            resolution_position=value.get("resolution_position"),
+            refrain=value.get("refrain", ""),
+            landing_image=value.get("landing_image", ""),
+            sensory_dimming=value.get("sensory_dimming", ""),
+            bridge_note=value.get("bridge_note", ""),
+            modern_usage_example=value.get("modern_usage_example", ""),
+            idiom_handling=value.get("idiom_handling", ""),
+            plan_version=value.get("plan_version", "plan-v1"),
+        )
+
+
+@dataclass(frozen=True)
 class StoryRequest:
     topic: str
     duration_min: int = 15
@@ -348,6 +479,7 @@ class StoryRequest:
     research: IdiomResearch | None = None
     revision_notes: tuple[str, ...] = ()
     narrative_style: str | None = None
+    plan: StoryPlan | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not 1 <= len(self.topic.strip()) <= 100:
@@ -373,6 +505,8 @@ class StoryRequest:
             raise ContractError("research must use the shared idiom research contract")
         if self.research is not None and self.story_kind is not StoryKind.IDIOM:
             raise ContractError("research is only valid for idiom stories")
+        if self.plan is not None and not isinstance(self.plan, StoryPlan):
+            raise ContractError("plan must use the shared story plan contract")
         notes = tuple(self.revision_notes)
         if any(not isinstance(item, str) or not item.strip() for item in notes):
             raise ContractError("revision notes must be nonempty strings")
@@ -971,6 +1105,7 @@ class JobManifest:
     tts_region: str | None = None
     research: IdiomResearch | None = None
     storyboard: Storyboard | None = None
+    plan: StoryPlan | None = None
     review_status: str | None = None
     review_reasons: tuple[str, ...] = ()
 
@@ -1033,6 +1168,8 @@ class JobManifest:
             raise ContractError("manifest research must use the idiom research contract")
         if self.research is not None and self.request.story_kind is not StoryKind.IDIOM:
             raise ContractError("manifest research is only valid for idiom jobs")
+        if self.plan is not None and not isinstance(self.plan, StoryPlan):
+            raise ContractError("manifest plan must use the story plan contract")
         if self.storyboard is not None:
             if not isinstance(self.storyboard, Storyboard):
                 raise ContractError("manifest storyboard must use the storyboard contract")
@@ -1078,6 +1215,7 @@ class JobManifest:
             "tts_region": self.tts_region,
             "research": to_primitive(self.research),
             "storyboard": to_primitive(self.storyboard),
+            "plan": to_primitive(self.plan),
             "review_status": self.review_status.value if self.review_status is not None else None,
             "review_reasons": list(self.review_reasons),
         }
@@ -1122,6 +1260,7 @@ class JobManifest:
             tts_region=value.get("tts_region"),
             research=IdiomResearch.from_dict(value["research"]) if value.get("research") else None,
             storyboard=Storyboard.from_dict(value["storyboard"]) if value.get("storyboard") else None,
+            plan=StoryPlan.from_dict(value["plan"]) if value.get("plan") else None,
             review_status=value.get("review_status"),
             review_reasons=tuple(value.get("review_reasons", ())),
         )

@@ -42,6 +42,7 @@ from app.tts.duration import (
     pacing_policy_for_prompt_version,
 )
 from app.imports.text_source import read_txt
+from app.story.planning import max_remote_llm_calls, remote_call_breakdown
 from app.story.storyboard import storyboard_is_current, storyboard_to_markdown
 from app.story.validation import StoryValidationError, validate_topic
 
@@ -530,17 +531,26 @@ class MainWindow:
 
     @classmethod
     def _review_status_text(cls, manifest: JobManifest | None, *, story_kind: StoryKind | None = None) -> str:
-        """Format the review label; ORIGINAL jobs report the feature as not applicable."""
+        """Format the review label for every generated mode.
+
+        Legacy original jobs without a saved review keep the historical
+        not-applicable text; new original drafts show their structure-review
+        status, and idiom jobs additionally show the research label.
+        """
         kind = manifest.request.story_kind if manifest is not None else (story_kind or StoryKind.ORIGINAL)
-        if kind is not StoryKind.IDIOM:
-            return "審查狀態：不適用（原創睡前故事）"
         if manifest is None:
+            if kind is not StoryKind.IDIOM:
+                return "審查狀態：不適用（原創睡前故事）"
             return "審查狀態：尚未產生。"
+        if kind is not StoryKind.IDIOM and manifest.review_status is None:
+            return "審查狀態：不適用（原創睡前故事）"
         status = manifest.review_status or ReviewStatus.UNVERIFIED
         text = f"審查狀態：{status.value}"
         if manifest.review_reasons:
             text += f"（{manifest.review_reasons[0]}）"
-        return f"{text}｜查證：{cls._research_label(manifest.research)}"
+        if kind is StoryKind.IDIOM:
+            return f"{text}｜查證：{cls._research_label(manifest.research)}"
+        return text
 
     def _current_manifest_for_draft(self) -> JobManifest | None:
         job_id = self._current_draft_job_id
@@ -837,12 +847,12 @@ class MainWindow:
         except (ValueError, TypeError):
             self._show_error("REQUEST_INVALID")
             return
-        authorization = self._prepare_llm_authorization()
+        authorization = self._prepare_llm_authorization(story_kind)
         if authorization is None:
             return
         self._launch_job(request=request, action="generate_draft", authorization=authorization)
 
-    def _prepare_llm_authorization(self) -> RemoteAuthorization | None:
+    def _prepare_llm_authorization(self, story_kind: StoryKind = StoryKind.ORIGINAL) -> RemoteAuthorization | None:
         base_url = self.settings.llm.base_url.strip()
         try:
             parsed = urlsplit(base_url)
@@ -859,6 +869,9 @@ class MainWindow:
         if not is_loopback and not messagebox.askyesno(
             "確認遠端 LLM 故事生成",
             f"這次會將主題文字與生成要求送到 {host}，並使用設定的 LLM API Key。\n\n"
+            f"本次操作最多送出 {max_remote_llm_calls(story_kind)} 次 LLM 呼叫"
+            f"（{remote_call_breakdown(story_kind)}）；提早通過審查或命中快取時會更少。"
+            "每次呼叫遇暫時性錯誤時，最多再重試 2 次。\n\n"
             "只有在你已核實此服務符合 NT$0 費用與額度政策時才繼續；費用或額度未知時請取消。\n"
             "是否繼續？",
             parent=self.root,
@@ -1101,7 +1114,7 @@ class MainWindow:
             manifest and manifest.request.source_type is SourceType.PROMPT and manifest.story is None
         )
         if retrying_story_generation:
-            authorization = self._prepare_llm_authorization()
+            authorization = self._prepare_llm_authorization(manifest.request.story_kind if manifest else StoryKind.ORIGINAL)
             if authorization is None:
                 return
         if not retrying_story_generation and self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
