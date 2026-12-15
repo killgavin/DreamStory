@@ -27,6 +27,9 @@ from app.models import (
     BedtimeTemplate,
     ContractError,
     IdiomResearch,
+    MusicCue,
+    MusicMood,
+    MusicTexture,
     NarrativeStyle,
     ResearchVerificationStatus,
     StoryKind,
@@ -52,7 +55,7 @@ _PLAN_FIELDS = frozenset({
     "topic_type", "interpretation", "must_preserve", "must_not_do",
     "bedtime_adaptation", "bedtime_template", "small_problem",
     "peak_position", "resolution_position", "refrain", "landing_image",
-    "sensory_dimming", "bridge_note", "modern_usage_example",
+    "sensory_dimming", "bridge_note", "modern_usage_example", "music",
 })
 _TOPIC_TYPE_LABELS = {
     "意象": TopicType.IMAGERY,
@@ -62,6 +65,24 @@ _TOPIC_TYPE_LABELS = {
     "成語寓意": TopicType.IDIOM_METAPHOR,
     "知識問題": TopicType.KNOWLEDGE_QUESTION,
     "個人回憶": TopicType.PERSONAL_MEMORY,
+}
+_MOOD_LABELS = {
+    "溫暖": MusicMood.WARM,
+    "寧靜": MusicMood.CALM,
+    "好奇": MusicMood.CURIOUS,
+    "微微緊張": MusicMood.GENTLE_TENSION,
+    "輕微緊張": MusicMood.GENTLE_TENSION,
+}
+_TEXTURE_LABELS = {
+    "無": MusicTexture.NONE,
+    "海浪呼吸": MusicTexture.OCEAN_BREATH,
+    "海浪": MusicTexture.OCEAN_BREATH,
+    "細雨沙沙": MusicTexture.RAIN_SOFT,
+    "細雨": MusicTexture.RAIN_SOFT,
+    "森林微風": MusicTexture.FOREST_BREEZE,
+    "微風": MusicTexture.FOREST_BREEZE,
+    "夜晚蟲鳴": MusicTexture.NIGHT_CRICKETS,
+    "蟲鳴": MusicTexture.NIGHT_CRICKETS,
 }
 _TEMPLATE_LABELS = {
     "出門回家": BedtimeTemplate.GO_AND_RETURN,
@@ -199,7 +220,14 @@ def planning_user_prompt(
         "只輸出 JSON 物件，欄位：topic_type、interpretation、must_preserve、"
         "must_not_do、bedtime_adaptation、bedtime_template、small_problem、"
         "peak_position、resolution_position、refrain、landing_image、"
-        "sensory_dimming、bridge_note、modern_usage_example。"
+        "sensory_dimming、bridge_note、modern_usage_example、music。"
+    )
+    lines.append(
+        "music 為配樂提示物件（不影響故事文字）：mood 只能是 warm／calm／curious／gentle_tension，"
+        "texture 只能是 none／ocean_breath／rain_soft／forest_breeze／night_crickets，"
+        "tempo_bpm 32–52，brightness 與 melody_density 0–1，"
+        "phase_intensity 為四個 0–1 數字（opening／exploration／winding_down／ending 強度，"
+        "睡前故事 ending 應最低）。依場景與情緒選值，例如海邊 ocean_breath、雨夜 rain_soft。"
     )
     return "\n".join(lines)
 
@@ -243,6 +271,7 @@ def parse_story_plan(
         "sensory_dimming": _optional_text(data, "sensory_dimming"),
         "bridge_note": _optional_text(data, "bridge_note"),
         "modern_usage_example": _optional_text(data, "modern_usage_example"),
+        "music": _parse_music_cue(data.get("music")),
     }
 
     if style is NarrativeStyle.BEDTIME:
@@ -531,6 +560,52 @@ def _parse_position(value: object, name: str) -> float | None:
     if 1 < position <= 100:  # tolerate percent form, e.g. 70 for 0.70
         position /= 100
     return position
+
+
+def _parse_music_cue(value: object) -> MusicCue:
+    """Normalize the optional music cue; bad values fall back, never fail the plan.
+
+    Core logic: Chinese labels map to enums, numbers are clamped by
+    ``MusicCue`` itself, and anything unusable degrades to the default cue
+    so a sloppy planner cannot break story generation over background music.
+    """
+    if not isinstance(value, Mapping):
+        return MusicCue()
+    mood = _enum_or_default(value.get("mood"), _MOOD_LABELS, MusicMood, MusicMood.WARM)
+    texture = _enum_or_default(value.get("texture"), _TEXTURE_LABELS, MusicTexture, MusicTexture.NONE)
+    intensity = value.get("phase_intensity")
+    if not isinstance(intensity, (list, tuple)) or len(intensity) != 4:
+        intensity = (0.55, 0.75, 0.45, 0.25)
+    try:
+        return MusicCue(
+            mood=mood,
+            texture=texture,
+            tempo_bpm=_number_or(value.get("tempo_bpm"), 40.0),
+            brightness=_number_or(value.get("brightness"), 0.5),
+            melody_density=_number_or(value.get("melody_density"), 0.4),
+            phase_intensity=tuple(_number_or(item, fallback) for item, fallback in zip(intensity, (0.55, 0.75, 0.45, 0.25))),
+            source="plan",
+        )
+    except ContractError:
+        return MusicCue()
+
+
+def _enum_or_default(value: object, labels: Mapping[str, object], enum_type: type, default: object) -> object:
+    if isinstance(value, str):
+        text = value.strip()
+        if text in labels:
+            return labels[text]
+        try:
+            return enum_type(text)  # type: ignore[operator]
+        except ValueError:
+            return default
+    return default
+
+
+def _number_or(value: object, fallback: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return fallback
+    return float(value)
 
 
 __all__ = [

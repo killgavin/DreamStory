@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from app.audio.bgm import BGM_VERSION, synthesize_bgm_wav
-from app.models import safe_error_detail
+from app.models import MusicCue, safe_error_detail
 from app.tts.errors import TTSValidationError
 from app.tts.providers import _validate_wav
 
@@ -106,6 +106,8 @@ class AudioProcessor:
         background_music: bool = False,
         background_music_seed: str = "",
         background_music_volume_db: float = BGM_LEVEL_DB,
+        background_music_cue: MusicCue | None = None,
+        background_music_phase_fractions: Sequence[float] | None = None,
     ) -> AudioOutput:
         """Merge WAV segments and atomically replace output only after validation.
 
@@ -150,7 +152,11 @@ class AudioProcessor:
                 if background_music:
                     try:
                         bgm_wav = synthesize_bgm_wav(
-                            work_dir / "bgm.wav", sum(durations), seed=background_music_seed
+                            work_dir / "bgm.wav",
+                            sum(durations),
+                            seed=background_music_seed,
+                            cue=background_music_cue,
+                            phase_fractions=background_music_phase_fractions,
                         )
                         duration = self._encode_mp3_with_bgm(
                             merged_wav, bgm_wav, staged_mp3, durations,

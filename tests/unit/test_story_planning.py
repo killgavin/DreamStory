@@ -405,3 +405,36 @@ def test_local_text_checks_flag_de_density_but_not_normal_text() -> None:
         metadata={"characters": []},
     )
     assert not any("的" in reason for reason in local_text_reasons(normal))
+
+
+def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
+    plan = parse_story_plan(
+        bedtime_plan_payload(music={
+            "mood": "寧靜", "texture": "海浪呼吸", "tempo_bpm": 99,
+            "brightness": 2, "melody_density": -1,
+            "phase_intensity": [0.5, 0.9, 0.4, 0.1],
+        }),
+        story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    assert plan.music.mood.value == "calm"
+    assert plan.music.texture.value == "ocean_breath"
+    assert plan.music.tempo_bpm == 52.0
+    assert plan.music.brightness == 1.0
+    assert plan.music.melody_density == 0.0
+    assert plan.music.phase_intensity == (0.5, 0.9, 0.4, 0.1)
+    assert plan.music.source == "plan"
+    # Missing or malformed music never fails the plan; it falls back.
+    legacy = parse_story_plan(
+        bedtime_plan_payload(), story_kind=StoryKind.ORIGINAL, narrative_style=NarrativeStyle.BEDTIME
+    )
+    assert legacy.music.source == "default"
+    junk = parse_story_plan(
+        bedtime_plan_payload(music="junk"), story_kind=StoryKind.ORIGINAL, narrative_style=NarrativeStyle.BEDTIME
+    )
+    assert junk.music.source == "default"
+    # Plan snapshot round-trips through the manifest contract.
+    from app.models import StoryPlan
+
+    assert StoryPlan.from_dict(plan.to_dict()).music == plan.music
+    assert StoryPlan.from_dict(legacy.to_dict()).music == legacy.music

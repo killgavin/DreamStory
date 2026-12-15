@@ -205,6 +205,25 @@ class BedtimeTemplate(StrEnum):
     CIRCULAR_REPEAT = "circular_repeat"
 
 
+class MusicMood(StrEnum):
+    """Overall background-music mood chosen from the story content."""
+
+    WARM = "warm"
+    CALM = "calm"
+    CURIOUS = "curious"
+    GENTLE_TENSION = "gentle_tension"
+
+
+class MusicTexture(StrEnum):
+    """Programmatically synthesizable scene texture under the music bed."""
+
+    NONE = "none"
+    OCEAN_BREATH = "ocean_breath"
+    RAIN_SOFT = "rain_soft"
+    FOREST_BREEZE = "forest_breeze"
+    NIGHT_CRICKETS = "night_crickets"
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -365,6 +384,78 @@ class IdiomResearch:
 
 
 @dataclass(frozen=True)
+class MusicCue:
+    """Content-driven background-music parameters from the planning stage.
+
+    Core logic: the planner fills this in during the existing planning call
+    (no extra LLM call), and ``app.audio.bgm`` maps it onto local synthesis:
+    mood/texture pick the colour, tempo/brightness/melody_density shape the
+    bed, and ``phase_intensity`` (opening/exploration/winding_down/ending)
+    drives the emotional curve. The rhythm modulation itself always slows
+    across phases (about 10/8/6/4 Hz, depth shrinking with it) as a musical
+    pacing design only; no sleep-aid or therapeutic effect is claimed.
+    Key risk: values come from untrusted model output, so construction
+    clamps every numeric field into its safe range instead of trusting it.
+    """
+
+    mood: str = MusicMood.WARM
+    texture: str = MusicTexture.NONE
+    tempo_bpm: float = 40.0
+    brightness: float = 0.5
+    melody_density: float = 0.4
+    phase_intensity: tuple[float, float, float, float] = (0.55, 0.75, 0.45, 0.25)
+    source: str = "default"
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "mood", MusicMood(self.mood))
+        except ValueError as exc:
+            raise ContractError("unsupported music mood") from exc
+        try:
+            object.__setattr__(self, "texture", MusicTexture(self.texture))
+        except ValueError as exc:
+            raise ContractError("unsupported music texture") from exc
+        object.__setattr__(self, "tempo_bpm", _clamped_number(self.tempo_bpm, 32.0, 52.0, "music tempo_bpm"))
+        object.__setattr__(self, "brightness", _clamped_number(self.brightness, 0.0, 1.0, "music brightness"))
+        object.__setattr__(
+            self, "melody_density", _clamped_number(self.melody_density, 0.0, 1.0, "music melody_density")
+        )
+        intensity = tuple(self.phase_intensity) if isinstance(self.phase_intensity, (list, tuple)) else ()
+        if len(intensity) != 4:
+            raise ContractError("music phase_intensity must have four values")
+        object.__setattr__(
+            self,
+            "phase_intensity",
+            tuple(_clamped_number(value, 0.0, 1.0, "music phase_intensity") for value in intensity),
+        )
+        if self.source not in {"plan", "keyword", "default"}:
+            raise ContractError("unsupported music cue source")
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_primitive(self)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any] | None) -> MusicCue:
+        if not isinstance(value, Mapping):
+            return cls()
+        return cls(
+            mood=value.get("mood", MusicMood.WARM),
+            texture=value.get("texture", MusicTexture.NONE),
+            tempo_bpm=value.get("tempo_bpm", 40.0),
+            brightness=value.get("brightness", 0.5),
+            melody_density=value.get("melody_density", 0.4),
+            phase_intensity=tuple(value.get("phase_intensity", (0.55, 0.75, 0.45, 0.25))),
+            source=value.get("source", "default"),
+        )
+
+
+def _clamped_number(value: object, low: float, high: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(f"{name} must be a number")
+    return min(high, max(low, float(value)))
+
+
+@dataclass(frozen=True)
 class StoryPlan:
     """Planning snapshot shared by writing and structure review.
 
@@ -397,6 +488,7 @@ class StoryPlan:
     modern_usage_example: str = ""
     idiom_handling: str = ""
     plan_version: str = "plan-v1"
+    music: MusicCue = field(default_factory=MusicCue)
 
     def __post_init__(self) -> None:
         try:
@@ -441,6 +533,10 @@ class StoryPlan:
             and self.resolution_position < self.peak_position
         ):
             raise ContractError("story plan resolution cannot precede the peak")
+        if isinstance(self.music, Mapping):
+            object.__setattr__(self, "music", MusicCue.from_dict(self.music))
+        if not isinstance(self.music, MusicCue):
+            raise ContractError("story plan music must use the music cue contract")
 
     def to_dict(self) -> dict[str, Any]:
         return to_primitive(self)
@@ -464,6 +560,7 @@ class StoryPlan:
             modern_usage_example=value.get("modern_usage_example", ""),
             idiom_handling=value.get("idiom_handling", ""),
             plan_version=value.get("plan_version", "plan-v1"),
+            music=MusicCue.from_dict(value.get("music")) if isinstance(value.get("music"), Mapping) else MusicCue(),
         )
 
 
@@ -1111,6 +1208,7 @@ class JobManifest:
     background_music_enabled: bool | None = None
     background_music_version: str | None = None
     background_music_volume_db: float | None = None
+    background_music_cue: MusicCue | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -1198,6 +1296,10 @@ class JobManifest:
             if not -24.0 <= float(volume_db) <= -6.0:
                 raise ContractError("background_music_volume_db must be between -24 and -6 dB")
             object.__setattr__(self, "background_music_volume_db", float(volume_db))
+        if isinstance(self.background_music_cue, Mapping):
+            object.__setattr__(self, "background_music_cue", MusicCue.from_dict(self.background_music_cue))
+        if self.background_music_cue is not None and not isinstance(self.background_music_cue, MusicCue):
+            raise ContractError("background_music_cue must use the music cue contract")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1231,6 +1333,7 @@ class JobManifest:
             "background_music_enabled": self.background_music_enabled,
             "background_music_version": self.background_music_version,
             "background_music_volume_db": self.background_music_volume_db,
+            "background_music_cue": to_primitive(self.background_music_cue),
         }
 
     @classmethod
@@ -1279,6 +1382,10 @@ class JobManifest:
             background_music_enabled=value.get("background_music_enabled"),
             background_music_version=value.get("background_music_version"),
             background_music_volume_db=value.get("background_music_volume_db"),
+            background_music_cue=(
+                MusicCue.from_dict(value["background_music_cue"])
+                if isinstance(value.get("background_music_cue"), Mapping) else None
+            ),
         )
 
 

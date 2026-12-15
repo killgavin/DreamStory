@@ -177,6 +177,14 @@ class FakeLLMAdapter:
             "sensory_dimming": "",
             "bridge_note": "",
             "modern_usage_example": "",
+            "music": {
+                "mood": "calm",
+                "texture": "forest_breeze",
+                "tempo_bpm": 38,
+                "brightness": 0.45,
+                "melody_density": 0.35,
+                "phase_intensity": [0.5, 0.7, 0.4, 0.2],
+            },
         }
         if bedtime:
             plan.update(

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 from uuid import uuid4
 
-from app.audio.bgm import BGM_VERSION
+from app.audio.bgm import BGM_VERSION, resolve_music_cue
 from app.audio.processor import AudioProcessor
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
@@ -1284,6 +1284,22 @@ class JobRunner:
             output_dir.mkdir(parents=True, exist_ok=True)
             bgm_enabled = self.settings.audio.background_music_enabled
             bgm_volume_db = self.settings.audio.background_music_volume_db
+            if manifest.story is not None:
+                bgm_story_text = "".join(segment.text for segment in manifest.story.segments)
+            else:
+                # Imported/pasted text has no plan or phased story; keyword
+                # fallback reads the TTS segment texts instead.
+                try:
+                    bgm_story_text = "".join(
+                        self.jobs.get_segment(job_id, index).text for index in range(segment_count)
+                    )
+                except Exception:
+                    bgm_story_text = ""
+            bgm_cue = resolve_music_cue(
+                manifest.plan.music if manifest.plan is not None else None,
+                bgm_story_text,
+            )
+            bgm_phase_fractions = self._phase_fractions(manifest)
             revision_suffix = f"-r{manifest.revision_number}" if manifest.parent_job_id else ""
             output_path = output_dir / (
                 f"{_safe_stem(title)}-{job_id[:8]}{revision_suffix}"
@@ -1299,6 +1315,8 @@ class JobRunner:
                     background_music=bgm_enabled,
                     background_music_seed=job_id,
                     background_music_volume_db=bgm_volume_db,
+                    background_music_cue=bgm_cue,
+                    background_music_phase_fractions=bgm_phase_fractions,
                 )
             except TypeError:
                 # Injected legacy processors without BGM kwargs.
@@ -1321,6 +1339,7 @@ class JobRunner:
                 background_music_enabled=bgm_enabled,
                 background_music_version=BGM_VERSION if bgm_enabled else None,
                 background_music_volume_db=bgm_volume_db if bgm_enabled else None,
+                background_music_cue=bgm_cue if bgm_enabled else None,
                 updated_at=utc_now(),
             )
             write_manifest(updated, self.jobs.manifest_path(job_id))
@@ -1343,6 +1362,26 @@ class JobRunner:
             code = self._error_code(exc)
             self._mark_failed(job_id, current_segment, code, self._error_detail(exc), self._error_diagnostics(exc))
             raise
+
+    @staticmethod
+    def _phase_fractions(manifest: JobManifest) -> tuple[float, float, float, float] | None:
+        """Story-phase shares from estimated seconds or text length.
+
+        Returns None (processor defaults 20/40/25/15) when the story has
+        no phased segments, e.g. imported text.
+        """
+        if manifest.story is None:
+            return None
+        weights = [0.0, 0.0, 0.0, 0.0]
+        order = ("opening", "exploration", "winding_down", "ending")
+        for segment in manifest.story.segments:
+            if segment.phase is None:
+                return None
+            weights[order.index(segment.phase.value)] += segment.estimated_sec or len(segment.text)
+        if any(weight <= 0 for weight in weights):
+            return None
+        total = sum(weights)
+        return tuple(weight / total for weight in weights)  # type: ignore[return-value]
 
     def _resolve_story(
         self,
