@@ -222,6 +222,33 @@ def test_prompt_gui_separates_story_generation_from_voice_and_uses_saved_edits(
         assert manifest.output_path is None
         assert window.input_text.get("1.0", "end-1c") == runner.get_draft_text(job_id)
 
+        # Regression: right after generation the editor must be editable
+        # at once -- normal state, keyboard focus, real keystrokes land,
+        # and the draft is marked dirty without any manual flag flipping.
+        assert str(window.input_text.cget("state")) == "normal"
+        root.deiconify()
+        root.update()
+        assert root.focus_get() is window.input_text
+        window.input_text.event_generate("<KeyPress>", keysym="X")
+        root.update()
+        assert window._draft_dirty is True
+        assert str(window.save_draft_button.cget("state")) == "normal"
+        assert str(window.start_button.cget("state")) == "normal"
+        # Programmatic re-selection of the same job (as _finish_job does)
+        # and a queued deselection must not wipe unsaved edits.
+        edited_text = window.input_text.get("1.0", "end-1c")
+        window._history_selected()
+        root.update()
+        assert window.input_text.get("1.0", "end-1c") == edited_text
+        assert window._draft_dirty is True
+        window.history_tree.selection_remove(window.history_tree.selection())
+        window._history_selected()
+        root.update()
+        assert window.input_text.get("1.0", "end-1c") == edited_text
+        assert window._current_draft_job_id == job_id
+        window.history_tree.selection_set(job_id)
+        root.update()
+
         edited = "這是使用者編輯後、需要持久保存的故事稿。"
         window._set_story_editor_text(edited)
         window._draft_dirty = True
@@ -692,6 +719,7 @@ def test_completed_story_keeps_synthesize_button_enabled_for_repress() -> None:
         save_draft_button=FakeWidget(),
         _draft_dirty=True,
         _refresh_idiom_labels=lambda: None,
+        _refresh_editor_state=lambda: None,
     )
     MainWindow._refresh_tts_mode_text(window)
     assert window.start_button.kwargs["state"] == "normal"
@@ -701,3 +729,135 @@ def test_completed_story_keeps_synthesize_button_enabled_for_repress() -> None:
     window._worker = SimpleNamespace(is_alive=lambda: True)
     MainWindow._refresh_tts_mode_text(window)
     assert window.start_button.kwargs["state"] == "disabled"
+
+
+def test_editor_state_unlocked_except_while_running_or_txt_source() -> None:
+    """Editor locks only during a run or for read-only TXT import."""
+    from types import SimpleNamespace
+
+    class FakeWidget:
+        def __init__(self) -> None:
+            self.kwargs: dict = {}
+
+        def configure(self, **kwargs) -> None:
+            self.kwargs.update(kwargs)
+
+    source = {"value": "主題生成"}
+    window = SimpleNamespace(
+        input_text=FakeWidget(),
+        source_var=SimpleNamespace(get=lambda: source["value"]),
+        _worker=None,
+    )
+    MainWindow._refresh_editor_state(window)
+    assert window.input_text.kwargs["state"] == "normal"
+
+    window._worker = SimpleNamespace(is_alive=lambda: True)
+    MainWindow._refresh_editor_state(window)
+    assert window.input_text.kwargs["state"] == "disabled"
+
+    window._worker = SimpleNamespace(is_alive=lambda: False)
+    MainWindow._refresh_editor_state(window)
+    assert window.input_text.kwargs["state"] == "normal"
+
+    source["value"] = "匯入 TXT"
+    MainWindow._refresh_editor_state(window)
+    assert window.input_text.kwargs["state"] == "disabled"
+
+
+def test_generate_clears_editor_and_restores_backup_on_failure_or_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generation clears the editor at start; failure/cancel restore it.
+
+    Clearing makes completion obvious at a glance when returning to the
+    computer.  Cancelling the authorization confirmation must not clear,
+    and unsaved edits are saved (existing protection) before clearing.
+    """
+    from app.gui.job_runner import JobOutcome
+
+    root, _paths, runner, window = _create_history_window(tmp_path, monkeypatch)
+    monkeypatch.setattr("app.gui.main_window.messagebox.showerror", lambda *a, **k: None)
+    monkeypatch.setattr("app.gui.main_window.messagebox.askyesno", lambda *a, **k: True)
+    authorization: list[object] = [None]
+    window._prepare_llm_authorization = lambda *a, **k: authorization[0]
+
+    def wait_for_worker() -> None:
+        deadline = time.monotonic() + 15
+        while window._worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        root.update()
+        assert window._worker is None
+
+    try:
+        window.topic_text.insert("1.0", "海邊夜晚的星星")
+        window._set_story_editor_text("舊故事文字。")
+
+        # Authorization cancelled: editor untouched, nothing launched.
+        window._generate_story()
+        root.update()
+        assert window.input_text.get("1.0", "end-1c") == "舊故事文字。"
+        assert window._worker is None
+        assert window._pre_generation_backup is None
+
+        # Success: editor is empty while generating, new draft after.
+        release = threading.Event()
+
+        def fake_success(request, **_kwargs):
+            manifest = runner.jobs.create_job(request)
+            runner.jobs.save_generated_story(
+                manifest.job_id,
+                StoryResult(
+                    title="新故事",
+                    language="zh-TW",
+                    segments=(StorySegment(0, "這是新生成的故事文字。"),),
+                ),
+            )
+            runner.jobs.transition(manifest.job_id, JobState.DRAFT_READY)
+            assert release.wait(timeout=10)
+            return JobOutcome(manifest.job_id, JobState.DRAFT_READY, "新故事", None, None)
+
+        runner.generate_draft = fake_success
+        authorization[0] = object()
+        window._generate_story()
+        root.update()
+        assert window.input_text.get("1.0", "end-1c") == ""
+        assert "生成中" in window.status_var.get()
+        release.set()
+        wait_for_worker()
+        assert window.input_text.get("1.0", "end-1c") == "這是新生成的故事文字。"
+        assert window._pre_generation_backup is None
+        job_id = window._current_draft_job_id
+        assert job_id is not None
+
+        # Failure: unsaved edits are saved first, then restored verbatim.
+        window._set_story_editor_text("要還原的編輯文字。")
+        window._draft_dirty = True
+
+        def fake_failure(request, **_kwargs):
+            raise RuntimeError("boom")
+
+        runner.generate_draft = fake_failure
+        window._generate_story()
+        root.update()
+        assert window.input_text.get("1.0", "end-1c") == ""
+        wait_for_worker()
+        root.update()
+        assert window.input_text.get("1.0", "end-1c") == "要還原的編輯文字。"
+        assert window._current_draft_job_id == job_id
+        assert window._draft_dirty is True
+        assert runner.get_draft_text(job_id) == "要還原的編輯文字。"
+        assert "已還原生成前的文字" in window.status_var.get()
+
+        # Cancellation outcome: same restore.
+        runner.generate_draft = lambda request, **_kwargs: JobOutcome(
+            "cancelled-job", JobState.CANCELLED, "海邊夜晚的星星", None, None
+        )
+        window._generate_story()
+        wait_for_worker()
+        root.update()
+        assert window.input_text.get("1.0", "end-1c") == "要還原的編輯文字。"
+        assert window._current_draft_job_id == job_id
+        assert "已還原生成前的文字" in window.status_var.get()
+    finally:
+        window._close()

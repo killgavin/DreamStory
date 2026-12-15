@@ -155,6 +155,9 @@ class MainWindow:
         self._current_draft_job_id: str | None = None
         self._current_pronunciation_job_id: str | None = None
         self._draft_dirty = False
+        # (text, job_id, dirty) snapshot taken when generation starts and
+        # the editor is cleared; restored if generation fails/cancels.
+        self._pre_generation_backup: tuple[str, str | None, bool] | None = None
         self._suppress_draft_change = False
         self._draft_save_after_id: str | None = None
         self._applied_story_kind: StoryKind = StoryKind.ORIGINAL
@@ -663,7 +666,24 @@ class MainWindow:
             return
         self.history_status_var.set(f"分鏡已匯出：{path}")
 
-    def _set_story_editor_text(self, text: str, *, editable: bool = True) -> None:
+    def _refresh_editor_state(self) -> None:
+        """Single source of truth for editor editability.
+
+        The editor is locked only while a worker is running or when the
+        source is an imported TXT file (read-only by design).  Every other
+        state -- freshly generated draft, completed work, history-loaded
+        draft -- must leave the text editable immediately.
+        """
+        editor = getattr(self, "input_text", None)
+        if editor is None:
+            return
+        running = bool(self._worker and self._worker.is_alive())
+        read_only_source = self.source_var.get() == "匯入 TXT"
+        editor.configure(state="disabled" if running or read_only_source else "normal")
+
+    def _set_story_editor_text(
+        self, text: str, *, editable: bool = True, focus: bool = False
+    ) -> None:
         self._suppress_draft_change = True
         try:
             self.input_text.configure(state="normal")
@@ -676,6 +696,15 @@ class MainWindow:
         finally:
             self._suppress_draft_change = False
         self._refresh_duration_estimate()
+        if focus and editable:
+            # Land the caret in the editor so the user can type at once
+            # after generation instead of hunting for focus.
+            try:
+                self.input_text.mark_set("insert", "1.0")
+                self.input_text.see("1.0")
+                self.input_text.focus_set()
+            except Exception:
+                pass
 
     def _draft_text_changed(self, _event=None) -> None:
         try:
@@ -883,8 +912,29 @@ class MainWindow:
             return
         authorization = self._prepare_llm_authorization(story_kind, narrative_style)
         if authorization is None:
+            # Confirmation cancelled: leave the editor exactly as it was.
             return
+        # Unsaved edits keep their existing protection: save the draft, or
+        # ask before discarding edits to completed work.  Declining aborts
+        # generation without clearing anything.
+        backup = (
+            self.input_text.get("1.0", "end-1c"),
+            self._current_draft_job_id,
+            self._draft_dirty,
+        )
+        if backup[2] and backup[1] and not self._persist_draft(
+            backup[1], backup[0], allow_discard_completed=True
+        ):
+            return
+        # Clear the editor as generation starts so completion is obvious
+        # at a glance (old text lingering looks like "not done yet").
+        # The backup is restored verbatim on failure/cancellation.
+        self._pre_generation_backup = backup
+        self._set_story_editor_text("")
+        self._current_draft_job_id = None
+        self._draft_dirty = False
         self._launch_job(request=request, action="generate_draft", authorization=authorization)
+        self.status_var.set("故事生成中…編輯器已清空，完成後會顯示新草稿。")
 
     def _prepare_llm_authorization(
         self,
@@ -1196,6 +1246,22 @@ class MainWindow:
             return
         self._launch_job(job_id=selected, action="resume", authorization=authorization)
 
+    def _restore_pre_generation_backup(self) -> bool:
+        """Put back the editor snapshot taken when generation started."""
+        backup = self._pre_generation_backup
+        if backup is None:
+            return False
+        self._pre_generation_backup = None
+        text, job_id, dirty = backup
+        self._current_draft_job_id = job_id
+        # Point finish/history selection at the restored job so the
+        # queued TreeviewSelect cannot reload the failed/cancelled job
+        # over the restored text.
+        self._active_job_id = job_id
+        self._set_story_editor_text(text, focus=True)
+        self._draft_dirty = dirty
+        return True
+
     def _launch_job(
         self,
         *,
@@ -1330,8 +1396,9 @@ class MainWindow:
                     self._active_job_id = payload.job_id
                     self.progress.configure(value=100)
                     if payload.state is JobState.DRAFT_READY:
+                        self._pre_generation_backup = None
                         self._current_draft_job_id = payload.job_id
-                        self._set_story_editor_text(self.runner.get_draft_text(payload.job_id))
+                        self._set_story_editor_text(self.runner.get_draft_text(payload.job_id), focus=True)
                         self._draft_dirty = False
                         self._refresh_idiom_labels()
                         message = f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。"
@@ -1341,7 +1408,14 @@ class MainWindow:
                             message = f"{message}（成語典故；審查：{status.value}）"
                         self.status_var.set(message)
                     elif self._active_action == "generate_draft":
-                        self.status_var.set(f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。")
+                        # Cancelled (or otherwise not draft-ready): the
+                        # editor was cleared at start, so restore it.
+                        if self._restore_pre_generation_backup():
+                            self.status_var.set(
+                                f"故事生成未完成（{payload.state.value}）；已還原生成前的文字。"
+                            )
+                        else:
+                            self.status_var.set(f"故事草稿已儲存：{payload.title}。可編輯內容後產生語音。")
                     else:
                         if payload.state is JobState.COMPLETED and self.source_var.get() == "主題生成":
                             # Adopt the finished job (a revision child when
@@ -1353,7 +1427,7 @@ class MainWindow:
                                 text = ""
                             if text:
                                 self._current_draft_job_id = payload.job_id
-                                self._set_story_editor_text(text)
+                                self._set_story_editor_text(text, focus=True)
                                 self._draft_dirty = False
                         if self.settings.tts.provider == "azure":
                             message = f"Azure Speech 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。"
@@ -1371,7 +1445,11 @@ class MainWindow:
                 elif kind == "error" and isinstance(payload, tuple):
                     job_id, code, detail = payload
                     diagnostic_detail = None
-                    if job_id:
+                    restored_backup = (
+                        self._active_action == "generate_draft"
+                        and self._restore_pre_generation_backup()
+                    )
+                    if job_id and not restored_backup:
                         self._active_job_id = str(job_id)
                         try:
                             manifest = self.runner.jobs.load(str(job_id))
@@ -1383,6 +1461,10 @@ class MainWindow:
                             pass
                     self._refresh_idiom_labels()
                     self._show_error(str(code), diagnostic_detail)
+                    if restored_backup:
+                        self.status_var.set(
+                            f"{self.status_var.get()}\n已還原生成前的文字。"
+                        )
                     self._finish_job()
                 elif kind == "pronunciation_prepared" and isinstance(payload, tuple):
                     operation, manifest = payload
@@ -1407,6 +1489,12 @@ class MainWindow:
             pass
         if self._worker is not None and not self._worker.is_alive():
             self._worker = None
+            # The done event may be handled while the worker thread is
+            # still tearing down; _refresh_tts_mode_text then disables
+            # buttons/editor for a "running" worker.  Refresh once the
+            # thread is really gone so nothing stays locked.
+            self._refresh_editor_state()
+            self._refresh_tts_mode_text()
         if self._close_requested and self._worker is None:
             self._destroy_root()
             return
@@ -1528,6 +1616,13 @@ class MainWindow:
         """Refresh available history actions for the selected parent or revision."""
         job_id = self._selected_job_id()
         manifest = self._history.get(job_id or "")
+        if not job_id:
+            # refresh_history() deletes tree items, which queues a
+            # deselection event; that must never wipe the editor or the
+            # current draft (it races with the user's first keystrokes
+            # right after generation finishes).
+            self._refresh_tts_mode_text()
+            return
         if self._current_draft_job_id and self._current_draft_job_id != job_id and self._draft_dirty:
             old_job_id = self._current_draft_job_id
             if not self._persist_draft(
@@ -1554,9 +1649,19 @@ class MainWindow:
             self.voice_var.set(str(manifest.request.voice_id))
             self.rate_var.set(f"{manifest.request.rate:.2f}")
             if manifest.story is not None:
+                already_loaded = self._current_draft_job_id == manifest.job_id
                 self._current_draft_job_id = manifest.job_id
-                self._set_story_editor_text(self.runner.get_draft_text(manifest.job_id))
-                self._draft_dirty = False
+                if already_loaded and self._draft_dirty:
+                    # Re-selecting the job already in the editor (e.g. the
+                    # programmatic selection in _finish_job) must not
+                    # reload saved text over unsaved edits.
+                    pass
+                elif not already_loaded:
+                    self._set_story_editor_text(
+                        self.runner.get_draft_text(manifest.job_id), focus=True
+                    )
+                    self._draft_dirty = False
+                self._refresh_editor_state()
             else:
                 self._current_draft_job_id = None
                 self._set_story_editor_text("")
@@ -1786,6 +1891,7 @@ class MainWindow:
         self._refresh_tts_mode_text()
 
     def _refresh_tts_mode_text(self) -> None:
+        self._refresh_editor_state()
         if self.source_var.get() == "主題生成":
             self.start_button.configure(text="產生語音")
             self.mock_warning.set("主題故事使用設定的 LLM；遠端服務每次生成前都會確認 NT$0 費用與額度政策。")
