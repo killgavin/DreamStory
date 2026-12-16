@@ -28,6 +28,10 @@ from app.tts.errors import (
 )
 
 MOCK_SAMPLE_RATE = 44_100
+# One chunk is at most ~500 characters, but Azure still has to synthesize
+# and return a couple of minutes of audio; 30s proved too tight on a slow
+# network (network error (timeout) after three retries), so allow 120s.
+AZURE_HTTP_TIMEOUT_SEC = 120.0
 ADAPTER_VERSION = "1"
 SSML_VERSION = "1"
 
@@ -171,7 +175,7 @@ class AzureTTSAdapter:
         *,
         key_provider: Callable[[], str | None] | None = None,
         transport: Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]] | None = None,
-        timeout_sec: float = 30.0,
+        timeout_sec: float = AZURE_HTTP_TIMEOUT_SEC,
     ) -> None:
         from app.security.azure_speech_credentials import resolve_azure_region
 

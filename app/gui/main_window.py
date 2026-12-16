@@ -1485,7 +1485,15 @@ class MainWindow:
                         except (OSError, ValueError, TypeError):
                             pass
                     self._refresh_idiom_labels()
-                    self._show_error(str(code), diagnostic_detail)
+                    # The payload detail (e.g. TTS network/server category)
+                    # is the primary explanation; LLM diagnostics, when
+                    # present, follow it.  Never drop the payload detail.
+                    self._show_error(
+                        str(code),
+                        self._merge_error_details(
+                            str(detail) if detail else None, diagnostic_detail
+                        ),
+                    )
                     if restored_backup:
                         self.status_var.set(
                             f"{self.status_var.get()}\n已還原生成前的文字。"
@@ -1571,6 +1579,12 @@ class MainWindow:
             popup = f"{popup}\n\n詳細：{detail}"
         self.status_var.set(status)
         messagebox.showerror("工作失敗", popup, parent=self.root)
+
+    @staticmethod
+    def _merge_error_details(*details: str | None) -> str | None:
+        """Join non-empty error details in order, without blank lines."""
+        parts = [detail.strip() for detail in details if detail and detail.strip()]
+        return "\n".join(parts) if parts else None
 
     @staticmethod
     def _format_llm_diagnostics(diagnostics: LLMDiagnostics | None) -> str | None:

@@ -15,6 +15,7 @@ from app.core.cache import canonical_hash, file_sha256, validated_cache_file
 from app.core.manifest import read_manifest, write_manifest
 from app.core.state import transition_job, transition_segment
 from app.imports.text_source import load_text_source, persist_source, segment_text, sha256_text
+from app.tts.chunking import split_tts_request
 from app.models import (
     IdiomResearch,
     JobManifest,
@@ -35,6 +36,7 @@ from app.models import (
     StoryResult,
     StorySegment,
     Storyboard,
+    TTSRequest,
     canonical_pronunciation_digest,
     utc_now,
 )
@@ -682,7 +684,15 @@ class JobStore:
             requires_full_regeneration=full,
             requires_resegmentation=requires_resegmentation,
             reason=reason,
-            estimated_azure_calls=len(regenerate) if parent.tts_provider == "azure" else 0,
+            estimated_azure_calls=(
+                sum(
+                    len(split_tts_request(TTSRequest(text[segment.start : segment.end])))
+                    for segment in target_ranges
+                    if segment.index in regenerate
+                )
+                if parent.tts_provider == "azure"
+                else 0
+            ),
             estimated_cost_ntd=None,
         )
 

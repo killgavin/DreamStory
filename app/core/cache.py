@@ -248,7 +248,7 @@ class CrossJobCache:
                 pass
             raise
 
-    def record_reference(self, job_id: str, kind: str, key: str, *, segment_index: int | None = None) -> None:
+    def record_reference(self, job_id: str, kind: str, key: str, *, segment_index: int | None = None, chunk_index: int | None = None) -> None:
         """Record cache keys next to a job manifest without storing story text."""
         if kind not in {"story", "tts"}:
             raise ValueError("unsupported cache kind")
@@ -263,7 +263,14 @@ class CrossJobCache:
             else:
                 if segment_index is None or segment_index < 0:
                     raise ValueError("TTS cache references require a segment index")
-                refs["tts_segments"][str(segment_index)] = key
+                if chunk_index is None:
+                    refs["tts_segments"][str(segment_index)] = key
+                else:
+                    if chunk_index < 0:
+                        raise ValueError("TTS chunk index cannot be negative")
+                    # Long segments synthesize per chunk; keep every chunk
+                    # key without disturbing the legacy per-segment map.
+                    refs.setdefault("tts_chunks", {})[f"{segment_index}:{chunk_index}"] = key
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, temp_name = tempfile.mkstemp(prefix=".cache-refs.", suffix=".tmp", dir=path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -272,13 +279,13 @@ class CrossJobCache:
                 os.fsync(stream.fileno())
             replace_atomically(temp_name, path)
 
-    def get_for_job(self, job_id: str, kind: str, *, segment_index: int | None = None) -> CacheResolution | None:
+    def get_for_job(self, job_id: str, kind: str, *, segment_index: int | None = None, chunk_index: int | None = None) -> CacheResolution | None:
         if kind not in {"story", "tts"}:
             raise ValueError("unsupported cache kind")
         path = self.jobs_dir / job_id / "cache-refs.json"
         try:
             refs = json.loads(path.read_text(encoding="utf-8"))
-            key = refs["story"] if kind == "story" else refs["tts_segments"][str(segment_index)]
+            key = refs["story"] if kind == "story" else (refs["tts_chunks"][f"{segment_index}:{chunk_index}"] if chunk_index is not None else refs["tts_segments"][str(segment_index)])
         except (OSError, ValueError, KeyError, TypeError):
             return None
         return self.get(kind, key)
@@ -297,16 +304,20 @@ class CrossJobCache:
         segment_index: int,
         key: str,
         factory: Callable[[], bytes | Path],
+        *,
+        chunk_index: int | None = None,
     ) -> CacheResolution:
-        return self._resolve(job_id, "tts", key, factory, segment_index=segment_index)
+        return self._resolve(
+            job_id, "tts", key, factory, segment_index=segment_index, chunk_index=chunk_index
+        )
 
     def _resolve(self, job_id: str, kind: str, key: str, factory: Callable[[], bytes | Path],
-                 *, segment_index: int | None = None) -> CacheResolution:
+                 *, segment_index: int | None = None, chunk_index: int | None = None) -> CacheResolution:
         with self._lock:
             hit = self.get(kind, key)
             if hit:
-                self.record_reference(job_id, kind, key, segment_index=segment_index)
+                self.record_reference(job_id, kind, key, segment_index=segment_index, chunk_index=chunk_index)
                 return hit
             artifact = self._put(kind, key, factory())
-            self.record_reference(job_id, kind, key, segment_index=segment_index)
+            self.record_reference(job_id, kind, key, segment_index=segment_index, chunk_index=chunk_index)
             return CacheResolution(key, artifact, False)

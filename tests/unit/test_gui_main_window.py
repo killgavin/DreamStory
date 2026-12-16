@@ -60,6 +60,65 @@ def test_llm_diagnostic_ui_shows_only_validated_scalars() -> None:
     assert MainWindow._format_llm_diagnostics(None) is None
 
 
+def test_merge_error_details_keeps_order_without_blank_lines() -> None:
+    merge = MainWindow._merge_error_details
+    assert merge("Azure Speech network error (timeout)", None) == (
+        "Azure Speech network error (timeout)"
+    )
+    assert merge(None, "模型：deepseek-v4.1-flash") == "模型：deepseek-v4.1-flash"
+    assert merge("detail", "diagnostics") == "detail\ndiagnostics"
+    assert merge(None, None) is None
+    assert merge("", "  ") is None
+
+
+def test_poll_events_error_dialog_includes_payload_detail() -> None:
+    """TTS failure detail must reach the dialog, not be dropped for diagnostics."""
+    import queue
+    from types import SimpleNamespace
+
+    shown: list[tuple[str, str | None]] = []
+    diagnostics = LLMDiagnostics(
+        request_id="12345678-1234-5678-1234-567812345678",
+        model="deepseek-v4.1-flash",
+        elapsed_ms=3000,
+        attempts=(LLMAttemptDiagnostic(1, 1000, "RATE_LIMITED", 429, "rate_limit_exceeded"),),
+    )
+    manifest = SimpleNamespace(
+        llm_diagnostics=diagnostics,
+        request=SimpleNamespace(source_type=SourceType.PASTE),
+        story=None,
+    )
+    events: queue.Queue = queue.Queue()
+    events.put(("error", ("job-1", "TTS_UNAVAILABLE", "Azure Speech network error (timeout)")))
+    window = SimpleNamespace(
+        _assert_ui_thread=lambda: None,
+        _events=events,
+        _active_action="synthesize_draft",
+        _active_job_id=None,
+        _restore_pre_generation_backup=lambda: False,
+        _refresh_idiom_labels=lambda: None,
+        _format_llm_diagnostics=MainWindow._format_llm_diagnostics,
+        _merge_error_details=MainWindow._merge_error_details,
+        _show_error=lambda code, detail=None: shown.append((code, detail)),
+        _finish_job=lambda: None,
+        runner=SimpleNamespace(jobs=SimpleNamespace(load=lambda _job_id: manifest)),
+        status_var=SimpleNamespace(get=lambda: "", set=lambda _value: None),
+        _worker=None,
+        _close_requested=False,
+        _closing=True,
+        root=SimpleNamespace(after=lambda *_a, **_k: None),
+    )
+
+    MainWindow._poll_events(window)
+
+    assert len(shown) == 1
+    code, detail = shown[0]
+    assert code == "TTS_UNAVAILABLE"
+    assert detail is not None
+    assert detail.startswith("Azure Speech network error (timeout)")
+    assert "deepseek-v4.1-flash" in detail  # diagnostics follow, not replace
+
+
 def test_duration_confirmation_says_target_difference_does_not_block_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

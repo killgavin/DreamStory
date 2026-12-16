@@ -88,6 +88,7 @@ from app.story.planning import (
 from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 from app.tts.duration import LEGACY_PACING_POLICY_VERSION, pacing_policy_for_prompt_version
 from app.tts.providers import AzureTTSAdapter, MOCK_SAMPLE_RATE, MockTTSAdapter
+from app.tts.chunking import merge_wav_files, split_tts_request
 from app.tts.service import TTSService, make_tts_request
 
 
@@ -1229,26 +1230,42 @@ class JobRunner:
                     provider,
                     pronunciation_overrides=pronunciation_overrides,
                 )
-                pronunciation_digest = canonical_pronunciation_digest(
-                    pronunciation_overrides, tts_request.pronunciation_transform_version
-                )
-                if provider is TTSProvider.MOCK:
-                    parameters = {
-                        "mock_duration_sec": round(segment_duration, 3),
-                        "sample_rate": MOCK_SAMPLE_RATE,
-                    }
-                    cache_version = "mock-tts-v1"
-                else:
-                    parameters = {"region": selected_region, "output_format": "riff-24khz-16bit-mono-pcm"}
-                    cache_version = "azure-rest-v1"
-                cache_key = self.cache.tts_key(
-                    segment.text,
-                    voice_id=tts_request.voice_id,
-                    rate=tts_request.rate,
-                    provider=provider.value,
-                    parameters=parameters,
-                    version=cache_version,
-                    pronunciation_digest=pronunciation_digest,
+                # Long segments synthesize in ~500-char chunks so one Azure
+                # request never has to return minutes of audio inside the
+                # HTTP timeout; each chunk caches and retries on its own.
+                chunks = split_tts_request(tts_request)
+                chunk_keys: list[str] = []
+                for chunk in chunks:
+                    if provider is TTSProvider.MOCK:
+                        share = len(chunk.text) / max(len(segment.text), 1)
+                        parameters = {
+                            "mock_duration_sec": round(segment_duration * share, 3),
+                            "sample_rate": MOCK_SAMPLE_RATE,
+                        }
+                        cache_version = "mock-tts-v1"
+                    else:
+                        parameters = {"region": selected_region, "output_format": "riff-24khz-16bit-mono-pcm"}
+                        cache_version = "azure-rest-v1"
+                    chunk_keys.append(
+                        self.cache.tts_key(
+                            chunk.text,
+                            voice_id=chunk.request.voice_id,
+                            rate=chunk.request.rate,
+                            provider=provider.value,
+                            parameters=parameters,
+                            version=cache_version,
+                            pronunciation_digest=canonical_pronunciation_digest(
+                                chunk.request.pronunciation_overrides,
+                                chunk.request.pronunciation_transform_version,
+                            ),
+                        )
+                    )
+                # A single chunk keeps the legacy segment cache key; a
+                # multi-chunk segment records the hash of its chunk keys.
+                cache_key = (
+                    chunk_keys[0]
+                    if len(chunk_keys) == 1
+                    else canonical_hash({"tts_chunk_keys": chunk_keys})
                 )
                 if (
                     record.state is SegmentState.DONE
@@ -1266,17 +1283,61 @@ class JobRunner:
                 work_dir.mkdir(parents=True, exist_ok=True)
                 generated_wav = work_dir / f"tts-{index:04d}.wav"
 
-                def synthesize(current_request=tts_request, destination=generated_wav) -> Path:
-                    result: TTSResult = tts_service.synthesize_segment(current_request, destination)
-                    return Path(result.path)
+                chunk_paths: list[Path] = []
+                all_cache_hit = True
+                for chunk, chunk_key in zip(chunks, chunk_keys):
+                    if cancelled.is_set():
+                        raise JobCancelled("cancel requested")
+                    chunk_wav = work_dir / f"tts-{index:04d}-{chunk.index:02d}.wav"
+                    if provider is TTSProvider.MOCK:
+                        share = len(chunk.text) / max(len(segment.text), 1)
+                        chunk_service = self.tts_service_factory(
+                            max(segment_duration * share, 0.05)
+                        )
+                    else:
+                        chunk_service = tts_service
 
-                resolution = self.cache.resolve_tts(job_id, index, cache_key, synthesize)
+                    def synthesize(
+                        current_request=chunk.request,
+                        destination=chunk_wav,
+                        service=chunk_service,
+                    ) -> Path:
+                        result: TTSResult = service.synthesize_segment(
+                            current_request, destination
+                        )
+                        return Path(result.path)
+
+                    resolution = self.cache.resolve_tts(
+                        job_id,
+                        index,
+                        chunk_key,
+                        synthesize,
+                        chunk_index=chunk.index if len(chunks) > 1 else None,
+                    )
+                    all_cache_hit = all_cache_hit and resolution.hit
+                    chunk_paths.append(Path(resolution.path))
+                    if len(chunks) > 1:
+                        emit(
+                            self._segment_event(
+                                job_id,
+                                index,
+                                segment_count,
+                                cache_hit=resolution.hit,
+                                chunk=chunk.index + 1,
+                                chunk_total=len(chunks),
+                            )
+                        )
+                if len(chunk_paths) == 1:
+                    merged_wav = chunk_paths[0]
+                else:
+                    merge_wav_files(chunk_paths, generated_wav)
+                    merged_wav = generated_wav
                 final_segment.parent.mkdir(parents=True, exist_ok=True)
                 promoted_wav = work_dir / f"promote-{index:04d}.wav"
-                shutil.copyfile(resolution.path, promoted_wav)
+                shutil.copyfile(merged_wav, promoted_wav)
                 self.jobs.commit_segment_artifact(job_id, index, promoted_wav, final_segment, cache_key=cache_key)
                 staged_segments.append(final_segment)
-                emit(self._segment_event(job_id, index, segment_count, cache_hit=resolution.hit))
+                emit(self._segment_event(job_id, index, segment_count, cache_hit=all_cache_hit))
 
             current_segment = None
             manifest = self.jobs.load(job_id)
@@ -1622,12 +1683,26 @@ class JobRunner:
         return "匯入故事"
 
     @staticmethod
-    def _segment_event(job_id: str, index: int, total: int, *, cache_hit: bool) -> dict[str, object]:
-        return {
+    def _segment_event(
+        job_id: str,
+        index: int,
+        total: int,
+        *,
+        cache_hit: bool,
+        chunk: int | None = None,
+        chunk_total: int | None = None,
+    ) -> dict[str, object]:
+        message = f"片段 {index + 1}/{total} 音檔完成"
+        event: dict[str, object] = {
             "job_id": job_id,
             "state": JobState.SYNTHESIZING.value,
             "segment": index + 1,
             "total": total,
             "cache_hit": cache_hit,
-            "message": f"片段 {index + 1}/{total} 音檔完成",
+            "message": message,
         }
+        if chunk is not None and chunk_total is not None:
+            event["chunk"] = chunk
+            event["chunk_total"] = chunk_total
+            event["message"] = f"片段 {index + 1}/{total} 第 {chunk}/{chunk_total} 段完成"
+        return event

@@ -9,7 +9,8 @@ DreamStory 是依據 SDD v1.0-RC6 建置的 Windows x64 / Python 3.12 繁體中�
 - Fake LLM 與 Mock TTS 不需 Key、不送出網路請求。Mock MP3 是提示音測試產物，**不含故事朗讀**；本原型不能當成正式有聲故事產品。
 - LLM 與 Azure Speech 金鑰只從設定指定的 Windows 使用者環境變數讀取；設定檔只記錄變數名稱。設定頁可遮罩／顯示值、儲存或清除使用者層變數。程式不再讀取或管理 Windows Credential Manager；既有項目不會由程式遷移或刪除。
 - Azure Speech REST adapter、聲線清單更新及 TTS 路由只有使用者明確操作時才連線。真實帳務／額度、服務限制與聲線聽感驗收仍屬階段 E；自動測試使用 stub/fake transport，不呼叫真實服務。
-- Azure Speech 失敗時，錯誤詳細會區分本機網路問題與 Azure 伺服器問題：網路層只記錄安全類別（`Azure Speech network error (timeout/dns/connection/ssl/network)`），HTTP 回應只記錄狀態碼（如 `Azure Speech server error (HTTP 503)`，認證／額度／拒絕請求亦同）；例外原文、URL、金鑰與回應內容都不會寫入 manifest 或顯示在畫面上。錯誤代碼與重試行為不變。
+- 長片段語音合成會依句子切成約 500 字一段逐段送出（超長單句先依標點、最後才硬切；發音設定位置會正確平移到各段、不會被切斷），每段獨立重試與快取、完成後接回整段，進度會顯示第幾段；Azure HTTP 逾時 120 秒、每段總上限 150 秒，避免整篇一次送出因合成加下載太久而逾時。
+- Azure Speech 失敗時，錯誤詳細會區分本機網路問題與 Azure 伺服器問題：網路層只記錄安全類別（`Azure Speech network error (timeout/dns/connection/ssl/network)`），HTTP 回應只記錄狀態碼（如 `Azure Speech server error (HTTP 503)`，認證／額度／拒絕請求亦同）；例外原文、URL、金鑰與回應內容都不會寫入 manifest 或顯示在畫面上。錯誤代碼與重試行為不變。工作失敗對話框會顯示這段詳細（有 LLM 診斷時接在其後），不會只剩通用說明。
 - 時長選項由設定中的 `story.duration_options_min` 提供；聲線候選由 `tts.voice_candidates` 提供，設定頁可更新 Azure `zh-TW` 清單或手動新增 ID。輸出預設仍為 `%USERPROFILE%\Music\DreamStory`。
 - FFmpeg 與 ffprobe 必須由執行環境自行安裝並加入 `PATH`；為維持來源與授權界線，建置包不包含這兩個外部二進位。
 

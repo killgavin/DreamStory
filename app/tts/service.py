@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import queue
 import threading
 import time
@@ -20,9 +21,13 @@ from app.tts.errors import (
     TTSValidationError,
     network_error_category,
 )
-from app.tts.providers import TTSAdapter, _validate_wav
+from app.tts.chunking import merge_wav_files, split_tts_request
+from app.tts.providers import AZURE_HTTP_TIMEOUT_SEC, TTSAdapter, _validate_wav
 
-DEFAULT_SEGMENT_TIMEOUT_SEC = 90.0
+# Per-chunk ceiling: the Azure HTTP timeout (120s) plus margin for writing
+# and validating the WAV.  A segment's total budget scales with its chunk
+# count because each chunk gets this allowance independently.
+DEFAULT_SEGMENT_TIMEOUT_SEC = AZURE_HTTP_TIMEOUT_SEC + 30.0
 MAX_TOTAL_ATTEMPTS = 3
 
 
@@ -87,8 +92,49 @@ class TTSService:
         self.retry_delay = retry_delay or (lambda attempt: min(0.25 * (2 ** (attempt - 1)), 1.0))
         self.sleep = sleep
 
-    def synthesize_segment(self, request: TTSRequest, output_path: Path) -> TTSResult:
-        """Synthesize one segment; each attempt gets an isolated temporary WAV."""
+    def synthesize_segment(
+        self,
+        request: TTSRequest,
+        output_path: Path,
+        *,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> TTSResult:
+        """Synthesize one segment, chunking long text into ~500-char pieces.
+
+        Each chunk is retried independently, so a transient failure only
+        redoes its own chunk; chunk WAVs are concatenated into the segment
+        artifact.  ``progress(done_chunks, total_chunks)`` fires after each
+        chunk completes.
+        """
+        target = Path(output_path)
+        chunks = split_tts_request(request)
+        if len(chunks) == 1:
+            result = self._synthesize_one(request, target)
+            if progress is not None:
+                progress(1, 1)
+            return result
+        target.parent.mkdir(parents=True, exist_ok=True)
+        chunk_paths: list[Path] = []
+        cache_keys: list[str] = []
+        try:
+            for chunk in chunks:
+                chunk_path = target.with_name(
+                    f".{target.stem}.chunk{chunk.index}.{threading.get_ident()}.tmp.wav"
+                )
+                result = self._synthesize_one(chunk.request, chunk_path)
+                chunk_paths.append(chunk_path)
+                cache_keys.append(result.cache_key)
+                if progress is not None:
+                    progress(chunk.index + 1, len(chunks))
+            duration = merge_wav_files(chunk_paths, target)
+        finally:
+            for chunk_path in chunk_paths:
+                chunk_path.unlink(missing_ok=True)
+        combined_key = hashlib.sha256("\n".join(cache_keys).encode("utf-8")).hexdigest()
+        return TTSResult(str(target), duration, combined_key, None)
+
+    def _synthesize_one(self, request: TTSRequest, output_path: Path) -> TTSResult:
+        """Synthesize one chunk; each attempt gets an isolated temporary WAV."""
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         last_error: TTSError | None = None

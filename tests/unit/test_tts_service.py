@@ -29,9 +29,10 @@ class SlowAdapter:
         return TTSResult(str(output_path), 1.0, "key")
 
 
-def test_default_timeout_is_90_seconds():
-    assert DEFAULT_SEGMENT_TIMEOUT_SEC == 90.0
-    assert TTSService(MockTTSAdapter()).timeout_sec == 90.0
+def test_default_timeout_covers_azure_http_timeout_per_chunk():
+    # 120s Azure HTTP timeout + 30s write/validate margin, per chunk.
+    assert DEFAULT_SEGMENT_TIMEOUT_SEC == 150.0
+    assert TTSService(MockTTSAdapter()).timeout_sec == 150.0
 
 
 def test_transient_error_retries_up_to_three_total_attempts(tmp_path):
