@@ -1,5 +1,47 @@
 """Stable, provider-neutral TTS failures for the UI and job layer."""
 
+from __future__ import annotations
+
+import errno
+import socket
+import ssl
+import urllib.error
+
+
+def network_error_category(exc: BaseException) -> str:
+    """Classify a transport failure into a safe category word for diagnostics.
+
+    Core logic: unwrap urllib's URLError to its underlying reason and map the
+    exception type/errno to one of timeout/dns/ssl/connection/network, so the
+    UI and manifest can tell "could not reach Azure" apart from an Azure 5xx
+    without recording the exception text, URL or any credential material.
+    Key risk: exception messages can embed hostnames or proxy details, so only
+    the fixed category word ever leaves this function.
+    """
+    reason: BaseException = exc
+    seen: set[int] = set()
+    while isinstance(reason, urllib.error.URLError) and isinstance(reason.reason, BaseException):
+        if id(reason) in seen:
+            break
+        seen.add(id(reason))
+        reason = reason.reason
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(reason, ssl.SSLError):
+        return "ssl"
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(reason, ConnectionError):
+        return "connection"
+    if isinstance(reason, OSError):
+        if reason.errno == errno.ETIMEDOUT:
+            return "timeout"
+        if reason.errno in (errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE):
+            return "connection"
+        if reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH):
+            return "connection"
+    return "network"
+
 
 class TTSError(RuntimeError):
     error_code = "TTS_ERROR"

@@ -211,3 +211,66 @@ def test_azure_rate_limit_uses_existing_three_attempt_limit(tmp_path):
 
     assert len(calls) == 3
     assert TTSRateLimitError.error_code == TTSQuotaError.error_code
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (400, "Azure Speech rejected the request (HTTP 400)"),
+        (401, "Azure Speech authentication failed (HTTP 401)"),
+        (403, "Azure Speech authentication failed (HTTP 403)"),
+        (429, "Azure Speech quota or rate limit reached (HTTP 429)"),
+        (500, "Azure Speech server error (HTTP 500)"),
+        (503, "Azure Speech server error (HTTP 503)"),
+    ],
+)
+def test_http_status_detail_carries_status_code_without_body_or_key(status, detail, tmp_path):
+    adapter = make_adapter(
+        "eastus", "detail-test-key", lambda *args: (status, b"server body with detail-test-key")
+    )
+
+    with pytest.raises(Exception) as exc:
+        adapter.synthesize(TTSRequest("story", provider="azure"), tmp_path / f"{status}.wav")
+
+    assert exc.value.detail == detail
+    assert "detail-test-key" not in exc.value.detail
+    assert "server body" not in exc.value.detail
+
+
+@pytest.mark.parametrize(
+    ("failure", "category"),
+    [
+        (TimeoutError("timed out reaching host with detail-test-key"), "timeout"),
+        (__import__("socket").gaierror(-2, "Name or service not known detail-test-key"), "dns"),
+        (ConnectionRefusedError(111, "Connection refused detail-test-key"), "connection"),
+        (ConnectionResetError(104, "Connection reset detail-test-key"), "connection"),
+        (__import__("ssl").SSLError("certificate verify failed detail-test-key"), "ssl"),
+        (OSError("generic socket failure detail-test-key"), "network"),
+    ],
+)
+def test_network_failures_are_categorized_without_exception_text(failure, category, tmp_path):
+    import urllib.error
+
+    def transport(*_args):
+        raise urllib.error.URLError(failure)
+
+    adapter = make_adapter("eastus", "detail-test-key", transport)
+    with pytest.raises(TTSUnavailableError) as exc:
+        adapter.synthesize(TTSRequest("story", provider="azure"), tmp_path / "out.wav")
+
+    assert exc.value.error_code == "TTS_UNAVAILABLE"
+    assert exc.value.retryable is True
+    assert exc.value.detail == f"Azure Speech network error ({category})"
+    assert "detail-test-key" not in exc.value.detail
+    assert "detail-test-key" not in str(exc.value)
+
+
+def test_transport_classified_error_passes_through_unrewritten(tmp_path):
+    def transport(*_args):
+        raise TTSUnavailableError("Azure Speech network error (dns)")
+
+    adapter = make_adapter("eastus", "detail-test-key", transport)
+    with pytest.raises(TTSUnavailableError) as exc:
+        adapter.synthesize(TTSRequest("story", provider="azure"), tmp_path / "out.wav")
+
+    assert exc.value.detail == "Azure Speech network error (dns)"

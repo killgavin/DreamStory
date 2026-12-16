@@ -18,6 +18,7 @@ from app.tts.errors import (
     TTSTimeoutError,
     TTSUnavailableError,
     TTSValidationError,
+    network_error_category,
 )
 from app.tts.providers import TTSAdapter, _validate_wav
 
@@ -49,16 +50,21 @@ def classify_provider_error(exc: BaseException) -> TTSError:
     status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
     code = str(getattr(exc, "code", "")).upper()
     message = str(exc).lower()
+    # Only the numeric status / fixed network category is recorded; the raw
+    # provider message is inspected for classification but never persisted.
+    http_suffix = f" (HTTP {status})" if isinstance(status, int) else ""
     if status in (401, 403) or "unauthorized" in message or "forbidden" in message:
-        return TTSAuthError("TTS provider authentication failed")
+        return TTSAuthError(f"TTS provider authentication failed{http_suffix}")
     if status == 429 or "quota" in message or "throttl" in message or "too many requests" in message:
-        return TTSQuotaError("TTS provider quota or rate limit reached")
+        return TTSQuotaError(f"TTS provider quota or rate limit reached{http_suffix}")
     if "ssml" in message or "invalidargument" in code or status == 400:
-        return TTSInvalidRequestError("TTS provider rejected the request")
+        return TTSInvalidRequestError(f"TTS provider rejected the request{http_suffix}")
+    if isinstance(status, int) and 500 <= status <= 599:
+        return TTSUnavailableError(f"TTS provider server error (HTTP {status})")
     if isinstance(exc, TimeoutError):
-        return TTSTimeoutError("TTS segment exceeded its time limit")
+        return TTSTimeoutError("TTS provider network error (timeout)")
     if isinstance(exc, (ConnectionError, OSError)):
-        return TTSUnavailableError("TTS provider is temporarily unavailable")
+        return TTSUnavailableError(f"TTS provider network error ({network_error_category(exc)})")
     return TTSProcessError("TTS synthesis failed")
 
 

@@ -107,3 +107,36 @@ def test_provider_error_classification(status, expected):
     error = RuntimeError("provider error")
     error.status_code = status
     assert classify_provider_error(error).error_code == expected
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_code", "expected_detail"),
+    [
+        (TimeoutError("slow detail-secret"), "TTS_TIMEOUT", "TTS provider network error (timeout)"),
+        (ConnectionRefusedError(111, "refused detail-secret"), "TTS_UNAVAILABLE", "TTS provider network error (connection)"),
+        (OSError("socket detail-secret"), "TTS_UNAVAILABLE", "TTS provider network error (network)"),
+    ],
+)
+def test_classify_network_errors_by_category(failure, expected_code, expected_detail):
+    error = classify_provider_error(failure)
+    assert error.error_code == expected_code
+    assert error.detail == expected_detail
+    assert "detail-secret" not in error.detail
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_code", "expected_detail"),
+    [
+        (401, "TTS_AUTH_ERROR", "TTS provider authentication failed (HTTP 401)"),
+        (429, "TTS_QUOTA_ERROR", "TTS provider quota or rate limit reached (HTTP 429)"),
+        (400, "TTS_INVALID_REQUEST", "TTS provider rejected the request (HTTP 400)"),
+        (503, "TTS_UNAVAILABLE", "TTS provider server error (HTTP 503)"),
+    ],
+)
+def test_classify_http_status_detail(status, expected_code, expected_detail):
+    failure = RuntimeError("provider body with detail-secret")
+    failure.status_code = status
+    error = classify_provider_error(failure)
+    assert error.error_code == expected_code
+    assert error.detail == expected_detail
+    assert "detail-secret" not in error.detail

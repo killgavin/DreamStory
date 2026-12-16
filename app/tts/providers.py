@@ -17,12 +17,14 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 from app.models import TTSProvider, TTSRequest, TTSResult, canonical_pronunciation_digest
 from app.tts.errors import (
+    TTSError,
     TTSAuthError,
     TTSInvalidRequestError,
     TTSProcessError,
     TTSRateLimitError,
     TTSUnavailableError,
     TTSValidationError,
+    network_error_category,
 )
 
 MOCK_SAMPLE_RATE = 44_100
@@ -276,8 +278,16 @@ class AzureTTSAdapter:
             raise TTSValidationError("Azure Speech endpoint is invalid")
         try:
             status, payload = self._transport(method, url, headers, body, self.timeout_sec)
+        except TTSError:
+            # Already classified by the transport (e.g. network category);
+            # pass it through instead of flattening it to a generic message.
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TTSUnavailableError(
+                f"Azure Speech network error ({network_error_category(exc)})"
+            ) from None
         except Exception:
-            raise TTSUnavailableError("Azure Speech is temporarily unavailable") from None
+            raise TTSUnavailableError("Azure Speech network error (unknown)") from None
         return int(status), bytes(payload)
 
 
@@ -297,19 +307,29 @@ def _azure_https_transport(
     except urllib.error.HTTPError as exc:
         # Discard the body: provider error payloads must never cross this boundary.
         return exc.code, b""
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise TTSUnavailableError("Azure Speech is temporarily unavailable") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # Only the fixed category word is recorded; the exception text can
+        # embed host/proxy details and must not cross this boundary.
+        raise TTSUnavailableError(
+            f"Azure Speech network error ({network_error_category(exc)})"
+        ) from None
 
 
 def _raise_for_azure_status(status: int) -> None:
+    """Map an Azure HTTP status to a stable error carrying only the status code.
+
+    The response body is discarded by the transport, so the numeric code is
+    the only server-side diagnostic recorded -- enough to tell an Azure 5xx
+    apart from a local network failure in the manifest and error dialog.
+    """
     if status == 200:
         return
     if status in (401, 403):
-        raise TTSAuthError("Azure Speech authentication failed")
+        raise TTSAuthError(f"Azure Speech authentication failed (HTTP {status})")
     if status == 429:
-        raise TTSRateLimitError("Azure Speech quota or rate limit reached")
+        raise TTSRateLimitError(f"Azure Speech quota or rate limit reached (HTTP {status})")
     if status == 400:
-        raise TTSInvalidRequestError("Azure Speech rejected the request")
+        raise TTSInvalidRequestError(f"Azure Speech rejected the request (HTTP {status})")
     if 500 <= status <= 599:
-        raise TTSUnavailableError("Azure Speech is temporarily unavailable")
-    raise TTSProcessError("Azure Speech request failed")
+        raise TTSUnavailableError(f"Azure Speech server error (HTTP {status})")
+    raise TTSProcessError(f"Azure Speech request failed (HTTP {status})")

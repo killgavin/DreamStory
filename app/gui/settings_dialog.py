@@ -36,7 +36,7 @@ from app.security.llm_credentials import (
     LLM_ENVIRONMENT_VARIABLE,
     LLMCredentialResolver,
 )
-from app.tts.errors import TTSAuthError, TTSError
+from app.tts.errors import TTSAuthError, TTSError, network_error_category
 from app.tts.providers import AzureTTSAdapter, AzureVoice
 
 
@@ -506,8 +506,14 @@ class SettingsDialog:
             try:
                 voices = tuple(voice for voice in adapter.list_voices() if voice.locale.lower() == "zh-tw")
                 self.test_events.put(("azure-voices-ok", voices))
-            except (TTSError, OSError, TimeoutError):
-                self.test_events.put(("azure-voices-error", None))
+            except TTSError as exc:
+                # detail is a fixed safe category/status string (network vs
+                # server), never exception text, keys or response bodies.
+                self.test_events.put(("azure-voices-error", exc.detail))
+            except (OSError, TimeoutError) as exc:
+                self.test_events.put(
+                    ("azure-voices-error", f"Azure Speech network error ({network_error_category(exc)})")
+                )
             except Exception:
                 self.test_events.put(("azure-voices-error", None))
 
@@ -560,7 +566,8 @@ class SettingsDialog:
                         self.available_voice_list.insert("end", f"{voice.short_name} — {voice.local_name}")
                     self.status.set(f"Azure Speech 連線成功；已取得 {len(self._available_voices)} 個 zh-TW 聲線，選取後加入候選。")
                 elif kind == "azure-voices-error":
-                    self.status.set("Azure Speech 連線測試或聲線清單取得失敗；既有候選清單保留。")
+                    detail = f"詳細：{value}。" if isinstance(value, str) and value else ""
+                    self.status.set(f"Azure Speech 連線測試或聲線清單取得失敗；既有候選清單保留。{detail}")
         except queue.Empty:
             pass
         try:
