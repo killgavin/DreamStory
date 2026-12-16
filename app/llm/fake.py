@@ -65,7 +65,7 @@ class FakeLLMAdapter:
                 segments=tuple(
                     StorySegment(index, text, phase=tuple(StoryPhase)[index])
                     for index, text in enumerate((
-                        "先說好，這是編出來的小故事。今晚月光落在窗台上，小安抱著枕頭聽風聲。",
+                        "今晚月光落在窗台上，小安抱著枕頭聽風聲。",
                         "小安遇到一件小事，心裡閃過想偷懶的念頭，又慢慢把事情做好。",
                         "事情解決了，房間安靜下來，呼吸也變得平穩。",
                         f"媽媽輕聲說，這就叫「{request.topic}」。晚安，慢慢來。",

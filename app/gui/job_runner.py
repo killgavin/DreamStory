@@ -971,7 +971,15 @@ class JobRunner:
         # Local repeated/long-sentence checks apply to every mode here in
         # the review loop (not in the validators, whose length-advisory
         # contract must stay intact); findings drive bounded revision.
-        revision_reasons.extend(local_text_reasons(story, refrain=refrain))
+        revision_reasons.extend(local_text_reasons(
+            story,
+            refrain=refrain,
+            # Bedtime openings go straight into the scene; standard idiom
+            # keeps its unverified disclaimer, so it is exempt here.
+            check_opening_meta=(
+                manifest.request.effective_narrative_style is NarrativeStyle.BEDTIME
+            ),
+        ))
 
         if plan is not None:
             if cancel_event.is_set():

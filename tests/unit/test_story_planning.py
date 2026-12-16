@@ -438,3 +438,77 @@ def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
 
     assert StoryPlan.from_dict(plan.to_dict()).music == plan.music
     assert StoryPlan.from_dict(legacy.to_dict()).music == legacy.music
+
+
+def test_bedtime_opening_premise_prompts_have_no_meta_disclaimer() -> None:
+    assert GENERATION_FLOW_VERSION == "plan-review-v4"
+    for name in (
+        "story_plan_v1.txt",
+        "story_writing_v1.txt",
+        "story_structure_review_v1.txt",
+        "idiom_bedtime_story_v1.txt",
+    ):
+        prompt = load_prompt(name)
+        assert "故事前提" in prompt, name
+        assert "開頭輕輕標明" not in prompt, name
+        assert "標明是編的故事" not in prompt, name
+        assert "標明虛構" not in prompt, name
+    writing = load_prompt("story_writing_v1.txt")
+    assert "河邊住著一隻小水獺" in writing
+    assert "不要一開頭就跳進動作事件" in writing
+    review = load_prompt("story_structure_review_v1.txt")
+    assert "meta 免責" in review and "借一句老話" in review
+    # Standard idiom unverified disclaimer stays (honesty guardrail).
+    assert "明說這是編的故事" in writing
+
+
+def test_local_opening_meta_check_triggers_only_at_opening() -> None:
+    bad = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(
+            0,
+            "這是一個編出來的小故事。它不說哪句成語的來歷，只借一句老話，講一段河上發生的小事。",
+            StoryPhase.OPENING,
+        ),),
+        metadata={"characters": []},
+    )
+    reasons = local_text_reasons(bad, check_opening_meta=True)
+    assert any("meta" in reason and "故事前提" in reason for reason in reasons)
+    # Same phrases later in the story, or without the flag, do not trigger.
+    later = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(
+            StorySegment(0, "河邊住著一隻小水獺，每天傍晚都去渡口等船。" * 8, StoryPhase.OPENING),
+            StorySegment(1, "奶奶笑著說，這句成語的意思是做事要專心。", StoryPhase.EXPLORATION),
+        ),
+        metadata={"characters": []},
+    )
+    assert not any("meta" in r for r in local_text_reasons(later, check_opening_meta=True))
+    assert not any("meta" in r for r in local_text_reasons(bad))
+    premise = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(
+            0, "河邊住著一隻小水獺，每天傍晚都去渡口等船。今晚船遲到了。", StoryPhase.OPENING
+        ),),
+        metadata={"characters": []},
+    )
+    assert not any("meta" in r for r in local_text_reasons(premise, check_opening_meta=True))
+
+
+def test_fake_idiom_bedtime_opening_is_premise_without_meta() -> None:
+    story = FakeLLMAdapter().generate(
+        StoryRequest("拾金不昧", story_kind=StoryKind.IDIOM, narrative_style=NarrativeStyle.BEDTIME)
+    )
+    opening = story.segments[0].text
+    assert "編" not in opening and "成語" not in opening
+    assert "拾金不昧" in story.segments[-1].text
+
+
+def test_idiom_metaphor_guardrail_requires_premise_not_meta() -> None:
+    plan = parse_story_plan(
+        bedtime_plan_payload(topic_type="idiom_metaphor"),
+        story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    assert any("故事前提" in note and "meta" in note for note in plan.must_not_do)
+    assert not any("標明是編的故事" in note for note in plan.must_not_do)

@@ -42,7 +42,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v3"
+GENERATION_FLOW_VERSION = "plan-review-v4"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -96,8 +96,10 @@ _TEMPLATE_LABELS = {
 # keyword, the guardrail is added so writing/review always see it.
 _GUARDRAILS = {
     TopicType.IDIOM_METAPHOR: (
-        "虛構",
-        "成語寓意只作虛構發想：標明是編的故事，不講成語出處、不編造典故。",
+        "故事前提",
+        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進小問題，"
+        "不要一開頭就跳進動作事件，也不要提編造、虛構、成語或來歷等 meta 說明，"
+        "不講成語出處、不編造典故；結尾只用一句話自然帶出成語正確用法。",
     ),
     TopicType.KNOWLEDGE_QUESTION: (
         "未查證",
@@ -192,7 +194,7 @@ def planning_user_prompt(
     if is_idiom_bedtime(kind, style):
         lines.append(
             "成語睡前走直接寓意：topic_type 固定 idiom_metaphor，不查證、不講出處、不編典故；"
-            "開頭輕輕標明是編的故事，寓意由情節演出，結尾只用一句話自然帶出成語正確用法，"
+            "開頭先交代故事前提（時間、地點、主角與日常狀態）再進小問題，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，寓意由情節演出，結尾只用一句話自然帶出成語正確用法，"
             "不要寓意橋接段、現代例子段或長篇免責說明。bridge_note 與 modern_usage_example 填空字串。"
         )
     elif kind is StoryKind.IDIOM:
@@ -378,7 +380,7 @@ def plan_prompt_block(plan: StoryPlan) -> str:
         if plan.idiom_handling == "unverified_fictional_fallback":
             lines.append("研究未查證：故事須明說是編的故事、不是成語由來。")
         if plan.idiom_handling == "bedtime_metaphor":
-            lines.append("成語睡前直接寓意：開頭輕輕標明是編的故事，不講出處；結尾一句話自然帶出成語正確用法，不要橋接段或長篇免責。")
+            lines.append("成語睡前直接寓意：開頭先交代故事前提（時間、地點、主角與日常狀態）再進小問題，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，不講出處；結尾一句話自然帶出成語正確用法，不要橋接段或長篇免責。")
     return "\n".join(lines)
 
 
@@ -419,7 +421,30 @@ def parse_structure_review(payload: str | Mapping[str, object]) -> tuple[bool, t
     return False, reasons or ("架構審查未通過，但未提供具體原因。",)
 
 
-def local_text_reasons(story: StoryResult, *, refrain: str = "") -> tuple[str, ...]:
+#: Meta-disclaimer phrases that must not open a bedtime story (2026-12-16
+#: Gavin: no "這是編出來的故事 / 借一句老話" throat-clearing; go straight
+#: into the scene). Checked only in the opening ~150 chars so normal
+#: in-story wording later is never flagged.
+_OPENING_META_PATTERNS = (
+    r"編出來",
+    r"編的故事",
+    r"這是編",
+    r"虛構的故事",
+    r"虛構發想",
+    r"不說[^。]{0,12}來歷",
+    r"不是[^。]{0,12}由來",
+    r"借一句老話",
+    r"一句老話",
+    r"成語的意思是",
+    r"這句成語",
+    r"成語的來歷",
+    r"成語的出處",
+)
+
+
+def local_text_reasons(
+    story: StoryResult, *, refrain: str = "", check_opening_meta: bool = False
+) -> tuple[str, ...]:
     """Deterministic repeated-sentence and over-long-sentence checks.
 
     Core logic: sentences are split on Chinese/ASCII terminators and compared
@@ -430,6 +455,16 @@ def local_text_reasons(story: StoryResult, *, refrain: str = "") -> tuple[str, .
     sentences = _split_sentences("".join(segment.text for segment in story.segments))
     refrain_key = _normalize_sentence(refrain)
     reasons: list[str] = []
+    if check_opening_meta:
+        opening = "".join(segment.text for segment in story.segments)[:150]
+        for pattern in _OPENING_META_PATTERNS:
+            match = re.search(pattern, opening)
+            if match:
+                reasons.append(
+                    f"開頭出現 meta 說明「{match.group(0)}」：不要提編造、虛構、成語或來歷，"
+                    "請刪掉這類開場白，改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進小問題。"
+                )
+                break
     counts = Counter(
         key for key in (_normalize_sentence(sentence) for sentence in sentences)
         if len(key) >= _MIN_REPEATED_SENTENCE_CHARS
