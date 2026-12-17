@@ -46,10 +46,13 @@ class StoryReview:
 
 
 # Simplified-only characters (never correct in Taiwan Traditional text).
-# Curated common set; every entry differs from its Traditional form, so
-# ordinary Traditional prose must not trip this check.
+# Curated common set (264 chars); every entry differs from its
+# Traditional form, so ordinary Traditional prose must not trip this
+# check.  Audited 2026-12-17 after review: 「污/云」 removed (污染/污漬 and 人云亦云/不知所云 are
+# legitimate Traditional), 「会/还」 restored and high-frequency
+# 「给/样/点/吗」 etc. added; shared-form characters （后/里/作...) stay out.
 _SIMPLIFIED_ONLY = frozenset(
-    "头脸颊发桥树叶鸟鱼马猪鸡鸭鹅龙龟虫蚂蚁车飞机师书铅纸张妈爷欢乐难过气惊讶时间现东边长远热说话听见觉认为愿应该这谁么个们与国门开关闭问题学习练阅读写画运动场图馆医园乡阴闪电阳云岛屿颜红蓝绿数钱币价饭条饺汤圆苹柠萝裤袜围厅卧厨卫楼铺柜屉镜灯脑视调钥伞礼筝积语诗梦诚实聪坚险护帮顾药节圣诞声闹痒记选择决备结继续变减虽经将总别较对错旧轻净洁丽爱无简单复杂湿软浅满饱饿兴伤愤惧讨厌羡谢谅请没邻职业农员艺环污约码针帐宝线骑鲸鲨乌贼虾贝壳猫鹰绵驴樱盐酱盘风钢胶号篮网戏绳课历术体试绩毕来进从让种亲"
+    "头脸颊发桥树叶鸟鱼马猪鸡鸭鹅龙龟虫蚂蚁车飞机师书铅纸张妈爷欢乐难过气惊讶时间现东边长远热说话听见觉认为愿应该这谁么个们与国门开关闭问题学习练阅读写画运动场图馆医园乡阴闪电阳岛屿颜红蓝绿数钱币价饭条饺汤圆苹柠萝裤袜围厅卧厨卫楼铺柜屉镜灯脑视调钥伞礼筝积语诗梦诚实聪坚险护帮顾药节圣诞声闹痒记选择决备结继续变减虽经将总别较对错旧轻净洁丽爱无简单复杂湿软浅满饱饿兴伤愤惧讨厌羡谢谅请没邻职业农员艺环约码针帐宝线骑鲸鲨乌贼虾贝壳猫鹰绵驴樱盐酱盘风钢胶号篮网戏绳课历术体试绩毕来进从让种亲会还给样点吗识讲达适迟闻队际陆陈随雾饮饼馒验鲜黄党"
 )
 _NON_TW_TERMS = (
     "視頻",

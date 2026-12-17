@@ -11,6 +11,40 @@ PROMPT_VERSION = NEW_WORK_PROMPT_VERSION
 #: ending only settles). A new value gives new-work bedtime idiom drafts a
 #: distinct cache identity so they never reuse a pre-B3 draft.
 IDIOM_BEDTIME_PROMPT_VERSION = "idiom-bedtime-v2"
+#: Polish prompt identity for the story cache key.  Polish runs per
+#: imported chunk (which may hold several paragraphs), so v2 requires
+#: preserving paragraph boundaries instead of collapsing to one
+#: paragraph; bumping this keeps pre-v2 polished drafts out of cache.
+POLISH_PROMPT_VERSION = "polish-v2"
+#: Base story-cache processor identity, shared by every processing mode.
+#: Prompt/policy changes append a mode-scoped suffix (below) instead of
+#: bumping this base, so unrelated modes keep hitting their cached drafts.
+STORY_PROCESSOR_VERSION = "story-validation-v1"
+
+
+def story_processor_version(
+    processing_mode: str,
+    *,
+    pacing_policy_version: str | None = None,
+    idiom_bedtime: bool = False,
+) -> str:
+    """Compose the story-cache processor identity for one request.
+
+    The base is mode-independent and unchanged; only the mode whose
+    prompt/policy actually changed carries a suffix (POLISH prompt,
+    idiom-bedtime policy, non-legacy pacing), so a polish-prompt change
+    invalidates polish drafts only, never GENERATE/DIRECT cache entries.
+    """
+    version = STORY_PROCESSOR_VERSION
+    if pacing_policy_version is not None:
+        version = f"{version}:{pacing_policy_version}"
+    if idiom_bedtime:
+        version = f"{version}:{IDIOM_BEDTIME_PROMPT_VERSION}"
+    if processing_mode == "polish":
+        version = f"{version}:{POLISH_PROMPT_VERSION}"
+    return version
+
+
 _PROMPT_ROOT = Path(__file__).resolve().parents[2] / "prompts"
 _PROMPT_FILES = frozenset({
     "story_v1.txt",

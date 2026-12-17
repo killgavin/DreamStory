@@ -130,7 +130,7 @@ def _add_override(runner: JobRunner, job_id: str, text: str) -> PronunciationOve
     return override
 
 
-def test_edited_text_resynthesizes_and_override_rebinds_when_span_kept(tmp_path: Path) -> None:
+def test_edited_text_resynthesizes_and_override_deactivated_even_when_span_kept(tmp_path: Path) -> None:
     calls: list = []
     runner = make_runner(tmp_path, calls)
     parent_id, text = completed_story(runner)
@@ -143,11 +143,14 @@ def test_edited_text_resynthesizes_and_override_rebinds_when_span_kept(tmp_path:
     assert runner.get_draft_text(outcome.job_id) == edited
     assert runner.get_draft_text(parent_id) == text  # parent text untouched
     child = runner.jobs.load(outcome.job_id)
-    active = [item for item in child.pronunciation_overrides if item.active]
-    assert len(active) == 1
-    assert active[0].matched_text == override.matched_text
-    assert active[0].source_text_sha256 == hashlib.sha256(edited.encode("utf-8")).hexdigest()
-    assert not outcome.warnings
+    # Hash changed -> every override deactivates, even though the span
+    # text is untouched at the same offset (銀行/步行 lesson: same
+    # characters do not prove the same word).  Warning tells the user
+    # to re-set pronunciation.
+    assert child.pronunciation_overrides
+    assert all(not item.active for item in child.pronunciation_overrides)
+    assert child.pronunciation_overrides[0].matched_text == override.matched_text
+    assert any("重新設定發音" in warning for warning in outcome.warnings)
 
 
 def test_shifted_override_is_deactivated_with_warning_not_silently_applied(tmp_path: Path) -> None:

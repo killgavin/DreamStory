@@ -27,6 +27,12 @@ from app.story.text_format import (
     split_paragraphs,
     story_from_editor_text,
 )
+from app.story.prompts import (
+    POLISH_PROMPT_VERSION,
+    STORY_PROCESSOR_VERSION,
+    load_prompt,
+    story_processor_version,
+)
 from app.story.validation import StoryQualityError, StoryValidator
 
 
@@ -227,3 +233,262 @@ def test_shared_traditional_characters_not_flagged_as_simplified() -> None:
         + _story_a().segments[1:],
     )
     StoryValidator().validate(story)  # must not raise
+
+
+def _story_with_text(text: str) -> StoryResult:
+    return replace(
+        _story_a(),
+        segments=(StorySegment(0, text, StoryPhase.OPENING, 10.0),) + _story_a().segments[1:],
+    )
+
+
+def test_simplified_table_no_false_positive_on_legit_traditional() -> None:
+    # 污染/污漬/污水 （污）, 人云亦云/不知所云 （云） are legitimate
+    # Traditional; 皇后/公里 are shared forms.
+    StoryValidator().validate(
+        _story_with_text(
+            "河水受到污染，小兔子清洗身上的污漬，大家一起清理污水，"
+            "皇后住在三公里外，村裡人云亦云，他卻不知所云。"
+        )
+    )
+
+
+def test_simplified_table_catches_restored_and_high_frequency() -> None:
+    for text in ("他还会回来。", "他把一顆白石头放在牆上。", "请给我那个样子的小点心，好吗？"):
+        with pytest.raises(StoryQualityError):
+            StoryValidator().validate(_story_with_text(text))
+
+
+
+def _four_phase_story() -> StoryResult:
+    return StoryResult(
+        title="四段", language="zh-TW",
+        segments=tuple(
+            StorySegment(i, f"第{i}段文字。", phase, 10.0)
+            for i, phase in enumerate(StoryPhase)
+        ),
+        metadata={"characters": ["甲"]},
+    )
+
+def test_normalize_failure_raises_instead_of_returning_raw() -> None:
+    blank = StorySegment(0, "有文字。", StoryPhase.OPENING, 10.0)
+    object.__setattr__(blank, "text", "  \n\n ")
+    story = replace(_four_phase_story(), segments=(blank,) + _four_phase_story().segments[1:])
+    with pytest.raises(ValueError, match="phase would be erased"):
+        normalize_story(story)
+    only_blank = replace(_story_a(), segments=(blank,))
+    with pytest.raises(ValueError, match="every segment is blank"):
+        normalize_story(only_blank)
+
+
+def test_normalize_failure_never_persists_v2_manifest(tmp_path) -> None:
+    store = JobStore(tmp_path / "jobs")
+    job_id = _prompt_job(store)
+    blank = StorySegment(0, "有文字。", StoryPhase.OPENING, 10.0)
+    object.__setattr__(blank, "text", " \n ")
+    story = replace(_four_phase_story(), segments=(blank,) + _four_phase_story().segments[1:])
+    with pytest.raises(ValueError):
+        store.save_generated_story(job_id, story)
+    saved = store.load(job_id)
+    assert saved.story is None
+    assert saved.text_format_version == 1
+
+
+def test_unsplit_segment_keeps_exact_estimated_sec() -> None:
+    story = replace(
+        _story_a(),
+        segments=(StorySegment(0, "只有一段。", StoryPhase.OPENING, 0.1),)
+        + _story_a().segments[1:],
+    )
+    assert normalize_story(story).segments[0].estimated_sec == 0.1
+
+
+def test_text_format_version_rejects_float() -> None:
+    payload = JobManifest(story=_story_a()).to_dict()
+    payload["text_format_version"] = 2.0
+    with pytest.raises(Exception):
+        JobManifest.from_dict(json.loads(json.dumps(payload)))
+    with pytest.raises(ValueError):
+        canonical_story_text(_story_a(), 2.0)  # type: ignore[arg-type]
+
+
+def _legacy_completed(store: JobStore, story: StoryResult, override=None) -> str:
+    from app.core.manifest import write_manifest
+    from app.imports.text_source import sha256_text
+    from app.models import SegmentRecord
+
+    job_id = _prompt_job(store)
+    manifest = store.load(job_id)
+    canonical = canonical_story_text(story, 1)
+    legacy = replace(
+        manifest,
+        story=story,
+        segments=tuple(
+            SegmentRecord(index=s.index, text_hash=sha256_text(s.text)) for s in story.segments
+        ),
+        source_text_sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        pronunciation_overrides=(override,) if override else (),
+        state=JobState.COMPLETED,
+        text_format_version=1,
+    )
+    write_manifest(legacy, store.manifest_path(job_id))
+    # Simulate a truly old file: drop the version field entirely.
+    payload = json.loads(store.manifest_path(job_id).read_text(encoding="utf-8"))
+    payload.pop("text_format_version")
+    store.manifest_path(job_id).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return job_id
+
+
+def test_legacy_manifest_load_save_resynthesize_keeps_hash_offset_cache(tmp_path) -> None:
+    from app.core.manifest import write_manifest
+
+    store = JobStore(tmp_path / "jobs")
+    story = _story_a()
+    canonical = canonical_story_text(story, 1)
+    start = canonical.index("文字", 30)
+    override = PronunciationOverride(
+        start, start + 2, "文字", "ㄨㄣˊ ㄗˋ",
+        hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+    )
+    job_id = _legacy_completed(store, story, override)
+    loaded = store.load(job_id)
+    assert loaded.text_format_version == 1
+    write_manifest(loaded, store.manifest_path(job_id))  # save round-trip
+    text, digest = store.pronunciation_snapshot(job_id)
+    assert (text, digest) == (canonical, override.source_text_sha256)
+    parent_key = store.segment_cache_key(job_id, 3, voice_id="v", rate=0.9)
+    child = store.create_resynthesis_revision_job(
+        job_id, story=story, request=loaded.request,
+        pronunciation_overrides=(override,),
+    )
+    assert child.text_format_version == 1
+    assert store.pronunciation_snapshot(child.job_id) == (text, digest)
+    assert child.pronunciation_overrides[0].active
+    assert child.pronunciation_overrides[0].start == start
+    assert store.segment_cache_key(child.job_id, 3, voice_id="v", rate=0.9) == parent_key
+
+
+def test_bank_walk_counterexample_override_not_rebound(tmp_path) -> None:
+    store = JobStore(tmp_path / "jobs")
+    story = StoryResult(
+        title="銀行", language="zh-TW",
+        segments=(StorySegment(0, "銀行就在前面。", StoryPhase.OPENING, 5.0),),
+        metadata={"characters": ["甲"]},
+    )
+    canonical = canonical_story_text(story, 1)
+    override = PronunciationOverride(
+        1, 2, "行", "ㄏㄤˊ", hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    )
+    job_id = _legacy_completed(store, story, override)
+    edited = replace(
+        story, segments=(StorySegment(0, "步行就到前面。", StoryPhase.OPENING, 5.0),)
+    )
+    child = store.create_resynthesis_revision_job(
+        job_id, story=edited, request=store.load(job_id).request,
+        pronunciation_overrides=(override,),
+    )
+    # Same offset, same character, different word: must not stay active.
+    assert child.pronunciation_overrides
+    assert all(not item.active for item in child.pronunciation_overrides)
+
+
+def test_v2_override_in_later_segment_maps_to_local_offset(tmp_path) -> None:
+    store = JobStore(tmp_path / "jobs")
+    job_id = _prompt_job(store)
+    saved = store.save_generated_story(job_id, _story_b())
+    text, digest = store.pronunciation_snapshot(job_id)
+    ranges = store.segment_ranges(job_id)
+    target_range = ranges[3]
+    target = text[target_range.start : target_range.start + 2]
+    override = PronunciationOverride(
+        target_range.start, target_range.start + 2, target, "ㄒㄧㄠˇ", digest
+    )
+    store.save_pronunciation_override(job_id, override)
+    local = store.segment_overrides(job_id, 3)
+    assert len(local) == 1
+    assert local[0].start == 0
+    assert saved.text_format_version == 2
+
+
+def test_v2_pronunciation_revision_child_keeps_v2_same_hash(tmp_path) -> None:
+    # A cross-paragraph override cannot exist under v2: the matched text
+    # would have to include the blank-line separator, which the override
+    # contract (Han characters only) rejects.  So a v2 pronunciation
+    # revision never needs re-segmentation; the child inherits v2 and
+    # the canonical hash/offset are unchanged.  (The v1-on-resegment
+    # branch in create_pronunciation_revision_job remains as defence
+    # for imported-text parents, covered by test_pronunciation_revision.)
+    from app.core.manifest import write_manifest
+
+    store = JobStore(tmp_path / "jobs")
+    job_id = _prompt_job(store)
+    store.save_generated_story(job_id, _story_b())
+    text, digest = store.pronunciation_snapshot(job_id)
+    ranges = store.segment_ranges(job_id)
+    target = text[ranges[1].start : ranges[1].start + 2]
+    override = PronunciationOverride(ranges[1].start, ranges[1].start + 2, target, "ㄒㄧㄠˇ", digest)
+    manifest = store.load(job_id)
+    output = tmp_path / "parent.mp3"
+    output.write_bytes(b"fake-mp3")
+    # Mark every segment done with a wav so unaffected segments reuse.
+    import wave as _wave
+    from app.models import SegmentState as _SS
+    for index in range(len(manifest.segments)):
+        wav = tmp_path / f"seg-{index}.wav"
+        with _wave.open(str(wav), "wb") as out:
+            out.setnchannels(1); out.setsampwidth(2); out.setframerate(8000)
+            out.writeframes(b"\x00\x00" * 800)
+        store.set_segment_state(job_id, index, _SS.RUNNING)
+        final = store.job_dir(job_id) / "segments" / f"{index:04d}.wav"
+        store.commit_segment_artifact(job_id, index, wav, final, cache_key=f"k{index}")
+    manifest = store.load(job_id)
+    write_manifest(
+        replace(manifest, state=JobState.COMPLETED, tts_provider="mock",
+                output_path=str(output), duration_sec=1.0),
+        store.manifest_path(job_id),
+    )
+    plan = store.plan_pronunciation_revision(job_id, (override,))
+    assert plan.requires_resegmentation is False
+    child = store.create_pronunciation_revision_job(job_id, (override,), plan)
+    assert child.text_format_version == 2
+    assert store.pronunciation_snapshot(child.job_id) == (text, digest)
+    assert child.pronunciation_overrides[0].start == override.start
+
+
+def test_txt_import_source_hash_unchanged(tmp_path) -> None:
+    from app.models import ProcessingMode as _PM
+    from app.models import SourceType as _ST
+
+    store = JobStore(tmp_path / "jobs")
+    source = "第一段。\r\n\r\n第二段。\n\n\n第三段。  \n"
+    manifest = store.create_job(
+        JobRequest(_ST.PASTE, _PM.DIRECT, source, rights_confirmed=True)
+    )
+    text, digest = store.pronunciation_snapshot(manifest.job_id)
+    assert text == source
+    assert digest == hashlib.sha256(source.encode("utf-8")).hexdigest()
+    assert store.load(manifest.job_id).text_format_version == 1
+
+
+def test_processor_version_base_shared_only_polish_carries_suffix() -> None:
+    # R02: the base identity never bumped v1->v2; a polish-prompt change
+    # invalidates polish drafts only, GENERATE/DIRECT keys are untouched.
+    assert STORY_PROCESSOR_VERSION == "story-validation-v1"
+    assert story_processor_version("generate") == "story-validation-v1"
+    assert story_processor_version("direct") == "story-validation-v1"
+    assert story_processor_version("polish") == f"story-validation-v1:{POLISH_PROMPT_VERSION}"
+    assert story_processor_version("generate", pacing_policy_version="pacing-x") == (
+        "story-validation-v1:pacing-x"
+    )
+    assert story_processor_version("generate", idiom_bedtime=True) == (
+        "story-validation-v1:idiom-bedtime-v2"
+    )
+
+
+def test_polish_prompt_version_matches_prompt_content() -> None:
+    # R03: polish_v1.txt carries the v2 paragraph-boundary rule; if the
+    # prompt text changes again, bump POLISH_PROMPT_VERSION with it.
+    prompt = load_prompt("polish_v1.txt")
+    assert "保留原有段落邊界" in prompt
+    assert "不得把多個段落合併成一段" in prompt
+    assert POLISH_PROMPT_VERSION == "polish-v2"

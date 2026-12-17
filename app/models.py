@@ -1185,6 +1185,21 @@ class Storyboard:
         )
 
 
+def join_story_segments(segments, text_format_version: int) -> str:
+    """Join segment texts under a text-format join rule (single source).
+
+    Lives in models so JobManifest validation and
+    ``app.story.text_format.canonical_story_text`` share one implementation
+    without a circular import.  Version 1 joins with no separator,
+    version 2 with one blank line; anything else (including floats such
+    as 2.0) is rejected.
+    """
+    if type(text_format_version) is not int or text_format_version not in (1, 2):
+        raise ValueError(f"unsupported text_format_version: {text_format_version!r}")
+    separator = "\n\n" if text_format_version == 2 else ""
+    return separator.join(item.text for item in segments)
+
+
 @dataclass(frozen=True)
 class JobManifest:
     job_id: str = field(default_factory=lambda: str(uuid4()))
@@ -1218,9 +1233,10 @@ class JobManifest:
     background_music_version: str | None = None
     background_music_volume_db: float | None = None
     background_music_cue: MusicCue | None = None
-    # 1 = legacy no-separator segment join (default for old manifests);
-    # 2 = one paragraph per segment, blank-line join.  See
-    # app/story/text_format.py for the contract.
+    # Join-rule version, not story age: 1 = no-separator segment join
+    # (legacy manifests, and re-segmented children whose segment text
+    # already embeds the separators); 2 = one paragraph per segment,
+    # blank-line join.  See app/story/text_format.py for the contract.
     text_format_version: int = 1
 
     def __post_init__(self) -> None:
@@ -1288,9 +1304,8 @@ class JobManifest:
             if not isinstance(self.storyboard, Storyboard):
                 raise ContractError("manifest storyboard must use the storyboard contract")
             if self.story is not None:
-                separator = "\n\n" if self.text_format_version == 2 else ""
                 story_hash = hashlib.sha256(
-                    separator.join(item.text for item in self.story.segments).encode("utf-8")
+                    join_story_segments(self.story.segments, self.text_format_version).encode("utf-8")
                 ).hexdigest()
                 if self.storyboard.story_sha256 != story_hash:
                     raise ContractError("storyboard does not match the saved story version")
@@ -1310,7 +1325,7 @@ class JobManifest:
             if not -24.0 <= float(volume_db) <= -6.0:
                 raise ContractError("background_music_volume_db must be between -24 and -6 dB")
             object.__setattr__(self, "background_music_volume_db", float(volume_db))
-        if isinstance(self.text_format_version, bool) or self.text_format_version not in (1, 2):
+        if type(self.text_format_version) is not int or self.text_format_version not in (1, 2):
             raise ContractError("unsupported text_format_version")
         if isinstance(self.background_music_cue, Mapping):
             object.__setattr__(self, "background_music_cue", MusicCue.from_dict(self.background_music_cue))

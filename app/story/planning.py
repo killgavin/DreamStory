@@ -509,11 +509,12 @@ def text_statistics_reasons(story: StoryResult, *, refrain: str = "") -> tuple[s
     # (4.59/100) with 30 reduplicated-adjective+的. Normal narration sits
     # well under 3/100, so >3.0/100 or a sentence with >=3 的 is a diagnostic.
     # Refrain text is excluded from both the count and the length it occupies.
-    # The base text is the canonical (text-format v2) join so paragraph
-    # separators are handled consistently with every other consumer.
+    # The base text is the canonical (text-format v2) join; the blank-line
+    # separators are formatting, not narration, so they are excluded from
+    # both the count and the denominator.
     narrative_text = _without_refrain(
         canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT), refrain
-    )
+    ).replace("\n", "")
     de_count = narrative_text.count("的")
     if len(narrative_text) >= 300 and de_count / len(narrative_text) * 100 > 3.0:
         reasons.append(

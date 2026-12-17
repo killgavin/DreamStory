@@ -920,7 +920,16 @@ class JobStore:
             parent_job_id=root_id,
             revision_number=revision_number,
             pronunciation_candidates=parent.pronunciation_candidates if text_unchanged else (),
-            pronunciation_overrides=pronunciation_overrides,
+            # Defence in depth: an active override may only ride along
+            # when the text hash is unchanged; never re-bind to edits.
+            pronunciation_overrides=(
+                pronunciation_overrides
+                if text_unchanged
+                else tuple(
+                    replace(item, active=False) if item.active else item
+                    for item in pronunciation_overrides
+                )
+            ),
             pronunciation_chunks=parent.pronunciation_chunks if text_unchanged else (),
             research=parent.research,
             storyboard=parent.storyboard if text_unchanged else None,

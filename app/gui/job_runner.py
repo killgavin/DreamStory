@@ -85,7 +85,7 @@ from app.story.planning import (
     structure_review_user_prompt,
     substantive_text_reasons,
 )
-from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
+from app.story.prompts import story_processor_version
 from app.story.text_format import (
     TEXT_FORMAT_VERSION_CURRENT,
     canonical_story_text,
@@ -665,9 +665,13 @@ class JobRunner:
         completed work spawns a revision child (parent MP3/manifest kept),
         so the button can be pressed repeatedly after switching voice or
         speed. Same text/voice/rate reuses the cross-job TTS cache.
-        Key risk: pronunciation overrides bound to the old text must be
-        re-bound only when their exact span still matches, never silently
-        applied to shifted text.
+        Key risk: pronunciation overrides bound to the old text are kept
+        only when the canonical text hash is unchanged.  Any edit
+        deactivates them all (with a warning to re-set them): matching
+        characters at the same offset do not prove the same word
+        （銀行→步行 keeps 「行」 but changes its reading), so span
+        matching must never re-bind an override to edited text.  This
+        matches the edit-save path, which also deactivates on hash change.
         """
         manifest = self.jobs.load(job_id)
         if manifest.request.source_type is not SourceType.PROMPT or manifest.story is None:
@@ -684,13 +688,12 @@ class JobRunner:
                 manifest.text_format_version if story == manifest.story else TEXT_FORMAT_VERSION_CURRENT,
             )
             digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            text_unchanged = digest == manifest.source_text_sha256
             overrides: list[PronunciationOverride] = []
             dropped = 0
             for item in manifest.pronunciation_overrides:
-                if not item.active:
+                if not item.active or text_unchanged:
                     overrides.append(item)
-                elif canonical[item.start:item.end] == item.matched_text:
-                    overrides.append(replace(item, source_text_sha256=digest))
                 else:
                     overrides.append(replace(item, active=False))
                     dropped += 1
@@ -716,7 +719,7 @@ class JobRunner:
                 outcome = replace(
                     outcome,
                     warnings=outcome.warnings + (
-                        f"{dropped} 個發音設定因文字位置改變未套用到新版本（已保留為停用紀錄）。",
+                        f"{dropped} 個發音設定因文字已修改未套用到新版本（已保留為停用紀錄，請重新設定發音）。",
                     ),
                 )
             return outcome
@@ -1487,14 +1490,21 @@ class JobRunner:
             manifest.request.prompt_version,
             story_kind=manifest.request.story_kind.value,
         )
-        processor_version = "story-validation-v1"
-        if pacing_policy.version != LEGACY_PACING_POLICY_VERSION:
-            processor_version = f"{processor_version}:{pacing_policy.version}"
-        if (
-            is_idiom
-            and manifest.request.effective_narrative_style is NarrativeStyle.BEDTIME
-        ):
-            processor_version = f"{processor_version}:{IDIOM_BEDTIME_PROMPT_VERSION}"
+        # Base identity is mode-independent; only the mode whose prompt
+        # changed carries a suffix (polish prompt / idiom-bedtime /
+        # non-legacy pacing), so other modes keep their cached drafts.
+        processor_version = story_processor_version(
+            manifest.request.processing_mode.value,
+            pacing_policy_version=(
+                pacing_policy.version
+                if pacing_policy.version != LEGACY_PACING_POLICY_VERSION
+                else None
+            ),
+            idiom_bedtime=(
+                is_idiom
+                and manifest.request.effective_narrative_style is NarrativeStyle.BEDTIME
+            ),
+        )
         key = self.cache.story_key_for_manifest(
             manifest,
             model_version=f"{self.settings.llm.provider}:{self.settings.llm.model}",

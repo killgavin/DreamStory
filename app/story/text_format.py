@@ -1,10 +1,13 @@
 """Canonical story-text format contract (paragraph segments, versioned join).
 
 Core logic: one segment is one natural paragraph and never contains a
-newline.  Format v1 (legacy manifests without ``text_format_version``)
-concatenates segments with no separator, exactly as before, so existing
-pronunciation offsets and cache hashes keep their meaning.  Format v2
-(new output) joins paragraphs with a blank line.  Every consumer that
+newline.  The version numbers name the *join rule*, not the story's age:
+v1 concatenates segments with no separator (legacy manifests without
+``text_format_version``, and re-segmented pronunciation-revision
+children whose segment text already embeds the separators), exactly
+as before, so existing pronunciation offsets and cache hashes keep
+their meaning.  Format v2 (new output) joins paragraphs with a blank
+line.  Never branch on ``version == 1`` to mean "old story".  Every consumer that
 needs the full text -- editor, TTS snapshot, pronunciation offsets,
 cache/storyboard hashes, BGM keyword scan -- must go through
 :func:`canonical_story_text` with the manifest's version instead of
@@ -20,7 +23,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from app.models import StoryResult, StorySegment
+from app.models import StoryResult, StorySegment, join_story_segments
 
 TEXT_FORMAT_VERSION_LEGACY = 1
 TEXT_FORMAT_VERSION_CURRENT = 2
@@ -34,22 +37,22 @@ SUPPORTED_TEXT_FORMAT_VERSIONS = (TEXT_FORMAT_VERSION_LEGACY, TEXT_FORMAT_VERSIO
 _PARAGRAPH_BREAK = re.compile(r"[ \t]*\n(?:[ \t]*\n)+[ \t]*|[ \t]*\n[ \t]*")
 
 
-def canonical_story_text(story: StoryResult, text_format_version: int = TEXT_FORMAT_VERSION_LEGACY) -> str:
-    """Return the one canonical full text for ``story`` under its format."""
-    if text_format_version == TEXT_FORMAT_VERSION_CURRENT:
-        return "\n\n".join(segment.text for segment in story.segments)
-    if text_format_version == TEXT_FORMAT_VERSION_LEGACY:
-        return "".join(segment.text for segment in story.segments)
-    raise ValueError(f"unsupported text_format_version: {text_format_version!r}")
+def canonical_story_text(story: StoryResult, text_format_version: int) -> str:
+    """Return the one canonical full text for ``story`` under its format.
+
+    The version is required (no legacy default) so a caller that forgets
+    it fails loudly instead of silently joining a v2 story as v1.
+    """
+    return join_story_segments(story.segments, text_format_version)
 
 
 def segment_text_ranges(
-    story: StoryResult, text_format_version: int = TEXT_FORMAT_VERSION_LEGACY
+    story: StoryResult, text_format_version: int
 ) -> tuple[tuple[int, int], ...]:
     """Map each segment to its [start, end) range in the canonical text."""
-    separator = 2 if text_format_version == TEXT_FORMAT_VERSION_CURRENT else 0
-    if text_format_version not in SUPPORTED_TEXT_FORMAT_VERSIONS:
+    if type(text_format_version) is not int or text_format_version not in SUPPORTED_TEXT_FORMAT_VERSIONS:
         raise ValueError(f"unsupported text_format_version: {text_format_version!r}")
+    separator = 2 if text_format_version == TEXT_FORMAT_VERSION_CURRENT else 0
     ranges: list[tuple[int, int]] = []
     cursor = 0
     for position, segment in enumerate(story.segments):
@@ -71,11 +74,13 @@ def normalize_story(story: StoryResult) -> StoryResult:
 
     Idempotent: normalizing an already-normalized story returns an equal
     story.  Split pieces inherit the source segment's phase;
-    ``estimated_sec`` is redistributed by character share so phase
-    duration ratios survive the split.  Blank segments are dropped; if
-    that would erase a phase entirely the original story is returned
-    unchanged for the caller's phase validation to reject, rather than
-    silently inventing replacement text.
+    ``estimated_sec`` is redistributed by character share only when a
+    segment actually splits (unsplit segments keep their exact value).
+    Blank segments are dropped.  If nothing survives, or dropping blanks
+    would erase a phase entirely, raise ``ValueError``: callers must
+    never persist the un-normalized story labelled as format v2.
+    (StorySegment already rejects blank text, so these branches are a
+    contract guard against pathological model output, not a normal path.)
     """
     segments: list[StorySegment] = []
     for segment in story.segments:
@@ -86,7 +91,11 @@ def normalize_story(story: StoryResult) -> StoryResult:
         for piece in pieces:
             estimated = None
             if segment.estimated_sec is not None:
-                estimated = segment.estimated_sec * len(piece) / total_chars
+                estimated = (
+                    segment.estimated_sec
+                    if len(pieces) == 1
+                    else segment.estimated_sec * len(piece) / total_chars
+                )
             segments.append(
                 StorySegment(
                     index=len(segments),
@@ -96,11 +105,14 @@ def normalize_story(story: StoryResult) -> StoryResult:
                 )
             )
     if not segments:
-        return story
+        raise ValueError("story text cannot be normalized: every segment is blank")
     phases_before = {segment.phase for segment in story.segments if segment.phase is not None}
     phases_after = {segment.phase for segment in segments if segment.phase is not None}
     if phases_before and phases_after != phases_before:
-        return story
+        raise ValueError(
+            "story text cannot be normalized: a phase would be erased "
+            f"({sorted(phase.value for phase in phases_before - phases_after)})"
+        )
     if tuple(segments) == story.segments:
         return story
     return replace(story, segments=tuple(segments))
