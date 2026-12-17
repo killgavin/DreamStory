@@ -14,20 +14,36 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from app.audio.bgm import BGM_VERSION, synthesize_bgm_wav
+from app.audio.profile import (
+    BEDTIME_MAX_TRUE_PEAK_DBTP,
+    BEDTIME_TARGET_LUFS,
+    INTRO_BGM_BOOST_DB,
+    INTRO_FADE_IN_SECONDS,
+    INTRO_SECONDS,
+    INTRO_SETTLE_SECONDS,
+    NARRATION_EQ_FILTERS,
+    OUTRO_FADE_SECONDS,
+    OUTRO_SECONDS,
+    STANDARD_MAX_TRUE_PEAK_DBTP,
+    STANDARD_TARGET_LUFS,
+)
 from app.models import MusicCue, safe_error_detail
 from app.tts.errors import TTSValidationError
 from app.tts.providers import _validate_wav
 
 SAMPLE_RATE = 44_100
 BITRATE = "128k"
-TARGET_LUFS = -19
-MAX_TRUE_PEAK_DBTP = -2
+#: Historical standard-mode target; bedtime uses the quieter profile target.
+TARGET_LUFS = STANDARD_TARGET_LUFS
+MAX_TRUE_PEAK_DBTP = STANDARD_MAX_TRUE_PEAK_DBTP
 FADE_SECONDS = 4.0
-#: Default music bed level under narration: -12 dB (raised from -18 dB, then
-#: -15 dB, after listening feedback that the bed was still too quiet). The
-#: level is user-configurable in settings between -24 and -6 dB; see
+#: Default music bed level under narration: -15 dB.  It was -12 dB after
+#: "too quiet" feedback, but the 2026-12-18 finished file measured loud and
+#: flat overall, and simply raising the music was judged the wrong fix;
+#: -15 dB relative to narration is the reviewers' consensus.  Existing user
+#: settings keep their stored value.  Configurable -24 to -6 dB; see
 #: ``background_music_volume_db`` in ``app.config.settings``.
-BGM_LEVEL_DB = -12.0
+BGM_LEVEL_DB = -15.0
 BGM_VOLUME_DB_MIN = -24.0
 BGM_VOLUME_DB_MAX = -6.0
 
@@ -108,6 +124,8 @@ class AudioProcessor:
         background_music_volume_db: float = BGM_LEVEL_DB,
         background_music_cue: MusicCue | None = None,
         background_music_phase_fractions: Sequence[float] | None = None,
+        bedtime_profile: bool = False,
+        segment_gains_db: Sequence[float] | None = None,
     ) -> AudioOutput:
         """Merge WAV segments and atomically replace output only after validation.
 
@@ -145,29 +163,80 @@ class AudioProcessor:
 
         with tempfile.TemporaryDirectory(prefix=".dreamstory-audio-", dir=target.parent) as temp_name:
             work_dir = Path(temp_name)
+            gains = list(segment_gains_db) if segment_gains_db is not None else [0.0] * len(inputs)
+            if len(gains) != len(inputs):
+                raise ValueError("segment_gains_db must match the segment count")
+            narration_duration = sum(durations)
+            if bedtime_profile:
+                intro = INTRO_SECONDS if background_music else 1.0
+                outro = OUTRO_SECONDS if background_music else 2.5
+                target_lufs, max_tp = BEDTIME_TARGET_LUFS, BEDTIME_MAX_TRUE_PEAK_DBTP
+            else:
+                intro = outro = 0.0
+                target_lufs, max_tp = STANDARD_TARGET_LUFS, STANDARD_MAX_TRUE_PEAK_DBTP
             try:
-                merged_wav = self._merge_in_batches(inputs, durations, work_dir)
+                if any(gains):
+                    merged_wav = self._merge_with_gains(inputs, gains, durations, work_dir)
+                else:
+                    merged_wav = self._merge_in_batches(inputs, durations, work_dir)
                 staged_mp3 = work_dir / "verified-output.mp3"
                 bgm_warnings: tuple[str, ...] = ()
+                bgm_wav: Path | None = None
                 if background_music:
                     try:
                         bgm_wav = synthesize_bgm_wav(
                             work_dir / "bgm.wav",
-                            sum(durations),
+                            intro + narration_duration + outro,
                             seed=background_music_seed,
                             cue=background_music_cue,
                             phase_fractions=background_music_phase_fractions,
                         )
-                        duration = self._encode_mp3_with_bgm(
-                            merged_wav, bgm_wav, staged_mp3, durations,
-                            volume_db=background_music_volume_db,
-                        )
                     except Exception:
                         # Music must never break narration output.
                         bgm_warnings = ("背景音樂產生失敗，已輸出無音樂版本。",)
-                        duration = self._encode_mp3(merged_wav, staged_mp3, durations)
+                        bgm_wav = None
+                        if bedtime_profile:
+                            intro, outro = 1.0, 2.5
+                mix_wav = work_dir / "mix.wav"
+                try:
+                    duration = self._render_mix(
+                        merged_wav, bgm_wav, mix_wav,
+                        narration_duration=narration_duration,
+                        intro=intro, outro=outro,
+                        volume_db=background_music_volume_db,
+                        bedtime_profile=bedtime_profile,
+                    )
+                except Exception:
+                    if bgm_wav is None:
+                        raise
+                    # A failed music mix degrades to narration-only; only a
+                    # narration render failure fails the whole job.
+                    bgm_warnings = ("背景音樂混音失敗，已輸出無音樂版本。",)
+                    bgm_wav = None
+                    if bedtime_profile:
+                        intro, outro = 1.0, 2.5
+                    duration = self._render_mix(
+                        merged_wav, None, mix_wav,
+                        narration_duration=narration_duration,
+                        intro=intro, outro=outro,
+                        volume_db=background_music_volume_db,
+                        bedtime_profile=bedtime_profile,
+                    )
+                # Free the large intermediates before measuring/encoding;
+                # long stories otherwise hold three full-length WAVs.
+                merged_wav.unlink(missing_ok=True)
+                if bgm_wav is not None:
+                    bgm_wav.unlink(missing_ok=True)
+                if bedtime_profile:
+                    encode_warnings = self._measure_and_encode(
+                        mix_wav, staged_mp3, target_lufs, max_tp
+                    )
                 else:
-                    duration = self._encode_mp3(merged_wav, staged_mp3, durations)
+                    # Standard mode keeps the historical pipeline exactly:
+                    # one-pass dynamic loudnorm, then the ending fade.
+                    encode_warnings = ()
+                    self._encode_standard(mix_wav, staged_mp3, duration)
+                bgm_warnings = (*bgm_warnings, *encode_warnings)
                 info = self._probe(staged_mp3)
                 self._validate_mp3(info, staged_mp3)
                 actual_duration = float(info["format"]["duration"])
@@ -182,7 +251,7 @@ class AudioProcessor:
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
                 raise AudioProcessingError("audio processing failed before verified output was published") from exc
 
-    def _merge_in_batches(self, inputs: Sequence[Path], durations: Sequence[float], work_dir: Path) -> Path:
+    def _merge_in_batches(self, inputs: Sequence[Path], durations: Sequence[float], work_dir: Path, codec: str = "pcm_s16le") -> Path:
         current = list(inputs)
         current_durations = list(durations)
         batch_number = 0
@@ -197,7 +266,7 @@ class AudioProcessor:
                 merged = work_dir / f"batch-{batch_number}.wav"
                 self._run(
                     [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                     "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(merged)]
+                     "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", codec, str(merged)]
                 )
                 next_batch.append(merged)
                 next_durations.append(sum(group_durations))
@@ -208,7 +277,7 @@ class AudioProcessor:
         merged = work_dir / "merged.wav"
         self._run(
             [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
-             "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(merged)]
+             "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", codec, str(merged)]
         )
         return merged
 
@@ -219,44 +288,244 @@ class AudioProcessor:
                 escaped = str(item).replace("'", "'\\''")
                 stream.write(f"file '{escaped}'\n")
 
-    def _encode_mp3(self, wav_path: Path, mp3_path: Path, durations: Sequence[float]) -> float:
-        total_duration = sum(durations)
-        fade_duration = min(FADE_SECONDS, total_duration)
-        fade_start = max(0.0, total_duration - fade_duration)
-        filters = f"loudnorm=I={TARGET_LUFS}:TP={MAX_TRUE_PEAK_DBTP}:LRA=11,afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}"
-        self._run(
-            [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(wav_path), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
-             "-af", filters, "-c:a", "libmp3lame", "-b:a", BITRATE, "-write_xing", "1", str(mp3_path)]
-        )
-        return total_duration
+    def _merge_with_gains(
+        self, inputs: Sequence[Path], gains: Sequence[float],
+        durations: Sequence[float], work_dir: Path,
+    ) -> Path:
+        """Concatenate segments applying a per-segment gain (stage shaping).
 
-    def _encode_mp3_with_bgm(
-        self, wav_path: Path, bgm_path: Path, mp3_path: Path, durations: Sequence[float],
-        *, volume_db: float = BGM_LEVEL_DB,
-    ) -> float:
-        """Mix the local music bed under narration at ``volume_db``, then loudnorm.
-
-        Core logic: music fades in/out and is attenuated before ``amix``
-        (normalize=0 keeps narration level), then the shared loudnorm/fade
-        chain runs on the mix so the final target stays -19 LUFS mono.
+        Gains are applied here, after synthesis, so the TTS cache stays
+        gain-independent and re-mixing never re-synthesizes.  Work is
+        batched (never every segment as one FFmpeg input list) and the
+        intermediates are float PCM, so a hot segment plus gain cannot
+        clip before the final loudness gain is applied.
         """
-        total_duration = sum(durations)
-        fade_duration = min(FADE_SECONDS, total_duration)
-        fade_start = max(0.0, total_duration - fade_duration)
-        graph = (
-            f"[1:a]volume={bgm_volume_for_db(volume_db):.6f},afade=t=in:st=0:d=3,"
-            f"afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}[bgm];"
-            f"[0:a][bgm]amix=inputs=2:duration=first:normalize=0,"
-            f"loudnorm=I={TARGET_LUFS}:TP={MAX_TRUE_PEAK_DBTP}:LRA=11,"
-            f"afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}[out]"
+        batch_files: list[Path] = []
+        batch_durations: list[float] = []
+        for offset in range(0, len(inputs), self.batch_size):
+            group = inputs[offset : offset + self.batch_size]
+            group_gains = gains[offset : offset + self.batch_size]
+            merged = work_dir / f"gain-batch-{offset // self.batch_size}.wav"
+            argv = [self.ffmpeg, "-hide_banner", "-nostdin", "-y"]
+            for path in group:
+                argv += ["-i", str(path)]
+            chains = []
+            labels = []
+            for index, gain in enumerate(group_gains):
+                label = f"a{index}"
+                chains.append(
+                    f"[{index}:a]aresample={SAMPLE_RATE},"
+                    f"aformat=sample_fmts=flt:channel_layouts=mono,"
+                    f"volume={float(gain):.2f}dB[{label}]"
+                )
+                labels.append(f"[{label}]")
+            chains.append(f"{''.join(labels)}concat=n={len(group)}:v=0:a=1[out]")
+            argv += ["-filter_complex", ";".join(chains), "-map", "[out]",
+                     "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_f32le", str(merged)]
+            self._run(argv)
+            batch_files.append(merged)
+            batch_durations.append(sum(durations[offset : offset + self.batch_size]))
+        if len(batch_files) == 1:
+            return batch_files[0]
+        return self._merge_in_batches(
+            batch_files, batch_durations, work_dir, codec="pcm_f32le"
         )
+
+    def _render_mix(
+        self, narration_wav: Path, bgm_wav: Path | None, mix_wav: Path, *,
+        narration_duration: float, intro: float, outro: float,
+        volume_db: float, bedtime_profile: bool,
+    ) -> float:
+        """Render narration (+ optional music bed) to a mix WAV; return duration.
+
+        Bedtime: narration is EQ-softened, delayed by the music intro and
+        padded through the outro; the bed eases from intro level down under
+        the narration and back up for the outro, then fades out long.
+        Standard mode keeps the historical shape (music under narration,
+        3 s fade-in, 4 s fade-out) with no intro/outro or EQ.
+        """
+        total = intro + narration_duration + outro
+        narration_chain = []
+        if bedtime_profile:
+            narration_chain.append(NARRATION_EQ_FILTERS)
+        if intro > 0:
+            narration_chain.append(f"adelay={round(intro * 1000)}:all=1")
+        if outro > 0:
+            narration_chain.append(f"apad=pad_dur={outro:.3f}")
+        # Standard mode: no fade here; the historical ending fade runs
+        # after loudnorm in _encode_standard, on the whole mix.
+        narration_chain.append(f"atrim=0:{total:.3f}")
+        if bgm_wav is None:
+            graph = f"[0:a]{','.join(narration_chain)}[out]"
+            argv = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(narration_wav),
+                    "-filter_complex", graph, "-map", "[out]"]
+        else:
+            bed = bgm_volume_for_db(volume_db)
+            if bedtime_profile:
+                intro_level = bgm_volume_for_db(min(volume_db + INTRO_BGM_BOOST_DB, -6.0))
+                ratio = intro_level / bed
+                settle = INTRO_SETTLE_SECONDS
+                narr_end = intro + narration_duration
+                envelope = (
+                    f"if(lt(t,{intro - settle:.3f}),{ratio:.4f},"
+                    f"if(lt(t,{intro:.3f}),{ratio:.4f}+(1-{ratio:.4f})*(t-{intro - settle:.3f})/{settle:.3f},"
+                    f"if(lt(t,{narr_end:.3f}),1,"
+                    f"if(lt(t,{narr_end + settle:.3f}),1+({ratio:.4f}-1)*(t-{narr_end:.3f})/{settle:.3f},"
+                    f"{ratio:.4f}))))"
+                )
+                fade_out_start = max(0.0, total - OUTRO_FADE_SECONDS)
+                bgm_chain = (
+                    f"volume='{bed:.6f}*({envelope})':eval=frame,"
+                    f"afade=t=in:st=0:d={INTRO_FADE_IN_SECONDS}:curve=hsin,"
+                    f"afade=t=out:st={fade_out_start:.3f}:d={OUTRO_FADE_SECONDS}:curve=hsin,"
+                    f"atrim=0:{total:.3f}"
+                )
+            else:
+                fade_duration = min(FADE_SECONDS, total)
+                fade_start = max(0.0, total - fade_duration)
+                bgm_chain = (
+                    f"volume={bed:.6f},afade=t=in:st=0:d=3:curve=hsin,"
+                    f"afade=t=out:st={fade_start:.3f}:d={fade_duration:.3f}:curve=hsin,atrim=0:{total:.3f}"
+                )
+            graph = (
+                f"[0:a]{','.join(narration_chain)}[narr];"
+                f"[1:a]{bgm_chain}[bgm];"
+                f"[narr][bgm]amix=inputs=2:duration=first:normalize=0[out]"
+            )
+            argv = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(narration_wav),
+                    "-i", str(bgm_wav), "-filter_complex", graph, "-map", "[out]"]
+        # Float intermediate: narration + bed can exceed 0 dBFS before the
+        # final loudness gain; s16 here would clip irreversibly.
+        argv += ["-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_f32le", str(mix_wav)]
+        self._run(argv)
+        return total
+
+    def _measure_loudness(self, path: Path) -> tuple[float, float] | None:
+        """Integrated LUFS and true peak via loudnorm analysis, or None."""
+        try:
+            result = self._run(
+                [self.ffmpeg, "-hide_banner", "-nostdin", "-i", str(path),
+                 "-af", "loudnorm=print_format=json", "-f", "null", "-"]
+            )
+            match = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", result.stderr, re.DOTALL)
+            if not match:
+                return None
+            measured = json.loads(match.group(0))
+            input_i = float(measured["input_i"])
+            input_tp = float(measured["input_tp"])
+        except Exception:
+            return None
+        if input_i <= -70.0:  # silence: no meaningful gain
+            return None
+        return input_i, input_tp
+
+    def _encode_with_gain(self, mix_wav: Path, mp3_path: Path, filters: str) -> None:
         self._run(
-            [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(wav_path),
-             "-i", str(bgm_path), "-filter_complex", graph, "-map", "[out]",
-             "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+            [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(mix_wav), "-vn",
+             "-ac", "1", "-ar", str(SAMPLE_RATE), "-af", filters,
              "-c:a", "libmp3lame", "-b:a", BITRATE, "-write_xing", "1", str(mp3_path)]
         )
-        return total_duration
+
+    def _encode_standard(self, mix_wav: Path, mp3_path: Path, duration: float) -> None:
+        """Historical standard-mode chain: dynamic loudnorm, then fade out."""
+        fade_duration = min(FADE_SECONDS, duration)
+        fade_start = max(0.0, duration - fade_duration)
+        filters = (
+            f"loudnorm=I={STANDARD_TARGET_LUFS:g}:TP={STANDARD_MAX_TRUE_PEAK_DBTP:g}:LRA=11,"
+            f"afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}:curve=hsin"
+        )
+        self._encode_with_gain(mix_wav, mp3_path, filters)
+
+    def _measure_and_encode(
+        self, mix_wav: Path, mp3_path: Path, target_lufs: float, max_tp: float
+    ) -> tuple[str, ...]:
+        """Two-pass loudness with a verified true-peak ceiling.
+
+        Measure the float mix, apply one fixed gain (preserving the
+        stage-shaped dynamics the old dynamic loudnorm flattened), then
+        measure the encoded MP3 itself: MP3 encoding can raise the true
+        peak, so the pre-encode cap reserves 0.5 dB (encode target
+        ``max_tp - 0.5``, i.e. -3.5 dBTP for bedtime) and an over-ceiling
+        result is re-encoded at reduced gain, bounded to 3 encodes.
+        The peak cap is never overridden by a gain floor.  The loop is
+        closed: an unverifiable final MP3, or a true peak still above
+        the ceiling after 3 encodes, raises instead of publishing.
+        Initial measurement failure falls back to one-pass loudnorm but
+        still verifies (and if needed re-encodes) the final MP3.  When
+        the peak cap forces loudness below the target tolerance the
+        output is allowed with a warning -- quieter is safe for bedtime.
+        """
+        warnings: list[str] = []
+        measured = self._measure_loudness(mix_wav)
+        if measured is None:
+            warnings.append("響度量測失敗，已使用動態 loudnorm 輸出。")
+            loudnorm_i, loudnorm_tp = target_lufs, max_tp
+            for attempt in range(3):
+                self._encode_with_gain(
+                    mix_wav, mp3_path,
+                    f"loudnorm=I={loudnorm_i:g}:TP={loudnorm_tp:g}:LRA=11",
+                )
+                final = self._verify_final(mp3_path)
+                final_i, final_tp = final
+                if final_tp <= max_tp and final_i <= target_lufs + 0.5:
+                    self._warn_if_quiet(warnings, final_i, target_lufs)
+                    return tuple(warnings)
+                if attempt == 2:
+                    break
+                if final_tp > max_tp:
+                    loudnorm_tp -= final_tp - max_tp + 0.5
+                if final_i > target_lufs + 0.5:
+                    loudnorm_i -= final_i - target_lufs
+            raise AudioProcessingError(
+                "final MP3 true peak still above ceiling after 3 encodes",
+                detail=f"true_peak={final_tp:.2f} ceiling={max_tp:g}",
+            )
+        input_i, input_tp = measured
+        loudness_gain = target_lufs - input_i
+        peak_gain = (max_tp - 0.5) - input_tp
+        gain_db = min(loudness_gain, peak_gain, 20.0)
+        peak_capped = peak_gain < loudness_gain
+        for attempt in range(3):
+            self._encode_with_gain(mix_wav, mp3_path, f"volume={gain_db:.2f}dB")
+            final_i, final_tp = self._verify_final(mp3_path)
+            reduction = 0.0
+            if final_tp > max_tp:
+                reduction = max(reduction, final_tp - max_tp + 0.2)
+            if final_i > target_lufs + 0.5:
+                reduction = max(reduction, final_i - target_lufs)
+            if reduction <= 0:
+                if peak_capped:
+                    self._warn_if_quiet(warnings, final_i, target_lufs)
+                return tuple(warnings)
+            if attempt == 2:
+                break
+            gain_db -= reduction
+        if final_tp > max_tp:
+            raise AudioProcessingError(
+                "final MP3 true peak still above ceiling after 3 encodes",
+                detail=f"true_peak={final_tp:.2f} ceiling={max_tp:g}",
+            )
+        warnings.append("輸出響度仍高於目標，已降增益重編三次。")
+        return tuple(warnings)
+
+    def _verify_final(self, mp3_path: Path) -> tuple[float, float]:
+        """Measure the encoded MP3; unverifiable output never passes."""
+        final = self._measure_loudness(mp3_path)
+        if final is None:
+            raise AudioProcessingError(
+                "final MP3 loudness verification failed; output not published"
+            )
+        return final
+
+    @staticmethod
+    def _warn_if_quiet(
+        warnings: list[str], final_i: float, target_lufs: float
+    ) -> None:
+        if final_i < target_lufs - 1.0:
+            warnings.append(
+                f"true peak 上限使輸出響度低於目標（{final_i:.1f} LUFS，"
+                f"目標 {target_lufs:g} LUFS），已照常輸出。"
+            )
 
     def _probe(self, path: Path) -> dict:
         result = self._run(

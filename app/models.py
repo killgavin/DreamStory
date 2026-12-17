@@ -1052,6 +1052,12 @@ class TTSRequest:
     provider_options: Mapping[str, Any] = field(default_factory=dict)
     pronunciation_overrides: tuple[PronunciationOverride, ...] = ()
     pronunciation_transform_version: str = "1"
+    #: Bedtime prosody (app.audio.profile); all default to the legacy
+    #: behaviour so standard mode and old cache keys stay unchanged.
+    pitch_percent: float = 0.0
+    sentence_silence_ms: int = 0
+    comma_silence_ms: int = 0
+    trailing_silence_ms: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or not self.text:
@@ -1062,8 +1068,16 @@ class TTSRequest:
             raise ContractError("unsupported TTS provider") from exc
         if not self.voice_id.strip():
             raise ContractError("voice_id is required")
-        if isinstance(self.rate, bool) or not 0.8 <= float(self.rate) <= 1.0:
-            raise ContractError("rate must be between 0.80 and 1.00")
+        # User-facing rate stays 0.80-1.00 (JobRequest); a TTSRequest rate
+        # may already carry a bedtime stage factor, clamped at 0.75 there.
+        if isinstance(self.rate, bool) or not 0.7 <= float(self.rate) <= 1.0:
+            raise ContractError("rate must be between 0.70 and 1.00")
+        if isinstance(self.pitch_percent, bool) or not -20.0 <= float(self.pitch_percent) <= 20.0:
+            raise ContractError("pitch_percent must be between -20 and 20")
+        for name in ("sentence_silence_ms", "comma_silence_ms", "trailing_silence_ms"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 5000:
+                raise ContractError(f"{name} must be an integer between 0 and 5000")
         if self.output_format.lower() not in {"wav", "mp3"}:
             raise ContractError("TTS output_format must be wav or mp3")
         if not self.pronunciation_transform_version.strip():

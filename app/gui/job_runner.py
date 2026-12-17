@@ -15,6 +15,12 @@ from uuid import uuid4
 
 from app.audio.bgm import BGM_VERSION, resolve_music_cue
 from app.audio.processor import AudioProcessor
+from app.audio.profile import (
+    BEDTIME_AUDIO_PROFILE_VERSION,
+    chunk_trailing_silence_ms,
+    effective_rate,
+    stage_prosody,
+)
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
 from app.core.atomic import replace_atomically
@@ -1226,6 +1232,10 @@ class JobRunner:
                         transport=self.azure_transport,
                     )
                 )
+            bedtime_profile = (
+                manifest.request.effective_narrative_style is NarrativeStyle.BEDTIME
+            )
+            segment_gains_db: list[float] = []
             staged_segments: list[Path] = []
             for index in range(segment_count):
                 if cancelled.is_set():
@@ -1243,22 +1253,78 @@ class JobRunner:
                     provider,
                     pronunciation_overrides=pronunciation_overrides,
                 )
+                prosody = stage_prosody(segment.phase) if bedtime_profile else None
+                segment_gains_db.append(prosody.gain_db if prosody else 0.0)
+                if prosody is not None:
+                    tts_request = replace(
+                        tts_request,
+                        rate=effective_rate(manifest.request.rate, prosody),
+                        pitch_percent=prosody.pitch_percent,
+                        sentence_silence_ms=prosody.sentence_silence_ms,
+                        comma_silence_ms=prosody.comma_silence_ms,
+                        trailing_silence_ms=prosody.paragraph_silence_ms,
+                    )
                 # Long segments synthesize in ~500-char chunks so one Azure
                 # request never has to return minutes of audio inside the
                 # HTTP timeout; each chunk caches and retries on its own.
                 chunks = split_tts_request(tts_request)
+                if len(chunks) > 1 and prosody is not None:
+                    # Paragraph pause after the last chunk only; earlier
+                    # chunks get the sentence/comma pause their ending
+                    # punctuation calls for, so boundaries do not run on.
+                    chunks = [
+                        replace(
+                            chunk,
+                            request=replace(
+                                chunk.request,
+                                trailing_silence_ms=chunk_trailing_silence_ms(
+                                    chunk.text, prosody
+                                ),
+                            ),
+                        )
+                        if chunk.index < len(chunks) - 1 else chunk
+                        for chunk in chunks
+                    ]
+
+                def mock_chunk_duration(chunk) -> float:
+                    share = len(chunk.text) / max(len(segment.text), 1)
+                    base = segment_duration * share
+                    if prosody is None:
+                        return base
+                    # Slower stage rate stretches speech; SSML pauses add
+                    # on top.  Mock duration mirrors both so offline
+                    # verification measures the same shape as Azure output.
+                    stretched = base * (manifest.request.rate / chunk.request.rate)
+                    pauses = (
+                        sum(chunk.text.count(mark) for mark in "。！？!?…")
+                        * chunk.request.sentence_silence_ms
+                        + sum(chunk.text.count(mark) for mark in "，、；：,;:")
+                        * chunk.request.comma_silence_ms
+                        + chunk.request.trailing_silence_ms
+                    ) / 1000.0
+                    return stretched + pauses
                 chunk_keys: list[str] = []
                 for chunk in chunks:
                     if provider is TTSProvider.MOCK:
-                        share = len(chunk.text) / max(len(segment.text), 1)
                         parameters = {
-                            "mock_duration_sec": round(segment_duration * share, 3),
+                            "mock_duration_sec": round(mock_chunk_duration(chunk), 3),
                             "sample_rate": MOCK_SAMPLE_RATE,
                         }
                         cache_version = "mock-tts-v1"
                     else:
                         parameters = {"region": selected_region, "output_format": "riff-24khz-16bit-mono-pcm"}
                         cache_version = "azure-rest-v1"
+                    if prosody is not None:
+                        # Prosody is part of audio identity; standard-mode
+                        # parameters stay byte-identical to the legacy key.
+                        parameters = {
+                            **parameters,
+                            "audio_profile": BEDTIME_AUDIO_PROFILE_VERSION,
+                            "pitch_percent": chunk.request.pitch_percent,
+                            "sentence_silence_ms": chunk.request.sentence_silence_ms,
+                            "comma_silence_ms": chunk.request.comma_silence_ms,
+                            "trailing_silence_ms": chunk.request.trailing_silence_ms,
+                        }
                     chunk_keys.append(
                         self.cache.tts_key(
                             chunk.text,
@@ -1303,9 +1369,8 @@ class JobRunner:
                         raise JobCancelled("cancel requested")
                     chunk_wav = work_dir / f"tts-{index:04d}-{chunk.index:02d}.wav"
                     if provider is TTSProvider.MOCK:
-                        share = len(chunk.text) / max(len(segment.text), 1)
                         chunk_service = self.tts_service_factory(
-                            max(segment_duration * share, 0.05)
+                            max(mock_chunk_duration(chunk), 0.05)
                         )
                     else:
                         chunk_service = tts_service
@@ -1399,6 +1464,8 @@ class JobRunner:
                     background_music_volume_db=bgm_volume_db,
                     background_music_cue=bgm_cue,
                     background_music_phase_fractions=bgm_phase_fractions,
+                    bedtime_profile=bedtime_profile,
+                    segment_gains_db=segment_gains_db,
                 )
             except TypeError:
                 # Injected legacy processors without BGM kwargs.

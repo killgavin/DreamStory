@@ -20,11 +20,13 @@ class SettingsError(ValueError):
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-#: Background-music bed level under narration, in dB. The default moved from
-#: -15 dB to -12 dB after listening feedback that the bed was still too quiet.
+#: Background-music bed level under narration, in dB. Default -15 dB: the
+#: -12 dB default made the finished bedtime file loud and flat overall
+#: (2026-12-18 measurement), and raising the music alone was the wrong fix.
+#: Existing stored settings keep their value.
 BACKGROUND_MUSIC_VOLUME_DB_MIN = -24.0
 BACKGROUND_MUSIC_VOLUME_DB_MAX = -6.0
-BACKGROUND_MUSIC_VOLUME_DB_DEFAULT = -12.0
+BACKGROUND_MUSIC_VOLUME_DB_DEFAULT = -15.0
 
 
 def validate_environment_variable_name(name: str) -> str:

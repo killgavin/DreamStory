@@ -101,7 +101,9 @@ def test_switching_voice_and_rate_applies_and_revision_numbers_increment(tmp_pat
     runner = make_runner(tmp_path, calls)
     parent_id, text = completed_story(runner)
     first = runner.synthesize_draft(parent_id, text, voice_id="voice-b", rate=0.8)
-    assert calls and calls[-1][0] == "voice-b" and calls[-1][1] == 0.8
+    # Bedtime stage factor applies on top of the user rate (ending segment:
+    # 0.8 x 0.80 clamped to the 0.75 artefact floor).
+    assert calls and calls[-1][0] == "voice-b" and calls[-1][1] == 0.75
     child = runner.jobs.load(first.job_id)
     assert child.request.voice_id == "voice-b" and child.request.rate == 0.8
     assert first.output_path is not None and "-r1" in first.output_path.name
@@ -112,7 +114,7 @@ def test_switching_voice_and_rate_applies_and_revision_numbers_increment(tmp_pat
     assert grandchild.parent_job_id == parent_id
     assert grandchild.revision_number == 2
     assert second.output_path is not None and "-r2" in second.output_path.name
-    assert calls[-1][0] == "voice-c" and calls[-1][1] == 1.0
+    assert calls[-1][0] == "voice-c" and calls[-1][1] == 0.8  # 1.0 x ending factor
     assert [item.revision_number for item in runner.list_revisions(parent_id)] == [1, 2]
 
 
@@ -167,3 +169,34 @@ def test_shifted_override_is_deactivated_with_warning_not_silently_applied(tmp_p
     assert child.pronunciation_overrides
     assert all(not item.active for item in child.pronunciation_overrides)
     assert any("發音設定" in warning for warning in outcome.warnings)
+
+
+def test_bedtime_cache_key_carries_rate_silences_and_digest(tmp_path: Path) -> None:
+    """End-to-end: keys job_runner actually computes include prosody."""
+    from app.core.cache import CrossJobCache
+
+    calls: list = []
+    runner = make_runner(tmp_path, calls)
+    captured: list[dict] = []
+    original = CrossJobCache.tts_key
+
+    def spy(text, **kwargs):
+        captured.append({"text": text, **kwargs})
+        return original(text, **kwargs)
+
+    CrossJobCache.tts_key = staticmethod(spy)
+    try:
+        completed_story(runner)
+    finally:
+        CrossJobCache.tts_key = staticmethod(original)
+    assert captured
+    for entry in captured:
+        params = entry["parameters"]
+        assert params["audio_profile"] == "bedtime-audio-v1"
+        assert params["sentence_silence_ms"] > 0
+        assert params["comma_silence_ms"] > 0
+        assert "trailing_silence_ms" in params
+        assert "pitch_percent" in params
+        # Effective (stage-factored) rate, never above the user rate 0.9.
+        assert 0.75 <= entry["rate"] <= 0.9
+        assert "pronunciation_digest" in entry

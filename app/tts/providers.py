@@ -55,6 +55,13 @@ def tts_cache_key(request: TTSRequest, adapter_version: str = ADAPTER_VERSION) -
         "output_format": request.output_format.lower(),
         "provider_options": dict(request.provider_options),
     }
+    # Bedtime prosody joins the key only when set, keeping legacy keys
+    # byte-for-byte identical for standard-mode requests.
+    if float(request.pitch_percent):
+        payload["pitch_percent"] = float(request.pitch_percent)
+    for name in ("sentence_silence_ms", "comma_silence_ms", "trailing_silence_ms"):
+        if getattr(request, name):
+            payload[name] = int(getattr(request, name))
     pronunciation_digest = canonical_pronunciation_digest(
         request.pronunciation_overrides, request.pronunciation_transform_version
     )
@@ -105,6 +112,14 @@ class MockTTSAdapter:
         digest = hashlib.sha256(request.text.encode("utf-8")).digest()
         frequency = 180 + int.from_bytes(digest[:2], "big") % 220
         frames = round(self.duration_sec * self.sample_rate)
+        # Mirror the bedtime paragraph pause so mock output has the same
+        # shape (and measurable pauses) as Azure output; duration_sec
+        # already includes the pause estimate from the caller.
+        trailing_frames = min(
+            frames // 2,
+            round(request.trailing_silence_ms / 1000 * self.sample_rate),
+        )
+        frames -= trailing_frames
         # The integer-Hz tone is periodic at exactly one second. Build that
         # period once, then stream reusable blocks instead of calling Python
         # once for every output sample (15-minute fixtures have ~40M frames).
@@ -132,6 +147,8 @@ class MockTTSAdapter:
                 output.writeframesraw(period * remaining_seconds)
             if remainder:
                 output.writeframesraw(period[: remainder * 2])
+            if trailing_frames:
+                output.writeframesraw(b"\x00\x00" * trailing_frames)
             output.writeframes(b"")
         duration = _validate_wav(output_path)
         return TTSResult(str(output_path), duration, cache_key, provider_request_id=None)
@@ -143,9 +160,29 @@ def build_azure_ssml(request: TTSRequest) -> str:
         raise TTSValidationError("Azure SSML requires provider=azure")
     rate_percent = round((float(request.rate) - 1.0) * 100)
     pitch_hz = round(float(request.pitch))
-    root = Element("speak", {"version": "1.0", "xml:lang": "zh-TW"})
+    root_attrs = {
+        "version": "1.0",
+        "xmlns": "http://www.w3.org/2001/10/synthesis",
+        "xml:lang": "zh-TW",
+    }
+    silences = (
+        ("Sentenceboundary-exact", request.sentence_silence_ms),
+        ("Comma-exact", request.comma_silence_ms),
+        ("Tailing-exact", request.trailing_silence_ms),
+    )
+    if any(value for _kind, value in silences):
+        root_attrs["xmlns:mstts"] = "https://www.w3.org/2001/mstts"
+    root = Element("speak", root_attrs)
     voice = SubElement(root, "voice", {"name": request.voice_id})
-    prosody = SubElement(voice, "prosody", {"rate": f"{rate_percent:+d}%", "pitch": f"{pitch_hz:+d}Hz"})
+    for kind, value in silences:
+        if value:
+            SubElement(voice, "mstts:silence", {"type": kind, "value": f"{int(value)}ms"})
+    pitch = (
+        f"{float(request.pitch_percent):+g}%"
+        if float(request.pitch_percent)
+        else f"{pitch_hz:+d}Hz"
+    )
+    prosody = SubElement(voice, "prosody", {"rate": f"{rate_percent:+d}%", "pitch": pitch})
     active = sorted(
         (item for item in request.pronunciation_overrides if item.active),
         key=lambda item: (item.start, item.end),

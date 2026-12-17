@@ -92,11 +92,11 @@ def test_azure_ssml_segments_local_pronunciation_overrides_and_escapes_text():
         ),
     )
 
-    prosody = ET.fromstring(build_azure_ssml(request)).find("voice/prosody")
+    prosody = ET.fromstring(build_azure_ssml(request)).find("{http://www.w3.org/2001/10/synthesis}voice/{http://www.w3.org/2001/10/synthesis}prosody")
 
     assert prosody is not None
     assert prosody.text == "今天"
-    phonemes = prosody.findall("phoneme")
+    phonemes = prosody.findall("{http://www.w3.org/2001/10/synthesis}phoneme")
     assert [(item.attrib, item.text, item.tail) for item in phonemes] == [
         ({"alphabet": "sapi", "ph": "ㄒㄧㄠˇ ㄒㄩㄥˊ"}, "小熊", " & "),
         ({"alphabet": "sapi", "ph": "ㄒㄧㄥ ㄒㄧㄥ"}, "星星", "來了"),
@@ -147,8 +147,8 @@ def test_azure_ssml_escapes_text_and_passes_voice_rate_pitch():
 
     ssml = build_azure_ssml(request)
     root = ET.fromstring(ssml)
-    voice = root.find("voice")
-    prosody = voice.find("prosody")
+    voice = root.find("{http://www.w3.org/2001/10/synthesis}voice")
+    prosody = voice.find("{http://www.w3.org/2001/10/synthesis}prosody")
 
     assert voice.attrib["name"] == "zh-TW-TestNeural"
     assert prosody.attrib == {"rate": "-10%", "pitch": "+2Hz"}
@@ -170,7 +170,7 @@ def test_azure_adapter_without_key_fails_before_network(tmp_path):
     assert not (tmp_path / "never-created.wav").exists()
 
 
-@pytest.mark.parametrize("rate", [0.79, 1.01])
+@pytest.mark.parametrize("rate", [0.69, 1.01])  # stage-factored bedtime rate may reach 0.75
 def test_tts_contract_rejects_rate_outside_allowed_bounds(rate):
     with pytest.raises(ValueError, match="rate"):
         TTSRequest("故事", rate=rate)

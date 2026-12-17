@@ -42,13 +42,13 @@ def test_bgm_synthesis_is_deterministic_and_valid_wav(tmp_path: Path) -> None:
 
 def test_background_music_setting_defaults_on_and_roundtrips() -> None:
     assert AudioSettings().background_music_enabled is True
-    assert AudioSettings().background_music_volume_db == -12.0
+    assert AudioSettings().background_music_volume_db == -15.0
     settings = AppSettings.from_dict({"schema_version": 2, "audio": {"background_music_enabled": False}})
     assert settings.audio.background_music_enabled is False
-    assert settings.audio.background_music_volume_db == -12.0
+    assert settings.audio.background_music_volume_db == -15.0
     legacy = AppSettings.from_dict({"schema_version": 2, "audio": {}})
     assert legacy.audio.background_music_enabled is True
-    assert legacy.audio.background_music_volume_db == -12.0
+    assert legacy.audio.background_music_volume_db == -15.0
     custom = AppSettings.from_dict(
         {"schema_version": 2, "audio": {"background_music_volume_db": -9}}
     )
@@ -103,7 +103,7 @@ def test_alpha_style_parameters_are_slow_and_shallow() -> None:
 def test_bgm_mix_level_defaults_to_minus_12_db() -> None:
     import math
 
-    assert BGM_LEVEL_DB == -12.0
+    assert BGM_LEVEL_DB == -15.0
     assert abs(20 * math.log10(BGM_VOLUME) - BGM_LEVEL_DB) < 0.1
     for level_db in (-24.0, -18.0, -15.0, -12.0, -9.0, -6.0):
         assert abs(20 * math.log10(bgm_volume_for_db(level_db)) - level_db) < 1e-9

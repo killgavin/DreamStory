@@ -1,0 +1,123 @@
+"""Bedtime audio profile: stage prosody, SSML silences, cache identity."""
+
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+
+from app.audio.profile import (
+    BEDTIME_STAGE_PROSODY,
+    BEDTIME_TARGET_LUFS,
+    INTRO_SECONDS,
+    MIN_EFFECTIVE_RATE,
+    OUTRO_SECONDS,
+    effective_rate,
+    stage_prosody,
+)
+from app.audio.profile import chunk_trailing_silence_ms
+from app.models import PronunciationOverride, StoryPhase, TTSProvider, TTSRequest
+from app.tts.chunking import split_tts_request
+from app.tts.providers import build_azure_ssml, tts_cache_key
+
+
+def test_stage_prosody_walks_downhill():
+    opening = BEDTIME_STAGE_PROSODY["opening"]
+    ending = BEDTIME_STAGE_PROSODY["ending"]
+    assert ending.rate_factor < opening.rate_factor
+    assert ending.pitch_percent < opening.pitch_percent
+    assert ending.gain_db < opening.gain_db
+    assert ending.sentence_silence_ms > opening.sentence_silence_ms
+    assert ending.paragraph_silence_ms > opening.paragraph_silence_ms
+    assert BEDTIME_TARGET_LUFS == -23.0
+    assert INTRO_SECONDS == 6.0 and OUTRO_SECONDS == 15.0
+
+
+def test_effective_rate_scales_and_clamps():
+    ending = stage_prosody(StoryPhase.ENDING)
+    assert effective_rate(1.0, ending) == 0.8
+    # 0.85 x 0.80 = 0.68 would drag; clamped at the artefact floor.
+    assert effective_rate(0.85, ending) == MIN_EFFECTIVE_RATE
+    assert stage_prosody(None).sentence_silence_ms == 750  # calm middle
+
+
+def test_ssml_carries_silences_pitch_percent_and_phoneme():
+    override = PronunciationOverride(
+        start=2, end=4, matched_text="小熊", reading_bopomofo="ㄒㄧㄠˇ ㄒㄩㄥˊ",
+        source_text_sha256="0" * 64,
+    )
+    request = TTSRequest(
+        "今天小熊來了，慢慢走。晚安。",
+        provider=TTSProvider.AZURE,
+        rate=0.75,
+        pitch_percent=-5.0,
+        sentence_silence_ms=950,
+        comma_silence_ms=350,
+        trailing_silence_ms=1600,
+        pronunciation_overrides=(override,),
+    )
+    ssml = build_azure_ssml(request)
+    root = ET.fromstring(ssml)
+    voice = root.find("{http://www.w3.org/2001/10/synthesis}voice")
+    silences = {
+        item.attrib["type"]: item.attrib["value"]
+        for item in voice
+        if item.tag.endswith("}silence")
+    }
+    assert silences == {
+        "Sentenceboundary-exact": "950ms",
+        "Comma-exact": "350ms",
+        "Tailing-exact": "1600ms",
+    }
+    prosody = voice.find("{http://www.w3.org/2001/10/synthesis}prosody")
+    assert prosody.attrib == {"rate": "-25%", "pitch": "-5%"}
+    phonemes = prosody.findall("{http://www.w3.org/2001/10/synthesis}phoneme")
+    assert [(item.text, item.tail) for item in phonemes] == [("小熊", "來了，慢慢走。晚安。")]
+
+
+def test_ssml_without_profile_stays_legacy_shape():
+    request = TTSRequest("小熊", provider=TTSProvider.AZURE, rate=0.9)
+    ssml = build_azure_ssml(request)
+    assert "mstts" not in ssml
+    assert 'xmlns="http://www.w3.org/2001/10/synthesis"' in ssml
+    prosody = ET.fromstring(ssml).find("{http://www.w3.org/2001/10/synthesis}voice/{http://www.w3.org/2001/10/synthesis}prosody")
+    assert prosody.attrib == {"rate": "-10%", "pitch": "+0Hz"}
+
+
+def test_cache_key_changes_with_prosody_only_when_set():
+    base = TTSRequest("相同文字", provider=TTSProvider.AZURE)
+    bedtime = TTSRequest(
+        "相同文字", provider=TTSProvider.AZURE,
+        pitch_percent=-3.0, sentence_silence_ms=750,
+    )
+    assert tts_cache_key(base) != tts_cache_key(bedtime)
+    assert tts_cache_key(base) == tts_cache_key(
+        TTSRequest("相同文字", provider=TTSProvider.AZURE)
+    )
+
+
+def test_chunk_boundary_pause_follows_ending_punctuation():
+    prosody = stage_prosody(StoryPhase.ENDING)
+    assert chunk_trailing_silence_ms("星星亮了。", prosody) == 950
+    assert chunk_trailing_silence_ms("她小聲問？」", prosody) == 950
+    assert chunk_trailing_silence_ms("風慢慢吹，", prosody) == 350
+    assert chunk_trailing_silence_ms("沒有標點的硬切", prosody) == 0
+
+
+def test_override_never_split_across_chunk_boundary():
+    # Override truly straddles the 500-char hard cut (499..501 in one
+    # over-long sentence); the cut must move so it stays whole in one chunk.
+    text = "星" * 499 + "小熊" + "月" * 300 + "。"
+    override = PronunciationOverride(
+        start=499, end=501, matched_text="小熊",
+        reading_bopomofo="ㄒㄧㄠˇ ㄒㄩㄥˊ", source_text_sha256="0" * 64,
+    )
+    request = TTSRequest(
+        text, provider=TTSProvider.AZURE, pronunciation_overrides=(override,)
+    )
+    chunks = split_tts_request(request)
+    assert len(chunks) > 1
+    assert chunks[0].end == 499  # cut moved before the override, not through it
+    holders = [c for c in chunks if c.request.pronunciation_overrides]
+    assert len(holders) == 1
+    local = holders[0].request.pronunciation_overrides[0]
+    assert (local.start, local.end) == (0, 2)
+    assert holders[0].text[local.start:local.end] == "小熊"
