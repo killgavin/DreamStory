@@ -102,7 +102,7 @@ class StoryboardError(ValueError):
     code = "STORYBOARD_INVALID"
 
 
-def story_snapshot_sha256(story: StoryResult) -> str:
+def story_snapshot_sha256(story: StoryResult, text_format_version: int = 1) -> str:
     """Return the SHA-256 of the concatenated narration text (UTF-8).
 
     Core logic: hash exactly what the TTS pipeline speaks, in segment order, so
@@ -110,7 +110,7 @@ def story_snapshot_sha256(story: StoryResult) -> str:
     Key risk: hashing anything else (title, metadata, shot descriptions) would
     let an edited story keep a "valid" board.
     """
-    return sha256_text(_story_text(story))
+    return sha256_text(_story_text(story, text_format_version))
 
 
 def generate_storyboard(
@@ -121,6 +121,7 @@ def generate_storyboard(
     prompt_version: str | None = None,
     story_kind: str = "original",
     policy: PacingPolicy | None = None,
+    text_format_version: int = 1,
 ) -> Storyboard:
     """Build the deterministic storyboard for ``story``.
 
@@ -136,7 +137,7 @@ def generate_storyboard(
     pace = _validated_rate(rate)
     pacing = _resolve_pacing_policy(policy, prompt_version, story_kind)
 
-    text = _story_text(story)
+    text = _story_text(story, text_format_version)
     if not text:
         raise StoryboardError("故事沒有可用的朗讀文字，無法產生分鏡")
 
@@ -163,7 +164,7 @@ def generate_storyboard(
         raise AssertionError("storyboard splitter did not preserve the story text")
 
     return Storyboard(
-        story_sha256=story_snapshot_sha256(story),
+        story_sha256=story_snapshot_sha256(story, text_format_version),
         shots=shots,
         # Report the baseline that actually timed these shots, so a legacy
         # 180-timed board can never claim the new 250 fallback.
@@ -171,7 +172,7 @@ def generate_storyboard(
     )
 
 
-def validate_storyboard(story: StoryResult, storyboard: Storyboard) -> None:
+def validate_storyboard(story: StoryResult, storyboard: Storyboard, text_format_version: int = 1) -> None:
     """Raise :class:`StoryboardError` unless ``storyboard`` still matches ``story``.
 
     Core logic: the board is current only when its snapshot hash, contiguous
@@ -183,7 +184,7 @@ def validate_storyboard(story: StoryResult, storyboard: Storyboard) -> None:
     if not isinstance(storyboard, Storyboard):
         raise StoryboardError("沒有可驗證的分鏡")
 
-    expected_sha = story_snapshot_sha256(story)
+    expected_sha = story_snapshot_sha256(story, text_format_version)
     if storyboard.story_sha256 != expected_sha:
         raise StoryboardError("分鏡綁定的故事版本與目前故事不同，請重新產生分鏡")
 
@@ -192,7 +193,7 @@ def validate_storyboard(story: StoryResult, storyboard: Storyboard) -> None:
     if sequences != list(range(len(shots))):
         raise StoryboardError("分鏡鏡頭順序必須從 0 開始連續編號")
 
-    story_text = _story_text(story)
+    story_text = _story_text(story, text_format_version)
     if "".join(shot.story_text for shot in shots) != story_text:
         raise StoryboardError("分鏡文字與故事原文不一致（有文字被改寫、遺漏或重複）")
 
@@ -209,7 +210,7 @@ def validate_storyboard(story: StoryResult, storyboard: Storyboard) -> None:
             )
 
 
-def storyboard_is_current(story: StoryResult, storyboard: Storyboard | None) -> bool:
+def storyboard_is_current(story: StoryResult, storyboard: Storyboard | None, text_format_version: int = 1) -> bool:
     """Return whether ``storyboard`` is still valid for ``story``.
 
     Core logic: a thin boolean wrapper around :func:`validate_storyboard` so the
@@ -220,7 +221,7 @@ def storyboard_is_current(story: StoryResult, storyboard: Storyboard | None) -> 
     if not isinstance(storyboard, Storyboard):
         return False
     try:
-        validate_storyboard(story, storyboard)
+        validate_storyboard(story, storyboard, text_format_version)
     except StoryboardError:
         return False
     return True
@@ -295,8 +296,10 @@ def _resolve_pacing_policy(
     return NEW_WORK_PACING_POLICY
 
 
-def _story_text(story: StoryResult) -> str:
-    return "".join(segment.text for segment in story.segments)
+def _story_text(story: StoryResult, text_format_version: int = 1) -> str:
+    from app.story.text_format import canonical_story_text
+
+    return canonical_story_text(story, text_format_version)
 
 
 def _single_line(text: str) -> str:

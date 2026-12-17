@@ -654,7 +654,9 @@ def _verified_text(manifest: JobManifest) -> str | ExclusionRecord:
     for story_segment, record in zip(story_segments, manifest.segments):
         if sha256_text(story_segment.text) != record.text_hash:
             return ExclusionRecord(manifest.job_id, ExclusionReason.TEXT_HASH_MISMATCH, "segment hash mismatch")
-    text = "".join(item.text for item in story_segments)
+    from app.story.text_format import canonical_story_text
+
+    text = canonical_story_text(manifest.story, manifest.text_format_version)
     if not text.strip():
         return ExclusionRecord(manifest.job_id, ExclusionReason.MISSING_TEXT, "story text is empty")
     if manifest.source_text_sha256 is None:

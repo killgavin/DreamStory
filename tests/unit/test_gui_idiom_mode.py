@@ -172,13 +172,13 @@ def test_storyboard_status_text_covers_missing_current_and_stale(tmp_path: Path)
     _job_id, manifest, board = _idiom_job_with_board(runner)
     assert manifest.storyboard is not None
     assert MainWindow._storyboard_status_text(
-        manifest.story, board
+        manifest.story, board, manifest.text_format_version
     ) == f"分鏡：已產生（{len(board.shots)} 場景）"
 
     # Keep one shot but bind the board to a different story snapshot hash,
     # which is exactly the "story was edited" state the GUI must report.
     tampered = replace(board, story_sha256="0" * 64)
-    assert MainWindow._storyboard_status_text(manifest.story, tampered) == "分鏡：故事已修改，需重新產生"
+    assert MainWindow._storyboard_status_text(manifest.story, tampered, manifest.text_format_version) == "分鏡：故事已修改，需重新產生"
 
 
 def test_review_status_text_reports_idiom_status_and_research() -> None:

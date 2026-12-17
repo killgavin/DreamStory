@@ -557,11 +557,11 @@ class MainWindow:
         return cls._RESEARCH_LABELS[status]
 
     @classmethod
-    def _storyboard_status_text(cls, story, storyboard) -> str:
+    def _storyboard_status_text(cls, story, storyboard, text_format_version: int = 1) -> str:
         """Format the storyboard label without needing any Tk widget."""
         if storyboard is None:
             return "分鏡：尚未產生"
-        if story is None or not storyboard_is_current(story, storyboard):
+        if story is None or not storyboard_is_current(story, storyboard, text_format_version):
             return "分鏡：故事已修改，需重新產生"
         return f"分鏡：已產生（{len(storyboard.shots)} 場景）"
 
@@ -610,7 +610,7 @@ class MainWindow:
         storyboard = manifest.storyboard if manifest is not None else None
         current = (
             storyboard
-            if story is not None and storyboard is not None and storyboard_is_current(story, storyboard)
+            if story is not None and storyboard is not None and storyboard_is_current(story, storyboard, manifest.text_format_version)
             else None
         )
         if current is not None:
@@ -623,7 +623,7 @@ class MainWindow:
             and self._storyboard_stale_job_id == manifest.job_id
         )
         self.storyboard_status_var.set(
-            "分鏡：故事已修改，需重新產生" if stale else self._storyboard_status_text(story, storyboard)
+            "分鏡：故事已修改，需重新產生" if stale else self._storyboard_status_text(story, storyboard, manifest.text_format_version if manifest is not None else 1)
         )
         self.review_status_var.set(self._review_status_text(manifest, story_kind=kind))
         idiom_draft = bool(kind is StoryKind.IDIOM and story is not None)

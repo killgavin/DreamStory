@@ -15,6 +15,13 @@ from app.core.cache import canonical_hash, file_sha256, validated_cache_file
 from app.core.manifest import read_manifest, write_manifest
 from app.core.state import transition_job, transition_segment
 from app.imports.text_source import load_text_source, persist_source, segment_text, sha256_text
+from app.story.text_format import (
+    TEXT_FORMAT_VERSION_CURRENT,
+    TEXT_FORMAT_VERSION_LEGACY,
+    canonical_story_text,
+    normalize_story,
+    segment_text_ranges,
+)
 from app.tts.chunking import split_tts_request
 from app.models import (
     IdiomResearch,
@@ -182,7 +189,7 @@ class JobStore:
             story = self.get_job_story(job_id)
             if story is None:
                 raise ValueError("job has no saved TTS text snapshot")
-            text = "".join(item.text for item in story.segments)
+            text = canonical_story_text(story, manifest.text_format_version)
         else:
             text = self.restore_source(manifest)
         digest = sha256_text(text)
@@ -196,14 +203,16 @@ class JobStore:
         manifest = self.load(job_id)
         ranges = []
         if manifest.story is not None:
-            cursor = 0
-            for item in manifest.story.segments:
-                end = cursor + len(item.text)
-                if text[cursor:end] != item.text:
+            # v2 canonical text has blank-line separators between
+            # paragraphs; ranges skip them so offsets stay exact.
+            for item, (start, end) in zip(
+                manifest.story.segments,
+                segment_text_ranges(manifest.story, manifest.text_format_version),
+            ):
+                if text[start:end] != item.text:
                     raise ValueError("story segment mapping does not match the TTS snapshot")
-                ranges.append(TextSegmentRange(item.index, cursor, end, item.text))
-                cursor = end
-            if cursor != len(text):
+                ranges.append(TextSegmentRange(item.index, start, end, item.text))
+            if ranges and ranges[-1].end != len(text):
                 raise ValueError("story segment mapping does not cover the TTS snapshot")
             return tuple(ranges)
         for record in manifest.segments:
@@ -339,21 +348,26 @@ class JobStore:
         manifest = self.load(job_id)
         if manifest.request.processing_mode is ProcessingMode.DIRECT:
             raise ValueError("direct imported text must remain in its immutable source file")
+        # New output always lands in the current text format: one
+        # paragraph per segment, blank-line canonical join (v2).
+        story = normalize_story(story)
         records = tuple(
             SegmentRecord(index=item.index, text_hash=sha256_text(item.text))
             for item in story.segments
         )
-        snapshot_hash = sha256_text("".join(item.text for item in story.segments))
+        canonical = canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)
+        snapshot_hash = sha256_text(canonical)
         updated = replace(
             manifest,
             story=story,
             segments=records,
             source_text_sha256=snapshot_hash,
             storyboard=None,
+            text_format_version=TEXT_FORMAT_VERSION_CURRENT,
             updated_at=utc_now(),
         )
         write_manifest(updated, self.manifest_path(job_id))
-        self.record_story_identity(job_id, story.title, "".join(item.text for item in story.segments))
+        self.record_story_identity(job_id, story.title, canonical)
         return updated
 
     def save_research(self, job_id: str, research: IdiomResearch) -> JobManifest:
@@ -402,7 +416,7 @@ class JobStore:
             raise ValueError("storyboard must use the shared storyboard contract")
         if manifest.story is None:
             raise ValueError("a saved story is required before generating a storyboard")
-        if storyboard.story_sha256 != story_snapshot_sha256(manifest.story):
+        if storyboard.story_sha256 != story_snapshot_sha256(manifest.story, manifest.text_format_version):
             raise ValueError("storyboard does not belong to the current saved story version")
         updated = replace(manifest, storyboard=storyboard, updated_at=utc_now())
         write_manifest(updated, self.manifest_path(job_id))
@@ -432,11 +446,15 @@ class JobStore:
             raise ValueError("only generated prompt stories have editable drafts")
         if manifest.state is JobState.COMPLETED:
             raise ValueError("completed jobs cannot be edited")
+        # An edited draft is new text, so it moves to the current
+        # format; overrides bound to the old snapshot deactivate below.
+        story = normalize_story(story)
         records = tuple(
             SegmentRecord(index=item.index, text_hash=sha256_text(item.text))
             for item in story.segments
         )
-        snapshot_hash = sha256_text("".join(item.text for item in story.segments))
+        canonical = canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)
+        snapshot_hash = sha256_text(canonical)
         overrides = tuple(
             replace(item, active=False) if item.active and item.source_text_sha256 != snapshot_hash else item
             for item in manifest.pronunciation_overrides
@@ -448,6 +466,7 @@ class JobStore:
             source_text_sha256=snapshot_hash,
             pronunciation_overrides=overrides,
             storyboard=None,
+            text_format_version=TEXT_FORMAT_VERSION_CURRENT,
             review_status=None,
             review_reasons=(),
             output_path=None,
@@ -457,7 +476,7 @@ class JobStore:
             updated_at=utc_now(),
         )
         write_manifest(updated, self.manifest_path(job_id))
-        self.record_story_identity(job_id, story.title, "".join(item.text for item in story.segments))
+        self.record_story_identity(job_id, story.title, canonical)
         return updated
 
     def get_job_story(self, job_id: str) -> StoryResult | None:
@@ -774,6 +793,14 @@ class JobStore:
                 pronunciation_overrides=tuple(item for item in confirmed_overrides if item.active),
                 tts_provider=parent.tts_provider,
                 tts_region=parent.tts_region,
+                # Same text, same format: offsets must not move.  A
+                # re-segmented child tiles the exact canonical text, so
+                # it records legacy join even for a v2 parent.
+                text_format_version=(
+                    TEXT_FORMAT_VERSION_LEGACY
+                    if plan.requires_resegmentation and parent.story is not None
+                    else parent.text_format_version
+                ),
             )
             write_manifest(child, self.manifest_path(child_id))
 
@@ -862,7 +889,14 @@ class JobStore:
         revision_number = max(
             (item.revision_number for item in self.list_revisions(root_id)), default=0
         ) + 1
-        text = "".join(item.text for item in story.segments)
+        if story == parent.story:
+            # Unedited re-synthesis keeps the parent format exactly, so
+            # offsets and segment cache keys are unchanged.
+            version = parent.text_format_version
+        else:
+            story = normalize_story(story)
+            version = TEXT_FORMAT_VERSION_CURRENT
+        text = canonical_story_text(story, version)
         digest = sha256_text(text)
         text_unchanged = digest == parent.source_text_sha256
         child_id = str(uuid4())
@@ -893,6 +927,7 @@ class JobStore:
             plan=parent.plan,
             review_status=parent.review_status if text_unchanged else None,
             review_reasons=parent.review_reasons if text_unchanged else (),
+            text_format_version=version,
         )
         write_manifest(child, self.manifest_path(child_id))
         self.record_story_identity(child_id, story.title, text)

@@ -259,7 +259,7 @@ def test_update_draft_clears_storyboard_and_review_then_synthesizes_edited_text(
 
     draft = runner.generate_draft(idiom_request(), research=research)
     board = runner.generate_storyboard(draft.job_id)
-    assert board.story_sha256 == story_snapshot_sha256(runner.jobs.get_job_story(draft.job_id))
+    assert board.story_sha256 == story_snapshot_sha256(runner.jobs.get_job_story(draft.job_id), runner.jobs.load(draft.job_id).text_format_version)
     assert runner.jobs.load(draft.job_id).review_status is ReviewStatus.PASS
 
     edited = "楚國門客比賽畫蛇，先畫完的人替蛇添足，最後失去原本的酒。"
@@ -307,7 +307,7 @@ def test_storyboard_is_rebound_after_an_edit_and_markdown_export_is_utf8(tmp_pat
     new_board = runner.generate_storyboard(draft.job_id)
     assert new_board.storyboard_version == f"v2:{NEW_WORK_PACING_POLICY.version}"
     assert new_board.story_sha256 != old_board.story_sha256
-    assert new_board.story_sha256 == story_snapshot_sha256(runner.jobs.get_job_story(draft.job_id))
+    assert new_board.story_sha256 == story_snapshot_sha256(runner.jobs.get_job_story(draft.job_id), runner.jobs.load(draft.job_id).text_format_version)
     assert runner.get_storyboard(draft.job_id) == new_board
 
 

@@ -38,11 +38,12 @@ from app.models import (
     TopicType,
 )
 from app.story.prompts import load_prompt
+from app.story.text_format import TEXT_FORMAT_VERSION_CURRENT, canonical_story_text
 from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v5"
+GENERATION_FLOW_VERSION = "plan-review-v6"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -467,7 +468,7 @@ def local_text_reasons(
 
 def opening_meta_reasons(story: StoryResult) -> tuple[str, ...]:
     """Return opening meta-disclaimer findings: real defects, not statistics."""
-    opening = "".join(segment.text for segment in story.segments)[:150]
+    opening = canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)[:150]
     for pattern in _OPENING_META_PATTERNS:
         match = re.search(pattern, opening)
         if match:
@@ -492,7 +493,7 @@ def text_statistics_reasons(story: StoryResult, *, refrain: str = "") -> tuple[s
     check so intentional repetition is not counted, while the rest of the same
     sentence still is.
     """
-    sentences = _split_sentences("".join(segment.text for segment in story.segments))
+    sentences = _split_sentences(canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT))
     refrain_key = _normalize_sentence(refrain)
     reasons: list[str] = []
     counts = Counter(
@@ -508,7 +509,11 @@ def text_statistics_reasons(story: StoryResult, *, refrain: str = "") -> tuple[s
     # (4.59/100) with 30 reduplicated-adjective+的. Normal narration sits
     # well under 3/100, so >3.0/100 or a sentence with >=3 的 is a diagnostic.
     # Refrain text is excluded from both the count and the length it occupies.
-    narrative_text = _without_refrain("".join(segment.text for segment in story.segments), refrain)
+    # The base text is the canonical (text-format v2) join so paragraph
+    # separators are handled consistently with every other consumer.
+    narrative_text = _without_refrain(
+        canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT), refrain
+    )
     de_count = narrative_text.count("的")
     if len(narrative_text) >= 300 and de_count / len(narrative_text) * 100 > 3.0:
         reasons.append(

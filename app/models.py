@@ -1218,6 +1218,10 @@ class JobManifest:
     background_music_version: str | None = None
     background_music_volume_db: float | None = None
     background_music_cue: MusicCue | None = None
+    # 1 = legacy no-separator segment join (default for old manifests);
+    # 2 = one paragraph per segment, blank-line join.  See
+    # app/story/text_format.py for the contract.
+    text_format_version: int = 1
 
     def __post_init__(self) -> None:
         try:
@@ -1284,8 +1288,9 @@ class JobManifest:
             if not isinstance(self.storyboard, Storyboard):
                 raise ContractError("manifest storyboard must use the storyboard contract")
             if self.story is not None:
+                separator = "\n\n" if self.text_format_version == 2 else ""
                 story_hash = hashlib.sha256(
-                    "".join(item.text for item in self.story.segments).encode("utf-8")
+                    separator.join(item.text for item in self.story.segments).encode("utf-8")
                 ).hexdigest()
                 if self.storyboard.story_sha256 != story_hash:
                     raise ContractError("storyboard does not match the saved story version")
@@ -1305,6 +1310,8 @@ class JobManifest:
             if not -24.0 <= float(volume_db) <= -6.0:
                 raise ContractError("background_music_volume_db must be between -24 and -6 dB")
             object.__setattr__(self, "background_music_volume_db", float(volume_db))
+        if isinstance(self.text_format_version, bool) or self.text_format_version not in (1, 2):
+            raise ContractError("unsupported text_format_version")
         if isinstance(self.background_music_cue, Mapping):
             object.__setattr__(self, "background_music_cue", MusicCue.from_dict(self.background_music_cue))
         if self.background_music_cue is not None and not isinstance(self.background_music_cue, MusicCue):
@@ -1343,6 +1350,7 @@ class JobManifest:
             "background_music_version": self.background_music_version,
             "background_music_volume_db": self.background_music_volume_db,
             "background_music_cue": to_primitive(self.background_music_cue),
+            "text_format_version": self.text_format_version,
         }
 
     @classmethod
@@ -1395,6 +1403,7 @@ class JobManifest:
                 MusicCue.from_dict(value["background_music_cue"])
                 if isinstance(value.get("background_music_cue"), Mapping) else None
             ),
+            text_format_version=value.get("text_format_version", 1),
         )
 
 

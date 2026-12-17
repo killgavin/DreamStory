@@ -172,9 +172,9 @@ def test_idiom_job_runs_from_research_to_audio_with_a_matching_storyboard(tmp_pa
     assert final.output_path is not None and Path(final.output_path).is_file()
 
     board = runner.generate_storyboard(outcome.job_id)
-    assert board.story_sha256 == story_snapshot_sha256(final.story)
+    assert board.story_sha256 == story_snapshot_sha256(final.story, final.text_format_version)
     assert board.storyboard_version == "v2:pacing-v2"
-    assert storyboard_is_current(final.story, board)
+    assert storyboard_is_current(final.story, board, final.text_format_version)
     assert runner.get_storyboard(outcome.job_id) == board
 
     if AUDIO_TOOLS_AVAILABLE:

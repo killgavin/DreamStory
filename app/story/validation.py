@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from app.story.text_format import TEXT_FORMAT_VERSION_CURRENT, canonical_story_text, normalize_story
 from app.models import (
     ContractError,
     IdiomResearch,
@@ -44,7 +45,12 @@ class StoryReview:
     manual_review_required: bool = True
 
 
-_SIMPLIFIED_ONLY = frozenset("这为与时国门发后会对说里开过还进没么从让种经应现东风云书长听见爱亲边发远" )
+# Simplified-only characters (never correct in Taiwan Traditional text).
+# Curated common set; every entry differs from its Traditional form, so
+# ordinary Traditional prose must not trip this check.
+_SIMPLIFIED_ONLY = frozenset(
+    "头脸颊发桥树叶鸟鱼马猪鸡鸭鹅龙龟虫蚂蚁车飞机师书铅纸张妈爷欢乐难过气惊讶时间现东边长远热说话听见觉认为愿应该这谁么个们与国门开关闭问题学习练阅读写画运动场图馆医园乡阴闪电阳云岛屿颜红蓝绿数钱币价饭条饺汤圆苹柠萝裤袜围厅卧厨卫楼铺柜屉镜灯脑视调钥伞礼筝积语诗梦诚实聪坚险护帮顾药节圣诞声闹痒记选择决备结继续变减虽经将总别较对错旧轻净洁丽爱无简单复杂湿软浅满饱饿兴伤愤惧讨厌羡谢谅请没邻职业农员艺环污约码针帐宝线骑鲸鲨乌贼虾贝壳猫鹰绵驴樱盐酱盘风钢胶号篮网戏绳课历术体试绩毕来进从让种亲"
+)
 _NON_TW_TERMS = (
     "視頻",
     "質量",
@@ -191,7 +197,7 @@ class StoryValidator:
             story_value = dict(value)
             story_value.pop("characters")
             story_value["metadata"] = {"characters": characters}
-            story = StoryResult.from_dict(story_value)
+            story = normalize_story(StoryResult.from_dict(story_value))
             story.validate_generated_phases()
         except (json.JSONDecodeError, KeyError, TypeError, ValueError, ContractError) as exc:
             raise StoryValidationError("INVALID_LLM_OUTPUT: 故事格式或階段不符合規格") from exc
@@ -203,9 +209,9 @@ class StoryValidator:
         reasons: list[str] = []
         if story.language != "zh-TW":
             reasons.append("language must be zh-TW")
-        if any(char in _SIMPLIFIED_ONLY for char in story.title + "".join(s.text for s in story.segments)):
+        if any(char in _SIMPLIFIED_ONLY for char in story.title + canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)):
             reasons.append("simplified Chinese characters detected")
-        whole_text = story.title + "".join(segment.text for segment in story.segments)
+        whole_text = story.title + canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)
         characters = story.metadata.get("characters")
         if characters is not None and (
             not isinstance(characters, (list, tuple))
@@ -473,7 +479,7 @@ class IdiomStoryValidator:
             story_value = dict(value)
             story_value.pop("characters")
             story_value["metadata"] = {"characters": characters}
-            story = StoryResult.from_dict(story_value)
+            story = normalize_story(StoryResult.from_dict(story_value))
         except (json.JSONDecodeError, KeyError, TypeError, ValueError, ContractError) as exc:
             raise StoryValidationError("INVALID_LLM_OUTPUT: 成語故事格式不符合規格") from exc
         self.validate(story)
@@ -484,7 +490,7 @@ class IdiomStoryValidator:
         reasons: list[str] = []
         if story.language != "zh-TW":
             reasons.append("language must be zh-TW")
-        whole_text = story.title + "".join(segment.text for segment in story.segments)
+        whole_text = story.title + canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)
         if any(char in _SIMPLIFIED_ONLY for char in whole_text):
             reasons.append("simplified Chinese characters detected")
         for phrase in _NON_TW_TERMS:
@@ -563,7 +569,7 @@ class IdiomStoryValidator:
     def _research_reasons(story: StoryResult, research: IdiomResearch) -> list[str]:
         """Detect story text that contradicts or silently replaces researched facts."""
         reasons: list[str] = []
-        whole_text = "".join(segment.text for segment in story.segments)
+        whole_text = canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)
         if research.idiom not in whole_text and research.idiom not in story.title:
             reasons.append("故事未提及成語「" + research.idiom + "」，可能改寫了原典。")
         if research.verification_status is not ResearchVerificationStatus.UNVERIFIED:

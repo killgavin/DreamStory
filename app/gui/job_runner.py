@@ -24,7 +24,6 @@ from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
 from app.core.request_router import RequestRouter
 from app.core.state import transition_job
 from app.tts.calibration import AUDIO_METADATA_FILENAME, LONG_SILENCE_THRESHOLD_SEC
-from app.imports.text_source import segment_text
 from app.llm.adapter import LLMGenerationService, OpenAICompatibleAdapter, RemoteAuthorization
 from app.llm.fake import FakeLLMAdapter
 from app.security.llm_credentials import LLMCredentialResolver
@@ -87,6 +86,11 @@ from app.story.planning import (
     substantive_text_reasons,
 )
 from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
+from app.story.text_format import (
+    TEXT_FORMAT_VERSION_CURRENT,
+    canonical_story_text,
+    story_from_editor_text,
+)
 from app.tts.duration import LEGACY_PACING_POLICY_VERSION, pacing_policy_for_prompt_version
 from app.tts.providers import AzureTTSAdapter, MOCK_SAMPLE_RATE, MockTTSAdapter
 from app.tts.chunking import merge_wav_files, split_tts_request
@@ -232,7 +236,7 @@ class JobRunner:
         story = self.jobs.get_job_story(job_id)
         if story is None:
             return ""
-        return "".join(segment.text for segment in story.segments)
+        return canonical_story_text(story, self.jobs.load(job_id).text_format_version)
 
     def prepare_pronunciation_review(self, request: JobRequest) -> JobManifest:
         """Persist imported text once so review and later synthesis share one job."""
@@ -581,8 +585,9 @@ class JobRunner:
             rate=manifest.request.rate,
             prompt_version=manifest.request.prompt_version,
             story_kind=manifest.request.story_kind.value,
+            text_format_version=manifest.text_format_version,
         )
-        validate_storyboard(story, board)
+        validate_storyboard(story, board, manifest.text_format_version)
         self.jobs.save_storyboard(job_id, board)
         return board
 
@@ -594,7 +599,7 @@ class JobRunner:
         story = self.jobs.get_job_story(job_id)
         if story is None or manifest.storyboard is None:
             return None
-        return manifest.storyboard if storyboard_is_current(story, manifest.storyboard) else None
+        return manifest.storyboard if storyboard_is_current(story, manifest.storyboard, manifest.text_format_version) else None
 
     def export_storyboard_markdown(self, job_id: str, target: str | Path) -> Path:
         """Write the current storyboard as deterministic Markdown for review/export."""
@@ -616,15 +621,11 @@ class JobRunner:
             raise ValueError("draft text cannot be empty")
         if manifest.story is None:
             raise ValueError("job does not have a generated draft")
-        if editable_text == "".join(segment.text for segment in manifest.story.segments):
+        if editable_text == canonical_story_text(manifest.story, manifest.text_format_version):
             return manifest.story
-        chunks = segment_text(editable_text, self.jobs.segment_chars)
-        updated_story = StoryResult(
-            title=manifest.story.title,
-            language=manifest.story.language,
-            segments=tuple(StorySegment(index=chunk.index, text=chunk.text) for chunk in chunks),
-            metadata=manifest.story.metadata,
-        )
+        # Edited text is new text: paragraphs the user typed become
+        # segments under the current (v2) format contract.
+        updated_story = story_from_editor_text(manifest.story, editable_text)
         if manifest.request.story_kind is StoryKind.IDIOM:
             # Edited drafts lose the generated phase split; only structural,
             # language and narration-purity checks may gate saving here.
@@ -678,13 +679,17 @@ class JobRunner:
                 voice_id=voice_id if voice_id is not None else manifest.request.voice_id,
                 rate=rate if rate is not None else manifest.request.rate,
             )
-            digest = hashlib.sha256(editable_text.encode("utf-8")).hexdigest()
+            canonical = canonical_story_text(
+                story,
+                manifest.text_format_version if story == manifest.story else TEXT_FORMAT_VERSION_CURRENT,
+            )
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             overrides: list[PronunciationOverride] = []
             dropped = 0
             for item in manifest.pronunciation_overrides:
                 if not item.active:
                     overrides.append(item)
-                elif editable_text[item.start:item.end] == item.matched_text:
+                elif canonical[item.start:item.end] == item.matched_text:
                     overrides.append(replace(item, source_text_sha256=digest))
                 else:
                     overrides.append(replace(item, active=False))
@@ -1359,7 +1364,7 @@ class JobRunner:
             bgm_enabled = self.settings.audio.background_music_enabled
             bgm_volume_db = self.settings.audio.background_music_volume_db
             if manifest.story is not None:
-                bgm_story_text = "".join(segment.text for segment in manifest.story.segments)
+                bgm_story_text = canonical_story_text(manifest.story, manifest.text_format_version)
             else:
                 # Imported/pasted text has no plan or phased story; keyword
                 # fallback reads the TTS segment texts instead.
