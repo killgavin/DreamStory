@@ -12,10 +12,11 @@ PROMPT_VERSION = NEW_WORK_PROMPT_VERSION
 #: distinct cache identity so they never reuse a pre-B3 draft.
 IDIOM_BEDTIME_PROMPT_VERSION = "idiom-bedtime-v2"
 #: Polish prompt identity for the story cache key.  Polish runs per
-#: imported chunk (which may hold several paragraphs), so v2 requires
+#: imported chunk (which may hold several paragraphs); v2 requires
 #: preserving paragraph boundaries instead of collapsing to one
-#: paragraph; bumping this keeps pre-v2 polished drafts out of cache.
-POLISH_PROMPT_VERSION = "polish-v2"
+#: paragraph, and v3 adds the listening-narrative / minimal-edit rules.
+#: Bumping this keeps older polished drafts out of cache.
+POLISH_PROMPT_VERSION = "polish-v3"
 #: Base story-cache processor identity, shared by every processing mode.
 #: Prompt/policy changes append a mode-scoped suffix (below) instead of
 #: bumping this base, so unrelated modes keep hitting their cached drafts.

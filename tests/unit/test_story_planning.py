@@ -41,8 +41,12 @@ from app.models import (
 )
 from app.story.planning import (
     GENERATION_FLOW_VERSION,
+    LocalCheckLevel,
     StoryPlanError,
+    local_text_checks,
     local_text_reasons,
+    structure_review_user_prompt,
+    substantive_text_reasons,
     max_remote_llm_calls,
     parse_story_plan,
     parse_structure_review,
@@ -413,30 +417,280 @@ def test_idiom_bedtime_skips_research_and_can_pass(tmp_path: Path) -> None:
     assert len(fake.structure_review_calls) == 1
 
 
-def test_local_text_checks_flag_de_density_but_not_normal_text() -> None:
-    """B2: 「的」 density stays a diagnostic, worded as advice, never a verdict."""
+def test_de_density_is_metric_only_never_a_rejection() -> None:
+    """「的」 counts are recorded statistics, never ERROR/HINT or revision."""
     filler = "溫暖的燈光照著小小的房間，慢慢的風吹著輕輕的窗簾，孩子的眼睛亮亮的。" * 12
     story = StoryResult(
         title="測試", language="zh-TW",
         segments=(StorySegment(0, filler, StoryPhase.OPENING),),
         metadata={"characters": []},
     )
-    reasons = text_statistics_reasons(story)
-    assert any("密度偏高" in reason for reason in reasons)
-    assert any("單句「的」偏多" in reason for reason in reasons)
-    # The diagnostic must not read as an instruction to revise or reject.
-    for reason in reasons:
-        if "密度偏高" in reason or "單句「的」偏多" in reason or "單句偏長" in reason:
-            assert "僅供參考" in reason
-    # It is still reachable through the combined helper for human review.
-    assert any("密度偏高" in reason for reason in local_text_reasons(story))
+    findings = local_text_checks(story, check_opening_meta=True)
+    de = [f for f in findings if f.kind == "de_density"]
+    assert len(de) == 1 and de[0].level is LocalCheckLevel.METRIC
+    assert "每百字" in de[0].message and "單句最多" in de[0].message
+    assert "不退件" in de[0].message
+    # Dense 的 alone produces no ERROR and no substantive revision reason.
+    assert not any(f.level is LocalCheckLevel.ERROR for f in findings)
+    assert substantive_text_reasons(story, check_opening_meta=True) == ()
+    assert any("統計記錄" in reason for reason in text_statistics_reasons(story))
 
     normal = StoryResult(
         title="測試", language="zh-TW",
         segments=(StorySegment(0, "小安走進中庭，看見長椅下有一個布包。她撿起來，走到管理室交給阿姨。" * 6, StoryPhase.OPENING),),
         metadata={"characters": []},
     )
-    assert not any("的" in reason for reason in local_text_reasons(normal))
+    # Metric is always recorded, even for normal text.
+    assert any(f.kind == "de_density" for f in local_text_checks(normal))
+    assert substantive_text_reasons(normal, check_opening_meta=True) == ()
+
+
+def test_local_check_hints_merge_by_kind_and_cap_examples() -> None:
+    """Digits/times/units, exclamations and punctuation stacks are HINTs."""
+    text = (
+        "晚上20:30，他走了300m，約10min後到家，背包重2kg！"
+        "風停了……月亮出來了——他看著遠方的燈、近處的樹、河邊的石頭、"
+        "橋下的水、山上的雲，慢慢走回家。"
+    )
+    story = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, text, StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    findings = local_text_checks(story)
+    hints = {f.kind: f for f in findings if f.level is LocalCheckLevel.HINT}
+    assert set(hints) == {"unspoken_form", "exclamation", "punctuation_stack"}
+    assert "20:30" in hints["unspoken_form"].message
+    assert "300m" in hints["unspoken_form"].message
+    assert "10min" in hints["unspoken_form"].message
+    # Examples are capped at three: the fourth suspect (2kg) is excluded.
+    assert "2kg" not in hints["unspoken_form"].message
+    assert "代表位置" in hints["unspoken_form"].message
+    assert "共 4 處" not in hints["unspoken_form"].message
+    assert "不得依出現數量退件" in hints["unspoken_form"].message
+    assert "正常對話中的驚嘆號允許保留" in hints["exclamation"].message
+    # Standard …… / —— are legitimate Chinese punctuation, not stacking.
+    standard = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, "風停了……月亮出來了——他慢慢走回家。", StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    assert not any(f.kind == "punctuation_stack" for f in local_text_checks(standard))
+    excess = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, "風停了………月亮出來了———他慢慢走回家。", StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    assert any(f.kind == "punctuation_stack" for f in local_text_checks(excess))
+    # Non-bedtime (idiom standard) hints never invoke bedtime atmosphere.
+    idiom_hints = [f.message for f in local_text_checks(story, bedtime=False)
+                   if f.kind == "exclamation"]
+    assert idiom_hints and "睡前氛圍" not in idiom_hints[0]
+    assert "正常對話" in idiom_hints[0]
+    assert not any(f.level is LocalCheckLevel.ERROR for f in findings)
+    # Clean spoken-form text produces no hints.
+    clean = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, "晚上八點半，他走了三百公尺，慢慢走回家。", StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    assert not any(f.level is LocalCheckLevel.HINT for f in local_text_checks(clean))
+
+
+def test_segment_newline_is_error_and_hints_enter_review_prompt() -> None:
+    """Data-contract breaks are ERROR; HINTs reach the reviewer, METRICs do not."""
+    bad = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, "第一段。\n\n第二段在晚上20:30開始。", StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    findings = local_text_checks(bad)
+    assert any(
+        f.level is LocalCheckLevel.ERROR and f.kind == "segment_newline" for f in findings
+    )
+    assert any("段落格式缺陷" in r for r in substantive_text_reasons(bad))
+    newline_msg = next(f.message for f in findings if f.kind == "segment_newline")
+    assert "同一自然段" in newline_msg and "移除多餘換行" in newline_msg
+    assert "多個自然段" in newline_msg and "拆成多個 segment" in newline_msg
+
+    plan = parse_story_plan(
+        bedtime_plan_payload(), story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    prompt = structure_review_user_prompt(
+        bad, plan=plan, story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    assert "本機查核提示（HINT" in prompt and "20:30" in prompt
+    assert "不得僅因提示存在或出現數量就退件" in prompt
+    assert "統計記錄" not in prompt  # METRIC numbers never bias the reviewer.
+    clean = StoryResult(
+        title="測試", language="zh-TW",
+        segments=(StorySegment(0, "晚上八點半，他慢慢走回家。", StoryPhase.OPENING),),
+        metadata={"characters": []},
+    )
+    clean_prompt = structure_review_user_prompt(
+        clean, plan=plan, story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    assert "本機查核提示" not in clean_prompt
+
+
+def _level_story(opening: str, marker: str = "") -> StoryResult:
+    return StoryResult(
+        title=f"溪邊的夜{marker}",
+        language="zh-TW",
+        segments=(
+            StorySegment(0, opening, StoryPhase.OPENING, 20),
+            StorySegment(1, f"{marker}小鹿沿著溪水慢慢走，聽見石頭輕輕碰著水面。", StoryPhase.EXPLORATION, 45),
+            StorySegment(2, f"{marker}雲慢慢收起顏色，風也變得安靜。", StoryPhase.WINDING_DOWN, 25),
+            StorySegment(3, f"{marker}燈光落在窗邊，大家安靜休息。", StoryPhase.ENDING, 10),
+        ),
+        metadata={"characters": ["小鹿"]},
+    )
+
+
+def test_hint_only_with_llm_pass_never_revises(tmp_path: Path) -> None:
+    """HINTs reach the reviewer for judgement; alone they start no revision."""
+    story = _level_story("晚上20:30，小鹿在溪邊停下腳步，輕聲說：「到了！」")
+    findings = local_text_checks(story, check_opening_meta=True)
+    assert any(f.level is LocalCheckLevel.HINT for f in findings)
+    assert not any(f.level is LocalCheckLevel.ERROR for f in findings)
+
+    fake = FakeLLMAdapter(response=story)  # structure review answers PASS
+    runner = make_runner(tmp_path, fake)
+    outcome = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
+    )
+    manifest = runner.jobs.load(outcome.job_id)
+    assert manifest.review_status is ReviewStatus.PASS
+    assert manifest.review_reasons == ()
+    assert len(fake.calls) == 1  # No revision round was started.
+    assert len(fake.structure_review_calls) == 1
+    # The HINT was handed to the reviewer, who judged it harmless.
+    assert "本機查核提示（HINT" in fake.structure_review_calls[0]
+    assert "20:30" in fake.structure_review_calls[0]
+
+
+def test_metric_only_with_llm_pass_never_revises(tmp_path: Path) -> None:
+    """METRIC statistics neither reach the reviewer nor start a revision."""
+    filler = "溫暖的燈光照著小小的房間，慢慢的風吹著輕輕的窗簾，孩子的眼睛亮亮的。" * 12
+    story = _level_story(filler)
+    findings = local_text_checks(story, check_opening_meta=True)
+    assert any(f.level is LocalCheckLevel.METRIC for f in findings)
+    assert not any(f.level is LocalCheckLevel.HINT for f in findings)
+    assert not any(f.level is LocalCheckLevel.ERROR for f in findings)
+
+    fake = FakeLLMAdapter(response=story)  # structure review answers PASS
+    runner = make_runner(tmp_path, fake)
+    outcome = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
+    )
+    manifest = runner.jobs.load(outcome.job_id)
+    assert manifest.review_status is ReviewStatus.PASS
+    assert manifest.review_reasons == ()
+    assert len(fake.calls) == 1
+    assert "本機查核提示" not in fake.structure_review_calls[0]
+    assert "統計記錄" not in fake.structure_review_calls[0]
+
+
+def test_segment_newline_error_revises_despite_llm_pass_and_closes_when_fixed(
+    tmp_path: Path,
+) -> None:
+    """An ERROR overrides an LLM PASS; once fixed, the loop closes as PASS."""
+    broken = _level_story("小鹿在溪邊停下腳步。\n\n月光落在水面上。")
+    fixed = _level_story("小鹿在溪邊停下腳步，月光落在水面上。", marker="修")
+    assert any(
+        f.level is LocalCheckLevel.ERROR and f.kind == "segment_newline"
+        for f in local_text_checks(broken, check_opening_meta=True)
+    )
+    assert not any(
+        f.level is LocalCheckLevel.ERROR
+        for f in local_text_checks(fixed, check_opening_meta=True)
+    )
+
+    fake = SequencedDraftFake((broken, fixed), {"status": "PASS", "reasons": []})
+    runner = make_runner(tmp_path, fake)
+    outcome = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
+    )
+    manifest = runner.jobs.load(outcome.job_id)
+    assert len(fake.calls) == 2  # ERROR forced one revision despite LLM PASS.
+    assert any("段落格式缺陷" in note for note in fake.calls[1][0].revision_notes)
+    assert manifest.review_status is ReviewStatus.PASS
+    assert manifest.review_reasons == ()
+    assert manifest.story is not None
+    assert all("\n" not in segment.text for segment in manifest.story.segments)
+
+
+def test_persistent_segment_newline_error_stops_at_two_rounds_never_pass(
+    tmp_path: Path,
+) -> None:
+    """A stubborn ERROR exhausts the bounded loop and is never judged PASS."""
+    drafts = tuple(
+        _level_story(f"小鹿在溪邊停下腳步。\n\n月光落在水面上。", marker=marker)
+        for marker in ("甲", "乙", "丙")
+    )
+    fake = SequencedDraftFake(drafts, {"status": "PASS", "reasons": []})
+    runner = make_runner(tmp_path, fake)
+    outcome = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
+    )
+    manifest = runner.jobs.load(outcome.job_id)
+    assert len(fake.calls) == 3  # Initial draft + exactly two revision rounds.
+    assert len(fake.structure_review_calls) == 3
+    assert manifest.review_status is ReviewStatus.NEEDS_REVISION
+    assert any("段落格式缺陷" in reason for reason in manifest.review_reasons)
+    assert any("已達自動修正上限" in reason for reason in manifest.review_reasons)
+    assert manifest.story is not None  # Draft is kept for manual judgement.
+
+
+def test_idiom_standard_review_prompt_assembly() -> None:
+    """Idiom-standard review carries research evidence and non-bedtime HINTs."""
+    plan = parse_story_plan(
+        bedtime_plan_payload(
+            bridge_note="從農夫守樹走到不知變通的寓意。",
+            modern_usage_example="寫作業時提醒自己不能守株待兔。",
+        ),
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.STANDARD,
+        research=verified_research(),
+    )
+    story = StoryResult(
+        title="守株待兔",
+        language="zh-TW",
+        segments=(
+            StorySegment(0, "農夫在晚上20:30守著樹旁，大喊一聲！", StoryPhase.OPENING),
+        ),
+        metadata={"characters": ["農夫"]},
+    )
+    prompt = structure_review_user_prompt(
+        story,
+        plan=plan,
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.STANDARD,
+        research=verified_research(),
+    )
+    assert "【模式】idiom-standard" in prompt
+    # Research evidence is present and marked as unchangeable fact.
+    assert "【研究資料（不可改動的史實優先）】" in prompt
+    assert "守株待兔" in prompt and "農夫看見兔子撞樹而死" in prompt
+    assert "不可改動的重要史實" in prompt
+    # HINTs are included, but the exclamation concern is not bedtime-framed.
+    assert "本機查核提示（HINT" in prompt and "20:30" in prompt
+    assert "睡前氛圍" not in prompt
+    assert "正常對話中的驚嘆號允許保留" in prompt
+    # METRIC statistics never bias the reviewer; JSON contract unchanged.
+    assert "統計記錄" not in prompt
+    assert '{"status":"PASS|NEEDS_REVISION","reasons":["..."]}' in prompt
+
+
+def test_review_prompt_bans_de_count_rejection_and_checks_overmodification() -> None:
+    review = load_prompt("story_structure_review_v1.txt")
+    assert "不得以「的」字出現次數、全篇密度或單句數量作為退件依據" in review
+    assert "修飾語與贅詞（語意判斷）" in review
+    assert "缺乏實質敘事價值的疊字、形容詞堆疊" in review
+    assert "本機查核提示（HINT）" in review
 
 
 def test_refrain_is_excluded_from_density_numerator_and_denominator() -> None:
@@ -448,22 +702,22 @@ def test_refrain_is_excluded_from_density_numerator_and_denominator() -> None:
         segments=(StorySegment(0, (refrain * 60).strip(), StoryPhase.OPENING),),
         metadata={"characters": []},
     )
-    assert not any("密度" in reason for reason in text_statistics_reasons(pure, refrain=refrain))
+    assert not any("每百字" in reason and "0.0" not in reason for reason in text_statistics_reasons(pure, refrain=refrain))
     # Mixed text: refrain is excluded, the remaining narration is what counts.
-    mixed_narration = "小鹿走過溪邊的石頭，抬頭看見星星。"  # 0 的
+    mixed_narration = "小鹿走過溪邊石頭，抬頭看見星星。"  # 0 的
     mixed = StoryResult(
         title="測試", language="zh-TW",
         segments=(StorySegment(0, mixed_narration + refrain * 40, StoryPhase.OPENING),),
         metadata={"characters": []},
     )
-    assert not any("密度" in reason for reason in text_statistics_reasons(mixed, refrain=refrain))
+    assert any("每百字 0.0" in reason for reason in text_statistics_reasons(mixed, refrain=refrain))
     # Genuinely dense non-refrain narration is still reported.
     dense = StoryResult(
         title="測試", language="zh-TW",
         segments=(StorySegment(0, "溫暖的燈光照著小小的房間。" * 30 + refrain * 20, StoryPhase.OPENING),),
         metadata={"characters": []},
     )
-    assert any("密度偏高" in reason for reason in text_statistics_reasons(dense, refrain=refrain))
+    assert any("每百字" in reason and "不退件" in reason for reason in text_statistics_reasons(dense, refrain=refrain))
 
 
 def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
@@ -500,7 +754,7 @@ def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
 
 
 def test_bedtime_opening_premise_prompts_have_no_meta_disclaimer() -> None:
-    assert GENERATION_FLOW_VERSION == "plan-review-v6"
+    assert GENERATION_FLOW_VERSION == "plan-review-v8"
     for name in (
         "story_plan_v1.txt",
         "story_writing_v1.txt",
@@ -1178,14 +1432,17 @@ def test_flow_version_v5_changes_new_keys_but_keeps_legacy_contracts(tmp_path: P
     """B3-AC4: new generation identity differs; legacy shapes are untouched."""
     from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 
-    assert GENERATION_FLOW_VERSION == "plan-review-v6"
+    assert GENERATION_FLOW_VERSION == "plan-review-v8"
     assert IDIOM_BEDTIME_PROMPT_VERSION == "idiom-bedtime-v2"
 
     request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
+    v8 = CrossJobCache.story_key(request, generation_flow_version="plan-review-v8", plan_digest="a" * 64)
+    v7 = CrossJobCache.story_key(request, generation_flow_version="plan-review-v7", plan_digest="a" * 64)
+    v6 = CrossJobCache.story_key(request, generation_flow_version="plan-review-v6", plan_digest="a" * 64)
     v5 = CrossJobCache.story_key(request, generation_flow_version="plan-review-v5", plan_digest="a" * 64)
     v4 = CrossJobCache.story_key(request, generation_flow_version="plan-review-v4", plan_digest="a" * 64)
     legacy = CrossJobCache.story_key(request)
-    assert v5 != v4 != legacy
+    assert len({v8, v7, v6, v5, v4, legacy}) == 6
     # No flow/plan identity still reproduces the pre-planning key byte-for-byte.
     assert CrossJobCache.story_key(request, generation_flow_version=None, plan_digest=None) == legacy
 
@@ -1293,3 +1550,438 @@ def test_review_contract_and_call_budget_are_unchanged() -> None:
     review = load_prompt("story_structure_review_v1.txt")
     assert '{"status":"PASS|NEEDS_REVISION","reasons":["..."]}' in review
     assert "SUGGESTION" not in review
+
+
+def test_listening_narrative_guidance_covers_current_writing_paths() -> None:
+    """Podcast-derived writing-for-the-ear rules reach every current mode."""
+    plan = parse_story_plan(
+        bedtime_plan_payload(),
+        story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    idiom_plan = parse_story_plan(
+        bedtime_plan_payload(),
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    standard_plan = parse_story_plan(
+        bedtime_plan_payload(
+            bedtime_template=None,
+            bedtime_adaptation="",
+            small_problem="",
+            peak_position=None,
+            resolution_position=None,
+            refrain="",
+            landing_image="",
+            sensory_dimming="",
+            bridge_note="寓意橋接。",
+            modern_usage_example="現代例子。",
+        ),
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.STANDARD,
+        research=verified_research(),
+    )
+    prompts = (
+        # Assembled current paths (base prompt + shared writing guidance).
+        story_generation_prompt(StoryRequest("星星旅行", plan=plan)),
+        idiom_story_generation_prompt(
+            StoryRequest(
+                "守株待兔",
+                story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.BEDTIME,
+                plan=idiom_plan,
+            )
+        ),
+        idiom_story_generation_prompt(
+            StoryRequest(
+                "守株待兔",
+                story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.STANDARD,
+                plan=standard_plan,
+                research=verified_research(),
+            )
+        ),
+        # Base prompts also stand alone when no plan is attached.
+        load_prompt("story_v3.txt"),
+        load_prompt("idiom_bedtime_story_v1.txt"),
+        load_prompt("idiom_story_v2.txt"),
+        load_prompt("story_writing_v1.txt"),
+    )
+    for prompt in prompts:
+        assert "聽覺敘事" in prompt
+        assert "晚上八點半" in prompt and "三百公尺" in prompt
+        assert "承前省略" in prompt
+        assert "自然換氣" in prompt
+        assert "碎片句" in prompt
+        assert "主持人口吻" in prompt
+        assert "向聽眾提問" in prompt
+        assert "懸念" in prompt
+        assert "語意" in prompt and "自然朗讀" in prompt and "形式最佳化" in prompt
+        # P2: natural spoken patterns and natural plot unknowns stay allowed.
+        assert "不過度口語化" in prompt and "自然、清楚的口語句型" in prompt
+        assert "不刻意製造" in prompt and "自然未知" in prompt
+    writing = load_prompt("story_writing_v1.txt")
+    assert "不全面禁止短句" in writing
+    assert "最小局部修改" in writing
+    # P1: shared guidance branches priority by mode; bedtime energy-down
+    # must not leak into the standard (non-bedtime) branch.
+    assert "睡前模式（原創睡前、成語睡前）" in writing
+    assert "睡前氛圍與能量往下＞自然朗讀" in writing
+    assert "非睡前模式（成語一般）" in writing
+    assert "史實與語意連貫＞成語寓意與兒童理解＞自然朗讀" in writing
+    assert "不套用睡前氛圍、能量往下或降落節奏" in writing
+    # Bedtime base prompts keep the bedtime priority...
+    for bedtime in ("story_v3.txt", "idiom_bedtime_story_v1.txt"):
+        assert "語意連貫＞睡前氛圍與能量往下＞自然朗讀" in load_prompt(bedtime)
+    # ...while the standard idiom base prompt must not apply it.
+    standard = load_prompt("idiom_story_v2.txt")
+    assert "不是睡前故事，不套用睡前氛圍、能量往下或降落節奏" in standard
+    assert "史實與語意連貫＞成語寓意與兒童理解＞自然朗讀" in standard
+    assert "＞睡前氛圍與能量往下＞" not in standard
+    # Legacy prompt files keep their historical pacing/cache contract.
+    for legacy in ("story_v1.txt", "story_v2.txt", "idiom_story_v1.txt"):
+        assert "聽覺敘事" not in load_prompt(legacy)
+
+
+def test_listening_review_is_secondary_capped_and_separates_tts_risk() -> None:
+    review = load_prompt("story_structure_review_v1.txt")
+    assert "聽感快篩（次要檢查）" in review
+    assert "最多列 3 點" in review
+    # Cap discipline: severity order, merge same-kind, no preference padding.
+    assert "依嚴重程度由高到低排序" in review
+    assert "同類或同一根因的問題合併為一點" in review
+    assert "不得為了湊滿上限附加偏好型或輕微問題" in review
+    # Digits/abbreviations reject only on predictable misreading/difficulty.
+    assert "未轉寫成念法" in review
+    assert "可預期會造成明顯誤讀或理解困難" in review
+    assert "未轉寫本身不是退件理由" in review
+    assert "聽覺歧義" in review and "拗口連讀" in review
+    assert "首次出現" in review and "專名" in review
+    # Polyphones reject only if correct human pronunciation still misleads;
+    # pure TTS misreading never rejects.
+    assert "高風險多音字" in review
+    assert "人以正確發音朗讀" in review and "仍很可能誤解" in review
+    assert "純 TTS 誤讀" in review
+    assert "不單獨觸發 NEEDS_REVISION" in review
+    assert "TTS 發音風險" in review
+    assert "不得只因此退件或要求改寫故事" in review
+    assert "最小局部替換" in review
+    # Necessary particles for natural reading are allowed; only needless
+    # 「的」 growth is barred.
+    assert "無必要地增加「的」" in review
+    assert "必要助詞" in review and "允許保留或加入" in review
+    assert "增加「的」密度" not in review
+    # The review JSON contract and bounded loop stay unchanged.
+    assert '{"status":"PASS|NEEDS_REVISION","reasons":["..."]}' in review
+
+
+def test_fake_stories_contain_no_arabic_digits() -> None:
+    """Fake stories need no digit rewrite for the listening rules."""
+    import re
+
+    fake = FakeLLMAdapter()
+    stories = (
+        fake.generate(StoryRequest("星星旅行")),
+        fake.generate(
+            StoryRequest(
+                "守株待兔",
+                story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.BEDTIME,
+            )
+        ),
+        fake.generate(
+            StoryRequest("守株待兔", story_kind=StoryKind.IDIOM)
+        ),
+    )
+    for story in stories:
+        text = "".join(segment.text for segment in story.segments)
+        assert not re.search(r"[0-9]", text)
+
+
+def _old_story_bytes() -> bytes:
+    return json.dumps(
+        {
+            "title": "舊版草稿",
+            "language": "zh-TW",
+            "segments": [
+                {"index": 0, "text": "舊版開頭，小鹿站在溪邊。", "phase": "opening"},
+                {"index": 1, "text": "舊版中段，小鹿沿著溪流慢慢走。", "phase": "exploration"},
+                {"index": 2, "text": "舊版收束，小鹿回到小屋休息。", "phase": "winding_down"},
+                {"index": 3, "text": "舊版結尾，晚安。", "phase": "ending"},
+            ],
+            "metadata": {"characters": ["小鹿"]},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _story_ref(runner: JobRunner, job_id: str) -> str:
+    refs = json.loads(
+        (runner.jobs.job_dir(job_id) / "cache-refs.json").read_text(encoding="utf-8")
+    )
+    return refs["story"]
+
+
+def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
+    """Seed v7/v6 and unversioned legacy entries; return the expected v8 key."""
+    from app.core.cache import canonical_hash
+
+    plan = manifest.plan
+    research_digest = (
+        canonical_hash(manifest.research.to_dict())
+        if manifest.request.story_kind is StoryKind.IDIOM
+        and manifest.request.effective_narrative_style is not NarrativeStyle.BEDTIME
+        and manifest.research is not None
+        else None
+    )
+    common = {
+        "model_version": f"{runner.settings.llm.provider}:{runner.settings.llm.model}",
+        "processor_version": processor_version,
+        "research_digest": research_digest,
+    }
+    plan_digest = canonical_hash(plan.to_dict()) if plan is not None else None
+    for old_version in ("plan-review-v7", "plan-review-v6"):
+        runner.cache._put(
+            "story",
+            CrossJobCache.story_key_for_manifest(
+                manifest, **common,
+                generation_flow_version=old_version, plan_digest=plan_digest,
+            ),
+            _old_story_bytes(),
+        )
+    runner.cache._put(
+        "story",
+        CrossJobCache.story_key_for_manifest(manifest, **common),
+        _old_story_bytes(),
+    )
+    return CrossJobCache.story_key_for_manifest(
+        manifest, **common,
+        generation_flow_version="plan-review-v8", plan_digest=plan_digest,
+    )
+
+
+def test_actual_generation_paths_use_v8_and_miss_old_cache(tmp_path: Path) -> None:
+    """P1: original/idiom-bedtime/idiom-standard resume paths carry v8.
+
+    Each job has a saved plan (and research for standard idiom) plus seeded
+    v7/v6 and unversioned legacy cache entries; the actual generation path
+    must regenerate instead of serving either old draft, and the recorded
+    story cache reference must be the v8 key.
+    """
+    cases = (
+        (
+            "original",
+            JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1),
+            parse_story_plan(
+                bedtime_plan_payload(),
+                story_kind=StoryKind.ORIGINAL,
+                narrative_style=NarrativeStyle.BEDTIME,
+            ),
+            None,
+            "story-validation-v1:pacing-v2",
+        ),
+        (
+            "idiom_bedtime",
+            JobRequest(
+                SourceType.PROMPT, ProcessingMode.GENERATE, "守株待兔",
+                duration_min=1, story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.BEDTIME,
+            ),
+            parse_story_plan(
+                bedtime_plan_payload(),
+                story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.BEDTIME,
+            ),
+            None,
+            "story-validation-v1:pacing-v2:idiom-bedtime-v2",
+        ),
+        (
+            "idiom_standard",
+            JobRequest(
+                SourceType.PROMPT, ProcessingMode.GENERATE, "守株待兔",
+                duration_min=1, story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.STANDARD,
+            ),
+            parse_story_plan(
+                bedtime_plan_payload(
+                    bedtime_template=None, bedtime_adaptation="", small_problem="",
+                    peak_position=None, resolution_position=None, refrain="",
+                    landing_image="", sensory_dimming="",
+                    bridge_note="寓意橋接。", modern_usage_example="現代例子。",
+                ),
+                story_kind=StoryKind.IDIOM,
+                narrative_style=NarrativeStyle.STANDARD,
+                research=verified_research(),
+            ),
+            verified_research(),
+            "story-validation-v1:pacing-v2",
+        ),
+    )
+    for name, request, plan, research, processor_version in cases:
+        fake = FakeLLMAdapter()
+        runner = make_runner(tmp_path / name, fake)
+        manifest = runner.jobs.create_job(request)
+        if research is not None:
+            manifest = runner.jobs.save_research(manifest.job_id, research)
+        manifest = runner.jobs.save_plan(manifest.job_id, plan)
+        expected_key = _seed_old_generation_keys(
+            runner, manifest, processor_version=processor_version
+        )
+        outcome = runner.resume(manifest.job_id)
+        assert outcome.state is JobState.DRAFT_READY, name
+        assert len(fake.calls) == 1, name  # Neither old entry was served.
+        assert runner.jobs.load(manifest.job_id).story.title != "舊版草稿", name
+        assert _story_ref(runner, manifest.job_id) == expected_key, name
+
+
+def test_fresh_generation_records_v8_story_key(tmp_path: Path) -> None:
+    """A brand-new job (plan created inside the run) also records v8."""
+    fake = FakeLLMAdapter()
+    runner = make_runner(tmp_path, fake)
+    outcome = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
+    )
+    manifest = runner.jobs.load(outcome.job_id)
+    assert manifest.plan is not None
+    expected_key = _seed_old_generation_keys(
+        runner, manifest, processor_version="story-validation-v1:pacing-v2"
+    )
+    assert _story_ref(runner, outcome.job_id) == expected_key
+
+
+def test_no_plan_generate_path_still_carries_v8(tmp_path: Path) -> None:
+    """P1: reaching story resolution without a plan must not hit legacy cache."""
+    import threading
+
+    fake = FakeLLMAdapter()
+    runner = make_runner(tmp_path, fake)
+    manifest = runner.jobs.create_job(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
+    )
+    assert manifest.plan is None
+    expected_key = _seed_old_generation_keys(
+        runner, manifest, processor_version="story-validation-v1:pacing-v2"
+    )
+    story = runner._resolve_story(
+        manifest.job_id,
+        manifest,
+        "星星旅行",
+        threading.Event(),
+        story_service=LLMGenerationService(fake),
+        plan=None,
+    )
+    assert len(fake.calls) == 1
+    assert story.title != "舊版草稿"
+    assert _story_ref(runner, manifest.job_id) == expected_key
+
+
+def test_polish_v2_cache_is_not_served_by_actual_polish_path(tmp_path: Path) -> None:
+    """P1: polish run() regenerates past a seeded polish-v2 entry, records
+    the polish-v3 key, and a repeat run then hits that v3 entry."""
+    from app.audio.processor import AudioOutput
+
+    class StubAudioProcessor:
+        def process_segments(self, _segments, output_path, **_kwargs):
+            target = Path(output_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"mp3")
+            return AudioOutput(str(target), 1.0)
+
+    fake = FakeLLMAdapter()
+    runner = make_runner(tmp_path, fake)
+    runner.audio = StubAudioProcessor()  # type: ignore[assignment]
+    source = "小鹿沿著溪邊散步，聽見遠方傳來柔和的水聲。"
+    request = JobRequest(
+        SourceType.PASTE, ProcessingMode.POLISH, source, rights_confirmed=True
+    )
+    model_version = f"{runner.settings.llm.provider}:{runner.settings.llm.model}"
+    v2_key = CrossJobCache.story_key(
+        request,
+        model_version=model_version,
+        processor_version="story-validation-v1:pacing-v2:polish-v2",
+    )
+    v3_key = CrossJobCache.story_key(
+        request,
+        model_version=model_version,
+        processor_version="story-validation-v1:pacing-v2:polish-v3",
+    )
+    assert v2_key != v3_key
+    runner.cache._put("story", v2_key, _old_story_bytes())
+
+    outcome = runner.run(request)
+    assert outcome.state is JobState.COMPLETED
+    assert fake.polish_calls == [source]  # v2 entry was not served.
+    assert runner.jobs.load(outcome.job_id).story.title != "舊版草稿"
+    assert _story_ref(runner, outcome.job_id) == v3_key
+
+    repeat = runner.run(request)
+    assert repeat.state is JobState.COMPLETED
+    assert fake.polish_calls == [source]  # Second run hits the v3 entry.
+    assert _story_ref(runner, repeat.job_id) == v3_key
+
+
+def test_assembled_prompts_carry_mode_unique_clauses() -> None:
+    """P2: assembled prompts keep each mode's unique assembly clauses."""
+    plan = parse_story_plan(
+        bedtime_plan_payload(),
+        story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    original = story_generation_prompt(StoryRequest("星星旅行", plan=plan))
+    assert "故事主題：星星旅行" in original
+    assert "【故事規劃】" in original and "小問題：" in original
+    assert "【研究資料" not in original
+
+    idiom_plan = parse_story_plan(
+        bedtime_plan_payload(),
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    bedtime = idiom_story_generation_prompt(
+        StoryRequest(
+            "守株待兔",
+            story_kind=StoryKind.IDIOM,
+            narrative_style=NarrativeStyle.BEDTIME,
+            plan=idiom_plan,
+            revision_notes=("收尾太吵，請安靜收尾。",),
+        )
+    )
+    assert "成語：守株待兔" in bedtime
+    assert "成語睡前直接寓意" in bedtime
+    assert "不得因此講出處或編造典故" in bedtime
+    assert "【研究資料" not in bedtime
+
+    standard_plan = parse_story_plan(
+        bedtime_plan_payload(
+            bedtime_template=None, bedtime_adaptation="", small_problem="",
+            peak_position=None, resolution_position=None, refrain="",
+            landing_image="", sensory_dimming="",
+            bridge_note="寓意橋接。", modern_usage_example="現代例子。",
+        ),
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.STANDARD,
+        research=verified_research(),
+    )
+    standard = idiom_story_generation_prompt(
+        StoryRequest(
+            "守株待兔",
+            story_kind=StoryKind.IDIOM,
+            narrative_style=NarrativeStyle.STANDARD,
+            plan=standard_plan,
+            research=verified_research(),
+            revision_notes=("請補回原典的因果。",),
+        )
+    )
+    assert "【研究資料（不可改動的史實優先）】" in standard
+    assert "核心事件：農夫看見兔子撞樹而死" in standard
+    assert "寓意橋接：寓意橋接。" in standard
+    assert "不得因此新增或改寫原典史實" in standard
+    assert "史實完整優先於字數" in standard
+    assert "成語睡前直接寓意" not in standard
+
+
+def test_listening_only_minor_issues_pass_with_empty_reasons_clause() -> None:
+    """P2: minor listening issues alone PASS with empty reasons."""
+    review = load_prompt("story_structure_review_v1.txt")
+    assert "若全文只有這類輕微聽感問題，仍判 PASS 且 reasons 為空" in review
+    assert "沒有問題時回傳空陣列" in review

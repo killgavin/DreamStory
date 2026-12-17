@@ -988,10 +988,10 @@ class JobRunner:
                 revision_reasons.extend(base_reasons)
             elif base_status is ReviewStatus.UNVERIFIED:
                 unverified_notes = base_reasons
-        # Local text findings are split by nature: opening meta-disclaimers are
-        # real defects and still drive bounded revision, while repeated/long
-        # sentences and 「的」 density are diagnostics only. Statistics numbers
-        # must never start a revision round on their own.
+        # Local checks are levelled (specs/39): only ERROR findings (opening
+        # meta, segment newline) drive bounded revision here. HINTs ride
+        # along in the review prompt for judgement; METRIC statistics
+        # (「的」 density, long/repeated sentences) never start a revision.
         revision_reasons.extend(substantive_text_reasons(
             story,
             # Bedtime openings go straight into the scene; standard idiom
@@ -1579,9 +1579,14 @@ class JobRunner:
             research_digest=(
                 canonical_hash(manifest.research.to_dict()) if is_idiom and manifest.research and not _idiom_bedtime(manifest) else None
             ),
+            # Every current GENERATE path carries the flow version, even if
+            # a caller reaches here without a plan: the writing/review
+            # prompts are the current ones either way, so a no-plan draft
+            # must never be served from a pre-flow (unversioned) cache entry.
+            # Only non-GENERATE modes (polish/direct) keep the legacy shape.
             generation_flow_version=(
                 GENERATION_FLOW_VERSION
-                if manifest.request.processing_mode is ProcessingMode.GENERATE and plan is not None
+                if manifest.request.processing_mode is ProcessingMode.GENERATE
                 else None
             ),
             plan_digest=canonical_hash(plan.to_dict()) if plan is not None else None,

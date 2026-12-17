@@ -486,9 +486,21 @@ def test_processor_version_base_shared_only_polish_carries_suffix() -> None:
 
 
 def test_polish_prompt_version_matches_prompt_content() -> None:
-    # R03: polish_v1.txt carries the v2 paragraph-boundary rule; if the
-    # prompt text changes again, bump POLISH_PROMPT_VERSION with it.
+    # R03: polish_v1.txt carries the paragraph-boundary rule (v2) plus
+    # listening-narrative / minimal-edit rules (v3); if the prompt text
+    # changes again, bump POLISH_PROMPT_VERSION with it.
     prompt = load_prompt("polish_v1.txt")
     assert "保留原有段落邊界" in prompt
     assert "不得把多個段落合併成一段" in prompt
-    assert POLISH_PROMPT_VERSION == "polish-v2"
+    assert "聽覺敘事與最小修改" in prompt
+    assert "晚上八點半" in prompt and "三百公尺" in prompt
+    assert "最小局部修改" in prompt
+    # P1: polish preserves the original emotion/energy trajectory and must
+    # not apply bedtime atmosphere / energy-down to imported text.
+    assert "原文語意與事實＞保留原文情緒與能量走向＞自然朗讀" in prompt
+    assert "不套用睡前氛圍或能量往下改寫原文情緒" in prompt
+    assert "＞睡前氛圍與能量往下＞" not in prompt
+    # P2 wording matches the writing prompts.
+    assert "不過度口語化" in prompt and "自然、清楚的口語句型" in prompt
+    assert "不新增刻意維持注意力的懸念" in prompt and "自然未知" in prompt
+    assert POLISH_PROMPT_VERSION == "polish-v3"

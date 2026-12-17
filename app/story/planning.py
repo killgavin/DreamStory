@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
+from enum import Enum
 from collections import Counter
 from collections.abc import Mapping
 
@@ -43,7 +45,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v6"
+GENERATION_FLOW_VERSION = "plan-review-v8"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -406,6 +408,15 @@ def structure_review_user_prompt(
     ]
     if kind is StoryKind.IDIOM and not is_idiom_bedtime(kind, narrative_style):
         lines.append(_research_evidence_block(research))
+    hints = [f.message for f in local_text_checks(story, bedtime=NarrativeStyle(narrative_style) is NarrativeStyle.BEDTIME) if f.level is LocalCheckLevel.HINT]
+    if hints:
+        lines.append("\n【本機查核提示（HINT，僅供判斷）】")
+        lines.append(
+            "以下為程式偵測到的可疑位置，不是缺陷判定：請自行判斷是否真的影響"
+            "朗讀或理解，不得僅因提示存在或出現數量就退件；聽感理由仍合計最多 3 點、"
+            "同類合併，輕微問題不單獨觸發 NEEDS_REVISION。"
+        )
+        lines.extend(f"- {hint}" for hint in hints)
     lines.append("\n【故事草稿】")
     lines.append(f"標題：{story.title}")
     for segment in story.segments:
@@ -448,22 +459,184 @@ _OPENING_META_PATTERNS = (
 )
 
 
+class LocalCheckLevel(str, Enum):
+    """Severity of a deterministic local text check finding.
+
+    ERROR is a confirmed defect that may drive bounded revision; HINT is a
+    suspicious location handed to the reviewer for judgement and must never
+    reject on its own; METRIC is a recorded statistic that is neither sent
+    to the reviewer (numbers would bias it) nor persisted to the manifest.
+    """
+
+    ERROR = "ERROR"
+    HINT = "HINT"
+    METRIC = "METRIC"
+
+
+@dataclass(frozen=True)
+class LocalCheckFinding:
+    level: LocalCheckLevel
+    kind: str
+    message: str
+
+
+#: Unspoken-form suspects: clock times, digit+unit/abbreviation, bare digits
+#: and standalone unit abbreviations. Detection only locates candidates; the
+#: reviewer decides whether a predictable misreading actually occurs.
+_UNSPOKEN_PATTERNS = (
+    re.compile(r"\d{1,2}:\d{2}(?::\d{2})?"),
+    re.compile(r"\d+(?:\.\d+)?\s*(?:km|cm|mm|kg|mg|ml|min|hr|sec|°C|%|m|g|l)(?![A-Za-z])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z])(?:km|cm|mm|kg|mg|ml|min|hr|sec)(?![A-Za-z])", re.IGNORECASE),
+    re.compile(r"\d+(?:\.\d+)?"),
+)
+_PUNCT_STACK_RE = re.compile(r"(?:…{3,}|—{3,}|-{3,}|。{2,}|？{2,}|！{2,}|\?{2,}|!{2,}|、{2,}|，{2,})")
+_MAX_HINT_EXAMPLES = 3
+_MAX_SENTENCE_COMMAS = 4
+
+
+def local_text_checks(
+    story: StoryResult, *, refrain: str = "", check_opening_meta: bool = False,
+    bedtime: bool = True,
+) -> tuple[LocalCheckFinding, ...]:
+    """Run every deterministic text check, classified ERROR/HINT/METRIC.
+
+    Core logic: only confirmed defects (opening meta-disclaimer, a segment
+    breaking the one-paragraph data contract) are ERROR. Unspoken digits /
+    times / unit abbreviations, exclamation marks and punctuation stacking
+    are HINTs — merged by kind with capped examples — for the reviewer's
+    judgement. 「的」 density, per-sentence 「的」 counts, long sentences and
+    repeats are METRICs: recorded for observation, never a rejection or
+    revision reason (the writing prompt already governs modifier stacking
+    at the source, and natural reading may need the particles).
+    """
+    findings: list[LocalCheckFinding] = []
+    if check_opening_meta:
+        findings.extend(
+            LocalCheckFinding(LocalCheckLevel.ERROR, "opening_meta", reason)
+            for reason in opening_meta_reasons(story)
+        )
+    newline_segments = [seg.index for seg in story.segments if "\n" in seg.text]
+    if newline_segments:
+        findings.append(LocalCheckFinding(
+            LocalCheckLevel.ERROR, "segment_newline",
+            f"段落格式缺陷：segment {newline_segments} 段內含換行，一個 segment 應是一個自然段落；"
+            "請依語意修正：若換行兩邊仍是同一自然段，移除多餘換行併回一段；"
+            "若確實是多個自然段，才拆成多個 segment。",
+        ))
+    findings.extend(_hint_findings(story, bedtime=bedtime))
+    findings.extend(_metric_findings(story, refrain=refrain))
+    return tuple(findings)
+
+
+def _hint_findings(story: StoryResult, *, bedtime: bool = True) -> list[LocalCheckFinding]:
+    text = canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT)
+    findings: list[LocalCheckFinding] = []
+    # Unspoken forms: collect non-overlapping matches, longest patterns first.
+    claimed: list[tuple[int, int]] = []
+    examples: list[str] = []
+    total = 0
+    for pattern in _UNSPOKEN_PATTERNS:
+        for match in pattern.finditer(text):
+            if any(match.start() < end and start < match.end() for start, end in claimed):
+                continue
+            claimed.append(match.span())
+            total += 1
+            if len(examples) < _MAX_HINT_EXAMPLES and match.group(0) not in examples:
+                examples.append(match.group(0))
+    if total:
+        findings.append(LocalCheckFinding(
+            LocalCheckLevel.HINT, "unspoken_form",
+            f"疑似未轉寫成念法的數字／時間／單位縮寫（代表位置：{'、'.join(examples)}）："
+            "僅在可預期明顯誤讀或理解困難時才列為聽感問題，不得依出現數量退件。",
+        ))
+    exclamation_contexts = [
+        text[max(0, m.start() - 8):m.end() + 2].replace("\n", " ")
+        for m in re.finditer(r"[！!]", text)
+    ]
+    if exclamation_contexts:
+        shown = "、".join(dict.fromkeys(exclamation_contexts[:_MAX_HINT_EXAMPLES]))
+        concern = (
+            "是否拉高語氣能量、破壞睡前氛圍" if bedtime
+            else "是否讓語氣過度高亢、與故事節奏不合"
+        )
+        findings.append(LocalCheckFinding(
+            LocalCheckLevel.HINT, "exclamation",
+            f"驚嘆號（代表位置：{shown}）：請判斷{concern}；"
+            "正常對話中的驚嘆號允許保留，不得依出現數量退件。",
+        ))
+    stacks = _PUNCT_STACK_RE.findall(text)
+    dense_commas = [
+        sentence for sentence in _split_sentences(text)
+        if sentence.count("，") + sentence.count("、") > _MAX_SENTENCE_COMMAS
+    ]
+    if stacks or dense_commas:
+        parts = []
+        if stacks:
+            shown = "、".join(dict.fromkeys(stacks[:_MAX_HINT_EXAMPLES]))
+            parts.append(f"連續標點（代表位置：{shown}）")
+        if dense_commas:
+            parts.append(f"單句逗號過密（代表句：{dense_commas[0].strip()[:30]}…）")
+        findings.append(LocalCheckFinding(
+            LocalCheckLevel.HINT, "punctuation_stack",
+            "疑似標點堆疊：" + "；".join(parts)
+            + "：請判斷是否切碎感官畫面或造成朗讀結巴，僅明顯影響聽感時才列入。",
+        ))
+    return findings
+
+
+def _metric_findings(story: StoryResult, *, refrain: str = "") -> list[LocalCheckFinding]:
+    sentences = _split_sentences(canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT))
+    refrain_key = _normalize_sentence(refrain)
+    findings: list[LocalCheckFinding] = []
+    counts = Counter(
+        key for key in (_normalize_sentence(sentence) for sentence in sentences)
+        if len(key) >= _MIN_REPEATED_SENTENCE_CHARS
+        and key != refrain_key
+        and not (refrain_key and refrain_key in key)
+    )
+    repeated = sum(1 for count in counts.values() if count > 1)
+    if repeated:
+        findings.append(LocalCheckFinding(
+            LocalCheckLevel.METRIC, "repeated_sentence",
+            f"統計記錄：句子重複（refrain 除外）{repeated} 組，僅供觀察，不退件。",
+        ))
+    # 「的」 statistics are observation only since 2026-12-18: the root cause
+    # of the original filler draft was reduplicated-adjective stacking, which
+    # the writing prompt now governs; density thresholds only punished the
+    # particles natural reading needs. Refrain text stays excluded from both
+    # numerator and denominator; blank-line separators are formatting.
+    narrative_text = _without_refrain(
+        canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT), refrain
+    ).replace("\n", "")
+    if narrative_text:
+        de_count = narrative_text.count("的")
+        density = de_count / len(narrative_text) * 100
+        max_per_sentence = max((s.count("的") for s in sentences), default=0)
+        findings.append(LocalCheckFinding(
+            LocalCheckLevel.METRIC, "de_density",
+            f"統計記錄：「的」共 {de_count} 個、每百字 {density:.1f} 個、"
+            f"單句最多 {max_per_sentence} 個，僅供觀察，不退件、不觸發修稿。",
+        ))
+    long_sentences = [s for s in sentences if len(s.strip()) > MAX_SENTENCE_CHARS]
+    if long_sentences:
+        findings.append(LocalCheckFinding(
+            LocalCheckLevel.METRIC, "long_sentence",
+            f"統計記錄：單句偏長，超過 {MAX_SENTENCE_CHARS} 字的長句 {len(long_sentences)} 句"
+            f"（最長 {max(len(s.strip()) for s in long_sentences)} 字），僅供觀察，不退件。",
+        ))
+    return findings
+
+
 def local_text_reasons(
     story: StoryResult, *, refrain: str = "", check_opening_meta: bool = False
 ) -> tuple[str, ...]:
-    """Return every deterministic text finding, substantive first.
-
-    Core logic: opening meta-disclaimers are substantive defects (they break the
-    requirement to start inside the story world), while repeated sentences,
-    long sentences and 「的」 density are style statistics. Keeping both in one
-    helper preserves the diagnostics; the review loop only acts on the
-    substantive part (see ``substantive_text_reasons``).
-    """
-    reasons: list[str] = []
-    if check_opening_meta:
-        reasons.extend(opening_meta_reasons(story))
-    reasons.extend(text_statistics_reasons(story, refrain=refrain))
-    return tuple(dict.fromkeys(reasons))
+    """Combined human-readable view of every local finding (all levels)."""
+    return tuple(dict.fromkeys(
+        finding.message
+        for finding in local_text_checks(
+            story, refrain=refrain, check_opening_meta=check_opening_meta
+        )
+    ))
 
 
 def opening_meta_reasons(story: StoryResult) -> tuple[str, ...]:
@@ -480,65 +653,20 @@ def opening_meta_reasons(story: StoryResult) -> tuple[str, ...]:
 
 
 def substantive_text_reasons(story: StoryResult, *, check_opening_meta: bool = False) -> tuple[str, ...]:
-    """Return only findings that are story defects rather than style numbers."""
-    return opening_meta_reasons(story) if check_opening_meta else ()
+    """Return only ERROR findings: defects the review loop may act on."""
+    return tuple(
+        finding.message
+        for finding in local_text_checks(story, check_opening_meta=check_opening_meta)
+        if finding.level is LocalCheckLevel.ERROR
+    )
 
 
 def text_statistics_reasons(story: StoryResult, *, refrain: str = "") -> tuple[str, ...]:
-    """Return advisory style statistics that must never reject or revise alone.
-
-    Core logic: repeated sentences, over-long sentences and 「的」 density are
-    diagnostics for a human or for the reviewer's judgement. Planned refrain
-    text is removed from both the numerator and the denominator of the density
-    check so intentional repetition is not counted, while the rest of the same
-    sentence still is.
-    """
-    sentences = _split_sentences(canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT))
-    refrain_key = _normalize_sentence(refrain)
-    reasons: list[str] = []
-    counts = Counter(
-        key for key in (_normalize_sentence(sentence) for sentence in sentences)
-        if len(key) >= _MIN_REPEATED_SENTENCE_CHARS
-        and key != refrain_key
-        and not (refrain_key and refrain_key in key)
+    """Return METRIC statistics only; they must never reject or revise."""
+    return tuple(
+        finding.message
+        for finding in _metric_findings(story, refrain=refrain)
     )
-    for key, count in counts.items():
-        if count > 1:
-            reasons.append(f"句子重複出現 {count} 次：「{key[:24]}…」，請改寫或刪除重複內容（refrain 除外）。")
-    # Filler check calibrated on a real draft: 93 的 in 2027 chars
-    # (4.59/100) with 30 reduplicated-adjective+的. Normal narration sits
-    # well under 3/100, so >3.0/100 or a sentence with >=3 的 is a diagnostic.
-    # Refrain text is excluded from both the count and the length it occupies.
-    # The base text is the canonical (text-format v2) join; the blank-line
-    # separators are formatting, not narration, so they are excluded from
-    # both the count and the denominator.
-    narrative_text = _without_refrain(
-        canonical_story_text(story, TEXT_FORMAT_VERSION_CURRENT), refrain
-    ).replace("\n", "")
-    de_count = narrative_text.count("的")
-    if len(narrative_text) >= 300 and de_count / len(narrative_text) * 100 > 3.0:
-        reasons.append(
-            f"「的」密度偏高（每百字 {de_count / len(narrative_text) * 100:.1f} 個，超過 3.0 個）："
-            "可減少「的」串連的修飾語與疊字形容詞（如慢慢的、暖暖的），改用動詞與具體動作；"
-            "此數字僅供參考，不是退件或自動修稿理由。"
-        )
-    de_sentences = [
-        sentence for sentence in sentences
-        if sentence.count("的") >= 3 and _normalize_sentence(sentence) != refrain_key
-        and not (refrain_key and refrain_key in _normalize_sentence(sentence))
-    ]
-    for sentence in de_sentences[:3]:
-        reasons.append(
-            f"單句「的」偏多（{sentence.count('的')} 個）：「{sentence.strip()[:24]}…」，"
-            "可拆開修飾語、改用動詞敘述；此數字僅供參考，不是退件理由。"
-        )
-    for sentence in sentences:
-        if len(sentence.strip()) > MAX_SENTENCE_CHARS:
-            reasons.append(
-                f"單句偏長（{len(sentence.strip())} 字，超過 {MAX_SENTENCE_CHARS} 字）："
-                f"「{sentence.strip()[:24]}…」，可拆成較短的句子方便朗讀；此數字僅供參考。"
-            )
-    return tuple(dict.fromkeys(reasons))
 
 
 def _without_refrain(text: str, refrain: str) -> str:
@@ -692,6 +820,9 @@ __all__ = [
     "MAX_SENTENCE_CHARS",
     "StoryPlan",
     "StoryPlanError",
+    "LocalCheckFinding",
+    "LocalCheckLevel",
+    "local_text_checks",
     "local_text_reasons",
     "max_remote_llm_calls",
     "mode_key",
