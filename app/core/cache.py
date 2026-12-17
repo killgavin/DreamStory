@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -25,6 +26,26 @@ _IMPORT_PROMPT_IDENTITY = "v2"
 def canonical_hash(value: Mapping[str, Any] | list[Any] | tuple[Any, ...]) -> str:
     payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def revision_story_key(
+    base_key: str,
+    *,
+    attempt: int,
+    notes: Iterable[str] = (),
+    previous_digest: str | None = None,
+) -> str:
+    """Build revised-draft identity while keeping the legacy shape intact.
+
+    Core logic: base/attempt/notes keep the historical identity; the previous
+    draft digest joins only when a previous draft actually fed the prompt, so a
+    pre-existing revised key is untouched and a different previous draft can
+    never reuse another draft's cache entry.
+    """
+    identity: dict[str, Any] = {"base": base_key, "attempt": attempt, "notes": list(notes)}
+    if previous_digest is not None:
+        identity["previous_draft"] = previous_digest
+    return canonical_hash(identity)
 
 
 def file_sha256(path: str | Path) -> str:

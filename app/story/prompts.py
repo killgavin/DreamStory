@@ -7,7 +7,10 @@ from app.tts.duration import NEW_WORK_PROMPT_VERSION
 #: Prompt version that newly created stories resolve to. The idiom *research*
 #: prompt version is owned separately by ``app.story.idiom_research``.
 PROMPT_VERSION = NEW_WORK_PROMPT_VERSION
-IDIOM_BEDTIME_PROMPT_VERSION = "idiom-bedtime-v1"
+#: Bumped with the B3 idiom-bedtime policy (idiom usage in winding_down,
+#: ending only settles). A new value gives new-work bedtime idiom drafts a
+#: distinct cache identity so they never reuse a pre-B3 draft.
+IDIOM_BEDTIME_PROMPT_VERSION = "idiom-bedtime-v2"
 _PROMPT_ROOT = Path(__file__).resolve().parents[2] / "prompts"
 _PROMPT_FILES = frozenset({
     "story_v1.txt",

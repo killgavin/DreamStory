@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import json
+
 import pytest
 
 from app.models import (
@@ -433,3 +435,22 @@ def test_manifest_rejects_research_on_a_non_idiom_job():
 
     with pytest.raises(ContractError, match="only valid for idiom"):
         JobManifest(request=original_request, research=research)
+
+
+def test_story_request_previous_draft_is_runtime_only():
+    """B1-AC5: the revision input is validated but never persisted."""
+    draft = StoryResult(
+        title="山谷夜航",
+        language="zh-TW",
+        segments=(StorySegment(0, "小鹿停下腳步。", StoryPhase.OPENING),),
+    )
+    request = StoryRequest("星星旅行", previous_draft=draft)
+    assert request.previous_draft is draft
+    assert StoryRequest("星星旅行").previous_draft is None
+
+    with pytest.raises(ContractError, match="previous_draft"):
+        StoryRequest("星星旅行", previous_draft={"title": "x"})  # type: ignore[arg-type]
+
+    manifest = JobManifest(request=JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "topic"))
+    assert "previous_draft" not in json.dumps(manifest.to_dict(), ensure_ascii=False)
+    assert JobManifest.from_dict(manifest.to_dict()).request == manifest.request

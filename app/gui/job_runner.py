@@ -18,7 +18,7 @@ from app.audio.processor import AudioProcessor
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
 from app.core.atomic import replace_atomically
-from app.core.cache import CrossJobCache, canonical_hash
+from app.core.cache import CrossJobCache, canonical_hash, revision_story_key
 from app.core.manifest import write_manifest
 from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
 from app.core.request_router import RequestRouter
@@ -72,18 +72,19 @@ from app.story.validation import (
     IdiomStoryValidator,
     StoryValidator,
     idiom_story_generation_prompt,
+    previous_draft_payload,
     validate_topic,
 )
 from app.story.planning import (
     GENERATION_FLOW_VERSION,
     StoryPlanError,
-    local_text_reasons,
     parse_story_plan,
     parse_structure_review,
     planning_system_prompt,
     planning_user_prompt,
     structure_review_system_prompt,
     structure_review_user_prompt,
+    substantive_text_reasons,
 )
 from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 from app.tts.duration import LEGACY_PACING_POLICY_VERSION, pacing_policy_for_prompt_version
@@ -892,7 +893,9 @@ class JobRunner:
 
         Core logic: shared by original bedtime, idiom standard and idiom
         bedtime. At most ``MAX_STORY_REVISIONS`` extra attempts; only
-        NEEDS_REVISION feeds its reasons into the next writing prompt.
+        NEEDS_REVISION feeds its reasons into the next writing prompt, and
+        each revision receives only the immediately previous draft (round 3
+        gets round 2's draft, never round 1's and never the whole history).
         UNVERIFIED idiom research ends the loop without revision (it is not
         a story defect) and can never become PASS. The final reasons are
         always persisted with the draft.
@@ -902,6 +905,7 @@ class JobRunner:
         plan = manifest.plan
         notes: tuple[str, ...] = ()
         attempt = 0
+        previous_story: StoryResult | None = None
         while True:
             if cancel_event.is_set():
                 raise JobCancelled("cancel requested")
@@ -920,6 +924,7 @@ class JobRunner:
                 revision_notes=notes,
                 attempt=attempt,
                 plan=plan,
+                previous_draft=previous_story,
             )
             progress({
                 "job_id": job_id,
@@ -935,6 +940,7 @@ class JobRunner:
             )
             if status is not ReviewStatus.NEEDS_REVISION or attempt >= self.MAX_STORY_REVISIONS:
                 break
+            previous_story = story
             attempt += 1
             notes = tuple(reasons)
         if status is ReviewStatus.NEEDS_REVISION:
@@ -959,7 +965,6 @@ class JobRunner:
         a silent pass; provider failures still fail the job.
         """
         plan = manifest.plan
-        refrain = plan.refrain if plan is not None else ""
         revision_reasons: list[str] = []
         unverified_notes: tuple[str, ...] = ()
         if manifest.request.story_kind is StoryKind.IDIOM:
@@ -969,12 +974,12 @@ class JobRunner:
                 revision_reasons.extend(base_reasons)
             elif base_status is ReviewStatus.UNVERIFIED:
                 unverified_notes = base_reasons
-        # Local repeated/long-sentence checks apply to every mode here in
-        # the review loop (not in the validators, whose length-advisory
-        # contract must stay intact); findings drive bounded revision.
-        revision_reasons.extend(local_text_reasons(
+        # Local text findings are split by nature: opening meta-disclaimers are
+        # real defects and still drive bounded revision, while repeated/long
+        # sentences and 「的」 density are diagnostics only. Statistics numbers
+        # must never start a revision round on their own.
+        revision_reasons.extend(substantive_text_reasons(
             story,
-            refrain=refrain,
             # Bedtime openings go straight into the scene; standard idiom
             # keeps its unverified disclaimer, so it is exempt here.
             check_opening_meta=(
@@ -1464,6 +1469,7 @@ class JobRunner:
         revision_notes: tuple[str, ...] = (),
         attempt: int = 0,
         plan: StoryPlan | None = None,
+        previous_draft: StoryResult | None = None,
     ) -> StoryResult:
         if cancel_event.is_set():
             raise JobCancelled("cancel requested")
@@ -1500,7 +1506,16 @@ class JobRunner:
         )
         if attempt:
             # A revised draft must never be served from the un-revised cache entry.
-            key = canonical_hash({"base": key, "attempt": attempt, "notes": list(revision_notes)})
+            key = revision_story_key(
+                key,
+                attempt=attempt,
+                notes=revision_notes,
+                previous_digest=(
+                    canonical_hash(previous_draft_payload(previous_draft))
+                    if previous_draft is not None
+                    else None
+                ),
+            )
 
         def create_story() -> bytes:
             if manifest.request.processing_mode is ProcessingMode.GENERATE:
@@ -1516,6 +1531,7 @@ class JobRunner:
                     research=manifest.research if is_idiom and not _idiom_bedtime(manifest) else None,
                     revision_notes=revision_notes,
                     plan=plan,
+                    previous_draft=previous_draft,
                 )
                 story = story_service.generate(request, authorization=authorization)
                 if is_idiom:

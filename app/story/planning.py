@@ -42,7 +42,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v4"
+GENERATION_FLOW_VERSION = "plan-review-v5"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -97,9 +97,9 @@ _TEMPLATE_LABELS = {
 _GUARDRAILS = {
     TopicType.IDIOM_METAPHOR: (
         "故事前提",
-        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進小問題，"
+        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，"
         "不要一開頭就跳進動作事件，也不要提編造、虛構、成語或來歷等 meta 說明，"
-        "不講成語出處、不編造典故；結尾只用一句話自然帶出成語正確用法。",
+        "不講成語出處、不編造典故；在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓。",
     ),
     TopicType.KNOWLEDGE_QUESTION: (
         "未查證",
@@ -194,7 +194,8 @@ def planning_user_prompt(
     if is_idiom_bedtime(kind, style):
         lines.append(
             "成語睡前走直接寓意：topic_type 固定 idiom_metaphor，不查證、不講出處、不編典故；"
-            "開頭先交代故事前提（時間、地點、主角與日常狀態）再進小問題，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，寓意由情節演出，結尾只用一句話自然帶出成語正確用法，"
+            "開頭先交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，寓意由情節演出，"
+            "在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓；"
             "不要寓意橋接段、現代例子段或長篇免責說明。bridge_note 與 modern_usage_example 填空字串。"
         )
     elif kind is StoryKind.IDIOM:
@@ -206,9 +207,10 @@ def planning_user_prompt(
             )
     if style is NarrativeStyle.BEDTIME:
         lines.append(
-            "本模式為睡前故事：必須填 bedtime_template、small_problem、"
-            "peak_position（≤0.70）、resolution_position（≤0.75）、refrain、"
-            "landing_image、sensory_dimming 與 bedtime_adaptation。"
+            "本模式為睡前故事：必須填 bedtime_template、landing_image、"
+            "sensory_dimming 與 bedtime_adaptation。small_problem 只在 bedtime_template 為 "
+            "small_problem 時必填，其餘模板可留空；peak_position、resolution_position、"
+            "refrain 為選填（沒有問題或不想重複句時填 null／空字串，不要為了填空而製造衝突）。"
         )
     else:
         lines.append(
@@ -279,17 +281,20 @@ def parse_story_plan(
     if style is NarrativeStyle.BEDTIME:
         missing = [
             name for name in (
-                "bedtime_adaptation", "small_problem", "refrain",
-                "landing_image", "sensory_dimming",
+                "bedtime_adaptation", "landing_image", "sensory_dimming",
             )
             if not str(values[name]).strip()
         ]
         if values["bedtime_template"] is None:
             missing.append("bedtime_template")
-        if values["peak_position"] is None:
-            missing.append("peak_position")
-        if values["resolution_position"] is None:
-            missing.append("resolution_position")
+        # Only the small_problem template needs an actual problem. Zero-conflict
+        # stories (goodnight tour, circular repeat, go and return) may leave it
+        # empty, and peak/resolution/refrain are optional creative guidance.
+        if (
+            values["bedtime_template"] is BedtimeTemplate.SMALL_PROBLEM
+            and not str(values["small_problem"]).strip()
+        ):
+            missing.append("small_problem")
         if missing:
             raise StoryPlanError(
                 "STORY_PLAN_INVALID: 睡前規劃缺少必要欄位：" + "、".join(missing)
@@ -362,9 +367,9 @@ def plan_prompt_block(plan: StoryPlan) -> str:
     if plan.small_problem:
         lines.append(f"小問題：{plan.small_problem}")
     if plan.peak_position is not None:
-        lines.append(f"最刺激時刻位置：不晚於全篇 {plan.peak_position:.0%}")
+        lines.append(f"最刺激時刻位置參考：約全篇 {plan.peak_position:.0%} 附近")
     if plan.resolution_position is not None:
-        lines.append(f"小問題解決位置：不晚於全篇 {plan.resolution_position:.0%}，之後不新增情節或人物")
+        lines.append(f"主要情節收束位置參考：約全篇 {plan.resolution_position:.0%} 附近，之後以安頓收尾為主")
     if plan.refrain:
         lines.append(f"重複安頓句（refrain）：{plan.refrain}")
     if plan.landing_image:
@@ -380,7 +385,7 @@ def plan_prompt_block(plan: StoryPlan) -> str:
         if plan.idiom_handling == "unverified_fictional_fallback":
             lines.append("研究未查證：故事須明說是編的故事、不是成語由來。")
         if plan.idiom_handling == "bedtime_metaphor":
-            lines.append("成語睡前直接寓意：開頭先交代故事前提（時間、地點、主角與日常狀態）再進小問題，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，不講出處；結尾一句話自然帶出成語正確用法，不要橋接段或長篇免責。")
+            lines.append("成語睡前直接寓意：開頭先交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，不講出處；寓意由情節演出，並在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓、不再解說或重述教訓。不要橋接段或長篇免責。")
     return "\n".join(lines)
 
 
@@ -445,26 +450,51 @@ _OPENING_META_PATTERNS = (
 def local_text_reasons(
     story: StoryResult, *, refrain: str = "", check_opening_meta: bool = False
 ) -> tuple[str, ...]:
-    """Deterministic repeated-sentence and over-long-sentence checks.
+    """Return every deterministic text finding, substantive first.
 
-    Core logic: sentences are split on Chinese/ASCII terminators and compared
-    after whitespace/punctuation normalization; the planned refrain is exempt
-    because its repetition is intentional. Findings become review reasons so
-    the bounded revision loop can act on them instead of rejecting the draft.
+    Core logic: opening meta-disclaimers are substantive defects (they break the
+    requirement to start inside the story world), while repeated sentences,
+    long sentences and 「的」 density are style statistics. Keeping both in one
+    helper preserves the diagnostics; the review loop only acts on the
+    substantive part (see ``substantive_text_reasons``).
+    """
+    reasons: list[str] = []
+    if check_opening_meta:
+        reasons.extend(opening_meta_reasons(story))
+    reasons.extend(text_statistics_reasons(story, refrain=refrain))
+    return tuple(dict.fromkeys(reasons))
+
+
+def opening_meta_reasons(story: StoryResult) -> tuple[str, ...]:
+    """Return opening meta-disclaimer findings: real defects, not statistics."""
+    opening = "".join(segment.text for segment in story.segments)[:150]
+    for pattern in _OPENING_META_PATTERNS:
+        match = re.search(pattern, opening)
+        if match:
+            return (
+                f"開頭出現 meta 說明「{match.group(0)}」：不要提編造、虛構、成語或來歷，"
+                "請刪掉這類開場白，改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進故事主體。",
+            )
+    return ()
+
+
+def substantive_text_reasons(story: StoryResult, *, check_opening_meta: bool = False) -> tuple[str, ...]:
+    """Return only findings that are story defects rather than style numbers."""
+    return opening_meta_reasons(story) if check_opening_meta else ()
+
+
+def text_statistics_reasons(story: StoryResult, *, refrain: str = "") -> tuple[str, ...]:
+    """Return advisory style statistics that must never reject or revise alone.
+
+    Core logic: repeated sentences, over-long sentences and 「的」 density are
+    diagnostics for a human or for the reviewer's judgement. Planned refrain
+    text is removed from both the numerator and the denominator of the density
+    check so intentional repetition is not counted, while the rest of the same
+    sentence still is.
     """
     sentences = _split_sentences("".join(segment.text for segment in story.segments))
     refrain_key = _normalize_sentence(refrain)
     reasons: list[str] = []
-    if check_opening_meta:
-        opening = "".join(segment.text for segment in story.segments)[:150]
-        for pattern in _OPENING_META_PATTERNS:
-            match = re.search(pattern, opening)
-            if match:
-                reasons.append(
-                    f"開頭出現 meta 說明「{match.group(0)}」：不要提編造、虛構、成語或來歷，"
-                    "請刪掉這類開場白，改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進小問題。"
-                )
-                break
     counts = Counter(
         key for key in (_normalize_sentence(sentence) for sentence in sentences)
         if len(key) >= _MIN_REPEATED_SENTENCE_CHARS
@@ -476,15 +506,15 @@ def local_text_reasons(
             reasons.append(f"句子重複出現 {count} 次：「{key[:24]}…」，請改寫或刪除重複內容（refrain 除外）。")
     # Filler check calibrated on a real draft: 93 的 in 2027 chars
     # (4.59/100) with 30 reduplicated-adjective+的. Normal narration sits
-    # well under 3/100, so >3.0/100 or a sentence with >=3 的 is a revision
-    # reason. Refrain sentences are exempt; length must be kept, not cut.
-    full_text = "".join(segment.text for segment in story.segments)
-    de_count = full_text.count("的")
-    if len(full_text) >= 300 and de_count / len(full_text) * 100 > 3.0:
+    # well under 3/100, so >3.0/100 or a sentence with >=3 的 is a diagnostic.
+    # Refrain text is excluded from both the count and the length it occupies.
+    narrative_text = _without_refrain("".join(segment.text for segment in story.segments), refrain)
+    de_count = narrative_text.count("的")
+    if len(narrative_text) >= 300 and de_count / len(narrative_text) * 100 > 3.0:
         reasons.append(
-            f"「的」密度過高（每百字 {de_count / len(full_text) * 100:.1f} 個，超過 3.0 個）："
-            "請減少「的」串連的修飾語與疊字形容詞（如慢慢的、暖暖的），改用動詞與具體動作；"
-            "保持故事長度，不要刪減內容。"
+            f"「的」密度偏高（每百字 {de_count / len(narrative_text) * 100:.1f} 個，超過 3.0 個）："
+            "可減少「的」串連的修飾語與疊字形容詞（如慢慢的、暖暖的），改用動詞與具體動作；"
+            "此數字僅供參考，不是退件或自動修稿理由。"
         )
     de_sentences = [
         sentence for sentence in sentences
@@ -493,16 +523,24 @@ def local_text_reasons(
     ]
     for sentence in de_sentences[:3]:
         reasons.append(
-            f"單句「的」過多（{sentence.count('的')} 個）：「{sentence.strip()[:24]}…」，"
-            "請拆開修飾語、改用動詞敘述，保持原意與長度。"
+            f"單句「的」偏多（{sentence.count('的')} 個）：「{sentence.strip()[:24]}…」，"
+            "可拆開修飾語、改用動詞敘述；此數字僅供參考，不是退件理由。"
         )
     for sentence in sentences:
         if len(sentence.strip()) > MAX_SENTENCE_CHARS:
             reasons.append(
-                f"單句過長（{len(sentence.strip())} 字，超過 {MAX_SENTENCE_CHARS} 字）："
-                f"「{sentence.strip()[:24]}…」，請拆成較短的句子方便朗讀。"
+                f"單句偏長（{len(sentence.strip())} 字，超過 {MAX_SENTENCE_CHARS} 字）："
+                f"「{sentence.strip()[:24]}…」，可拆成較短的句子方便朗讀；此數字僅供參考。"
             )
     return tuple(dict.fromkeys(reasons))
+
+
+def _without_refrain(text: str, refrain: str) -> str:
+    """Remove planned refrain text only, keeping the surrounding narration."""
+    stripped = refrain.strip()
+    if stripped:
+        text = text.replace(stripped, "")
+    return text
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -651,6 +689,7 @@ __all__ = [
     "local_text_reasons",
     "max_remote_llm_calls",
     "mode_key",
+    "opening_meta_reasons",
     "parse_story_plan",
     "parse_structure_review",
     "plan_prompt_block",
@@ -659,5 +698,7 @@ __all__ = [
     "remote_call_breakdown",
     "structure_review_system_prompt",
     "structure_review_user_prompt",
+    "substantive_text_reasons",
+    "text_statistics_reasons",
     "writing_guidance_prompt",
 ]

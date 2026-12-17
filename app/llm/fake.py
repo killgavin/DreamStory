@@ -67,8 +67,8 @@ class FakeLLMAdapter:
                     for index, text in enumerate((
                         "今晚月光落在窗台上，小安抱著枕頭聽風聲。",
                         "小安遇到一件小事，心裡閃過想偷懶的念頭，又慢慢把事情做好。",
-                        "事情解決了，房間安靜下來，呼吸也變得平穩。",
-                        f"媽媽輕聲說，這就叫「{request.topic}」。晚安，慢慢來。",
+                        f"事情做好了，小安想起媽媽說過，這就叫「{request.topic}」。",
+                        "房間安靜下來，窗台上的月光慢慢移動。晚安。",
                     ))
                 ),
                 metadata={"source": "fake-idiom-bedtime", "manual_review_required": True, "characters": ["小安"]},

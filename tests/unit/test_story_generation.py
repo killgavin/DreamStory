@@ -104,7 +104,8 @@ def test_invalid_json_schema_and_unsafe_content_are_rejected():
         })
 
 
-def test_story_requires_two_to_four_characters_and_target_phase_ratios():
+def test_story_accepts_any_cast_size_and_is_not_rejected_by_phase_ratios():
+    """B2: cast size and phase percentage are guidance, not acceptance gates."""
     validator = StoryValidator()
     base = {
         "title": "山谷旅行",
@@ -117,12 +118,36 @@ def test_story_requires_two_to_four_characters_and_target_phase_ratios():
             ))
         ],
     }
+    # A single character is a valid bedtime cast.
+    assert validator.parse(base).metadata["characters"] == ["小鹿"]
+    # Zero characters (pure scene exploration) is equally valid.
+    scene = dict(base, characters=[])
+    assert validator.parse(scene).metadata["characters"] == []
+    # Many characters are fine too.
+    many = dict(base, characters=[f"人物{i}" for i in range(7)])
+    assert len(validator.parse(many).metadata["characters"]) == 7
+    # A clearly off-guidance phase split (80/10/5/5) no longer rejects the story.
+    skewed = dict(base, characters=["小鹿"])
+    skewed["segments"] = [
+        {"index": 0, "text": "開場。", "phase": "opening", "estimated_sec": 80},
+        {"index": 1, "text": "展開。", "phase": "exploration", "estimated_sec": 10},
+        {"index": 2, "text": "收束。", "phase": "winding_down", "estimated_sec": 5},
+        {"index": 3, "text": "結尾。", "phase": "ending", "estimated_sec": 5},
+    ]
+    StoryValidator().parse(skewed)
+    # A malformed cast entry is still a contract error.
     with pytest.raises(StoryValidationError):
-        validator.parse(base)
-    base["characters"] = ["小鹿", "小熊"]
-    base["segments"][2]["estimated_sec"] = 50
-    with pytest.raises(StoryQualityError):
-        validator.parse(base)
+        validator.parse(dict(base, characters=["小鹿", "  "]))
+    # Phase order and completeness are still enforced.
+    broken = dict(base, characters=["小鹿"])
+    broken["segments"] = [
+        {"index": 0, "text": "開場。", "phase": "exploration", "estimated_sec": 20},
+        {"index": 1, "text": "展開。", "phase": "opening", "estimated_sec": 45},
+        {"index": 2, "text": "收束。", "phase": "winding_down", "estimated_sec": 25},
+        {"index": 3, "text": "結尾。", "phase": "ending", "estimated_sec": 10},
+    ]
+    with pytest.raises((StoryValidationError, StoryQualityError)):
+        validator.parse(broken)
 
 
 def test_generation_retries_semantic_failure_at_most_twice():

@@ -1,7 +1,7 @@
 import hashlib
 from pathlib import Path
 
-from app.core.cache import CrossJobCache, canonical_hash
+from app.core.cache import CrossJobCache, canonical_hash, revision_story_key
 from app.core.pipeline import JobStore
 from app.models import JobRequest, ProcessingMode, SourceType, StoryKind
 
@@ -290,3 +290,18 @@ def test_research_digest_does_not_leak_into_the_original_key(tmp_path):
     original = prompt_request()
 
     assert cache.story_key(original) == cache.story_key(original, research_digest="a" * 64)
+
+
+def test_revision_story_key_keeps_legacy_shape_and_adds_previous_digest() -> None:
+    """B1-AC3: a different previous draft can never reuse another revision."""
+    legacy = canonical_hash({"base": "k", "attempt": 1, "notes": ["n"]})
+    assert revision_story_key("k", attempt=1, notes=("n",)) == legacy
+    assert revision_story_key("k", attempt=1, notes=("n",), previous_digest=None) == legacy
+
+    first = revision_story_key("k", attempt=1, notes=("n",), previous_digest="a" * 64)
+    assert first == revision_story_key("k", attempt=1, notes=("n",), previous_digest="a" * 64)
+    assert first != revision_story_key("k", attempt=1, notes=("n",), previous_digest="b" * 64)
+    assert first != revision_story_key("k", attempt=2, notes=("n",), previous_digest="a" * 64)
+    assert first != legacy
+    # The un-revised (first draft) identity is untouched by the helper.
+    assert revision_story_key("k", attempt=0, notes=()) != legacy

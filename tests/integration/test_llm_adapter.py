@@ -587,3 +587,43 @@ def test_llm_operations_use_only_environment_key(stub_server, operation):
     assert len(state.calls) == 1
     assert state.calls[0][1] is True
     assert environment_key not in repr(state.calls)
+
+
+def test_revision_request_sends_the_previous_draft_in_the_provider_payload(
+    stub_server: tuple[StubState, str],
+) -> None:
+    """B1-AC2: the real payload, not just the request object, carries the draft."""
+    from app.models import StoryPhase, StoryResult, StorySegment
+
+    state, base_url = stub_server
+    adapter = make_adapter(base_url, lambda seconds: None)
+    previous = StoryResult(
+        title="上一版山谷",
+        language="zh-TW",
+        segments=(
+            StorySegment(0, "上一版開頭，小鹿在溪邊停下腳步。", StoryPhase.OPENING, 20),
+            StorySegment(1, "上一版中段，溪水繞過石頭。", StoryPhase.EXPLORATION, 45),
+            StorySegment(2, "上一版後段，雲收起顏色。", StoryPhase.WINDING_DOWN, 25),
+            StorySegment(3, "上一版結尾，燈光落在窗邊。", StoryPhase.ENDING, 10),
+        ),
+    )
+    request = StoryRequest(
+        "森林",
+        previous_draft=previous,
+        revision_notes=("收尾太快，請多留一點安靜。",),
+    )
+    adapter.generate(request, authorization=authorization(base_url))
+
+    prompt = state.calls[0][2]["messages"][0]["content"]
+    assert "【上一版完整草稿" in prompt
+    assert "上一版中段，溪水繞過石頭。" in prompt
+    assert "收尾太快，請多留一點安靜。" in prompt
+    assert "【上一版完整草稿" not in state.calls[0][2]["messages"][1]["content"]
+
+
+def test_revision_payload_does_not_leak_when_no_previous_draft(stub_server):
+    """B1-AC5: the first draft request gains no new prompt section."""
+    state, base_url = stub_server
+    adapter = make_adapter(base_url, lambda seconds: None)
+    adapter.generate(StoryRequest("森林"), authorization=authorization(base_url))
+    assert "【上一版完整草稿" not in state.calls[0][2]["messages"][0]["content"]

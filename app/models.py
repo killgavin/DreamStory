@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, is_dataclass
 import hashlib
 import json
+import math
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
@@ -518,12 +519,14 @@ class StoryPlan:
                 object.__setattr__(self, "bedtime_template", BedtimeTemplate(self.bedtime_template))
             except ValueError as exc:
                 raise ContractError("unsupported bedtime template") from exc
-        for name, bound in (("peak_position", 0.70), ("resolution_position", 0.75)):
+        for name, bound in (("peak_position", 1.0), ("resolution_position", 1.0)):
             value = getattr(self, name)
             if value is None:
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ContractError(f"story plan {name} must be a number")
+            if not math.isfinite(float(value)):
+                raise ContractError(f"story plan {name} must be a finite number")
             if not 0 < float(value) <= bound:
                 raise ContractError(f"story plan {name} must be within (0, {bound}]")
             object.__setattr__(self, name, float(value))
@@ -577,6 +580,10 @@ class StoryRequest:
     revision_notes: tuple[str, ...] = ()
     narrative_style: str | None = None
     plan: StoryPlan | None = None
+    # In-memory revision input only: the previous draft is passed to the writer
+    # prompt and hashed into the revision cache identity. It is never persisted
+    # and never added to manifests.
+    previous_draft: StoryResult | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not 1 <= len(self.topic.strip()) <= 100:
@@ -604,6 +611,8 @@ class StoryRequest:
             raise ContractError("research is only valid for idiom stories")
         if self.plan is not None and not isinstance(self.plan, StoryPlan):
             raise ContractError("plan must use the shared story plan contract")
+        if self.previous_draft is not None and not isinstance(self.previous_draft, StoryResult):
+            raise ContractError("previous_draft must use the shared story result contract")
         notes = tuple(self.revision_notes)
         if any(not isinstance(item, str) or not item.strip() for item in notes):
             raise ContractError("revision notes must be nonempty strings")

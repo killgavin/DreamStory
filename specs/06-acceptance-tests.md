@@ -114,3 +114,24 @@
 | LDIAG-07 | 失敗生成工作重試成功 | 重試前清除舊錯誤診斷；成功草稿不殘留前次失敗資訊 |
 
 以上案例只使用 loopback stub、假 opener 與 fake credentials，不呼叫真實 LLM/Azure API。
+
+## 睡前敘事品質補充驗收（2026-12-17）
+
+範圍與決策見 `specs/35-bedtime-narrative-quality.md`；測試證據見 `docs/validation/2026-12-17-bedtime-narrative-quality.md`。
+
+| Case ID | 情境 | 預期 |
+|---|---|---|
+| BNQ-01 | 連續三輪修稿，Fake 依序回傳 A、B、C | 第 1 輪 `previous_draft` 為 None；第 2 輪只含 A、第 3 輪只含 B；不重送更早稿 |
+| BNQ-02 | 原創與成語寫作 prompt 組裝 | 兩者皆含完整前稿與審查理由；成語一般／睡前各維持自己的模式規則；首稿不含前稿區塊 |
+| BNQ-03 | 修訂快取識別 | 同 base／attempt／notes、不同前稿 → 不同鍵；相同前稿穩定命中；無前稿時與舊鍵逐位元相同 |
+| BNQ-04 | 零衝突模板（goodnight_tour／circular_repeat／go_and_return） | 可無 `small_problem`、無位置、無 `refrain` 仍為合法規劃；`small_problem` 模板仍必須有小問題 |
+| BNQ-05 | 0／1／7 位角色與 80/10/5/5 階段比例 | 不退件；非法角色元素、亂序或缺漏階段仍報錯，不得 PASS |
+| BNQ-06 | 純文字統計（的密度／長句／重複句）與開頭 meta | 統計不進入修稿理由、不單獨退件；開頭 meta 仍觸發修稿 |
+| BNQ-07 | 成語睡前五層一致性 | planner／writer／reviewer／guardrail／formatter 皆指向 `winding_down` 帶出、`ending` 安頓 |
+| BNQ-08 | 一般成語隔離 | 不套睡前規劃、仍查證、未查證不得 PASS；bridge 與現代例子保留 |
+| BNQ-09 | 舊資料 | 舊 manifest、舊 plan（含 0.9 位置）、無 music、匯入／編輯無 `phase` 文字皆可載入並執行 |
+| BNQ-10 | 版本與快取 | `plan-review-v5` 與 v4 鍵不同；舊 job 重試沿用原 plan、`plan_calls` 為 0 |
+| BNQ-11 | prompt 白名單與打包 | 磁碟 prompt 檔與白名單一致；`DreamStory.spec` 以目錄整包帶入 |
+| BNQ-12 | 審查合約與呼叫上限 | JSON 合約不變、無 SUGGESTION；原創 7／成語睡前 7／成語一般 8 不變 |
+
+以上全部使用 Fake／stub 與本機 HTTP stub，不呼叫真實 LLM／Azure API。Narrative 與 Listening Validation 已由使用者於 2026-12-17 實聽新版驗收通過；正式新舊 A/B 對照未執行（NOT RUN），不得宣稱完成。

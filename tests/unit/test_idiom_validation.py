@@ -118,7 +118,7 @@ def test_bedtime_idiom_prompt_is_versioned_and_schema_requires_phase_tags() -> N
     schema = idiom_json_schema(require_phases=True)
     segments = schema["properties"]["segments"]
 
-    assert "20%／45%／25%／10%" in prompt
+    assert "15/45/25/15" in prompt
     assert "直接寓意" in prompt and "睡前" in prompt and "【研究資料" not in prompt
     assert "idiom_bedtime_story_v1.txt" in prompt or "opening" in prompt
     assert segments["items"]["required"] == ["index", "text", "phase"]
