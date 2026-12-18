@@ -17,6 +17,7 @@ from app.audio.bgm import BGM_VERSION, resolve_music_cue
 from app.audio.processor import AudioProcessor
 from app.audio.profile import (
     BEDTIME_AUDIO_PROFILE_VERSION,
+    StageProsody,
     chunk_trailing_silence_ms,
     effective_rate,
     stage_prosody,
@@ -30,7 +31,13 @@ from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
 from app.core.request_router import RequestRouter
 from app.core.state import transition_job
 from app.tts.calibration import AUDIO_METADATA_FILENAME, LONG_SILENCE_THRESHOLD_SEC
-from app.llm.adapter import LLMGenerationService, OpenAICompatibleAdapter, RemoteAuthorization
+from app.llm.adapter import (
+    LLMError,
+    LLMErrorCode,
+    LLMGenerationService,
+    OpenAICompatibleAdapter,
+    RemoteAuthorization,
+)
 from app.llm.fake import FakeLLMAdapter
 from app.security.llm_credentials import LLMCredentialResolver
 from app.security.azure_speech_credentials import resolve_azure_region
@@ -92,6 +99,14 @@ from app.story.planning import (
     substantive_text_reasons,
 )
 from app.story.prompts import story_processor_version
+from app.story.prosody import (
+    PROSODY_VERSION,
+    parse_prosody_plan,
+    prosody_system_prompt,
+    prosody_user_prompt,
+    segment_prosody_spans,
+    story_snapshot_hash,
+)
 from app.story.text_format import (
     TEXT_FORMAT_VERSION_CURRENT,
     canonical_story_text,
@@ -790,8 +805,6 @@ class JobRunner:
             if self.story_service is None:
                 remote_settings = replace(self.settings.llm, allow_remote=True)
                 if authorization is None or not authorization.permits(remote_settings):
-                    from app.llm.adapter import LLMError, LLMErrorCode
-
                     raise LLMError(
                         LLMErrorCode.COST_POLICY_BLOCKED,
                         "remote generation requires explicit per-call authorization and verified NT$0 cost",
@@ -828,6 +841,13 @@ class JobRunner:
             self.jobs.save_generated_story(job_id, story)
             self.jobs.transition(job_id, JobState.VALIDATING)
             self._save_story_review(job_id, progress, final_review=final_review)
+            self._plan_sentence_prosody(
+                job_id,
+                authorization=authorization,
+                story_service=service,
+                progress=progress,
+                cancel_event=cancel_event,
+            )
             ready = self.jobs.transition(job_id, JobState.DRAFT_READY)
             progress({"job_id": job_id, "state": JobState.DRAFT_READY.value, "message": "故事草稿已產生，可編輯後產生語音"})
             return self._draft_outcome(ready)
@@ -837,6 +857,71 @@ class JobRunner:
         except Exception as exc:
             self._mark_failed(job_id, None, self._error_code(exc), self._error_detail(exc), self._error_diagnostics(exc))
             raise
+
+    def _plan_sentence_prosody(
+        self,
+        job_id: str,
+        *,
+        authorization: RemoteAuthorization | None,
+        story_service: LLMGenerationService,
+        progress: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> None:
+        """One sparse annotation call on the final story; failure falls back.
+
+        Core logic: annotations bind to the saved snapshot hash, so edits
+        invalidate them automatically. Any provider/parse failure keeps
+        the stage-only profile instead of blocking the draft. Cancellation
+        is never a fallback: a set cancel event or an LLM CANCELLED error
+        propagates as JobCancelled so the job ends CANCELLED, not
+        DRAFT_READY.
+        """
+        if not self.settings.audio.sentence_prosody_enabled:
+            return
+        manifest = self.jobs.load(job_id)
+        if manifest.story is None or manifest.prosody is not None:
+            return
+        if cancel_event.is_set():
+            raise JobCancelled("cancel requested")
+        progress({
+            "job_id": job_id,
+            "state": JobState.VALIDATING.value,
+            "message": "規劃句級朗讀韻律",
+        })
+        try:
+            raw = story_service.complete_json(
+                prosody_system_prompt(
+                    bedtime=manifest.request.effective_narrative_style
+                    is NarrativeStyle.BEDTIME
+                ),
+                prosody_user_prompt(manifest.story),
+                authorization=authorization,
+                cancel_event=cancel_event,
+            )
+            if cancel_event.is_set():
+                raise JobCancelled("cancel requested")
+            plan = parse_prosody_plan(raw, manifest.story, manifest.text_format_version)
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            # The provider reports cooperative cancellation as an
+            # LLMError(CANCELLED), and a cancel can also land while a
+            # generic failure is in flight; neither may be swallowed
+            # into the stage-only fallback.
+            if cancel_event.is_set() or (
+                isinstance(exc, LLMError) and exc.code is LLMErrorCode.CANCELLED
+            ):
+                raise JobCancelled("cancel requested") from None
+            progress({
+                "job_id": job_id,
+                "state": JobState.VALIDATING.value,
+                "message": "句級韻律標註失敗，改用階段韻律",
+            })
+            return
+        if cancel_event.is_set():
+            raise JobCancelled("cancel requested")
+        if plan.annotations:
+            self.jobs.save_prosody_plan(job_id, plan)
 
     def _plan_story_job(
         self,
@@ -1255,7 +1340,47 @@ class JobRunner:
                 )
                 prosody = stage_prosody(segment.phase) if bedtime_profile else None
                 segment_gains_db.append(prosody.gain_db if prosody else 0.0)
-                if prosody is not None:
+                # Sentence prosody applies on top of the stage baseline
+                # (neutral baseline in standard mode). Annotations only
+                # apply to the exact snapshot they were planned for; any
+                # edit or legacy manifest falls back to stage-only.
+                base_prosody = prosody or StageProsody(1.0, 0.0, 0.0, 450, 280, 0)
+                sentence_spans = ()
+                if (
+                    self.settings.audio.sentence_prosody_enabled
+                    and manifest.prosody is not None
+                    # Annotations from another prosody version use unit
+                    # ids from older segmentation rules; fall back to
+                    # the stage profile instead of rebinding them.
+                    and manifest.prosody.version == PROSODY_VERSION
+                    and manifest.story is not None
+                    and index < len(manifest.story.segments)
+                    and manifest.story.segments[index].text == segment.text
+                    and manifest.prosody.story_sha256
+                    == story_snapshot_hash(manifest.story, manifest.text_format_version)
+                ):
+                    sentence_spans = segment_prosody_spans(
+                        manifest.prosody,
+                        manifest.story,
+                        index,
+                        user_rate=manifest.request.rate,
+                        base=base_prosody,
+                        contour_enabled=self.settings.audio.prosody_contour_enabled,
+                    )
+                if sentence_spans:
+                    tts_request = replace(
+                        tts_request,
+                        rate=effective_rate(manifest.request.rate, base_prosody),
+                        pitch_percent=base_prosody.pitch_percent,
+                        # Sentence pauses are explicit breaks in the spans;
+                        # Sentenceboundary silence would stack on top.
+                        sentence_silence_ms=0,
+                        comma_silence_ms=base_prosody.comma_silence_ms,
+                        trailing_silence_ms=base_prosody.paragraph_silence_ms,
+                        prosody_spans=sentence_spans,
+                        prosody_version=PROSODY_VERSION,
+                    )
+                elif prosody is not None:
                     tts_request = replace(
                         tts_request,
                         rate=effective_rate(manifest.request.rate, prosody),
@@ -1268,17 +1393,20 @@ class JobRunner:
                 # request never has to return minutes of audio inside the
                 # HTTP timeout; each chunk caches and retries on its own.
                 chunks = split_tts_request(tts_request)
-                if len(chunks) > 1 and prosody is not None:
+                if len(chunks) > 1 and (prosody is not None or sentence_spans):
                     # Paragraph pause after the last chunk only; earlier
                     # chunks get the sentence/comma pause their ending
                     # punctuation calls for, so boundaries do not run on.
+                    # A sentence-prosody pause on the boundary replaces
+                    # (never stacks with) that punctuation pause.
                     chunks = [
                         replace(
                             chunk,
                             request=replace(
                                 chunk.request,
-                                trailing_silence_ms=chunk_trailing_silence_ms(
-                                    chunk.text, prosody
+                                trailing_silence_ms=max(
+                                    chunk_trailing_silence_ms(chunk.text, base_prosody),
+                                    chunk.pause_extra_ms,
                                 ),
                             ),
                         )
@@ -1289,17 +1417,30 @@ class JobRunner:
                 def mock_chunk_duration(chunk) -> float:
                     share = len(chunk.text) / max(len(segment.text), 1)
                     base = segment_duration * share
-                    if prosody is None:
+                    if prosody is None and not sentence_spans:
                         return base
                     # Slower stage rate stretches speech; SSML pauses add
                     # on top.  Mock duration mirrors both so offline
                     # verification measures the same shape as Azure output.
-                    stretched = base * (manifest.request.rate / chunk.request.rate)
+                    if chunk.request.prosody_spans:
+                        weighted = sum(
+                            (span.end - span.start) / span.rate
+                            for span in chunk.request.prosody_spans
+                        )
+                        covered = sum(
+                            span.end - span.start for span in chunk.request.prosody_spans
+                        )
+                        rest = max(len(chunk.text) - covered, 0) / chunk.request.rate
+                        effective = len(chunk.text) / max(weighted + rest, 1e-9)
+                    else:
+                        effective = chunk.request.rate
+                    stretched = base * (manifest.request.rate / effective)
                     pauses = (
                         sum(chunk.text.count(mark) for mark in "。！？!?…")
                         * chunk.request.sentence_silence_ms
                         + sum(chunk.text.count(mark) for mark in "，、；：,;:")
                         * chunk.request.comma_silence_ms
+                        + sum(span.pause_after_ms for span in chunk.request.prosody_spans)
                         + chunk.request.trailing_silence_ms
                     ) / 1000.0
                     return stretched + pauses
@@ -1314,9 +1455,10 @@ class JobRunner:
                     else:
                         parameters = {"region": selected_region, "output_format": "riff-24khz-16bit-mono-pcm"}
                         cache_version = "azure-rest-v1"
-                    if prosody is not None:
+                    if prosody is not None or chunk.request.prosody_spans:
                         # Prosody is part of audio identity; standard-mode
-                        # parameters stay byte-identical to the legacy key.
+                        # parameters stay byte-identical to the legacy key
+                        # when no sentence prosody applies.
                         parameters = {
                             **parameters,
                             "audio_profile": BEDTIME_AUDIO_PROFILE_VERSION,
@@ -1325,6 +1467,17 @@ class JobRunner:
                             "comma_silence_ms": chunk.request.comma_silence_ms,
                             "trailing_silence_ms": chunk.request.trailing_silence_ms,
                         }
+                        if chunk.request.prosody_spans:
+                            parameters = {
+                                **parameters,
+                                "sentence_prosody": PROSODY_VERSION,
+                                "prosody_spans": [
+                                    [s.start, s.end, s.rate, s.pitch_percent,
+                                     s.pause_after_ms, s.contour]
+                                    for s in chunk.request.prosody_spans
+                                ],
+                                "prosody_pause_extra_ms": chunk.pause_extra_ms,
+                            }
                     chunk_keys.append(
                         self.cache.tts_key(
                             chunk.text,

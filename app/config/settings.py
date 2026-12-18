@@ -147,6 +147,8 @@ class AudioSettings:
     long_silence_warning_sec: float = 8.0
     background_music_enabled: bool = True
     background_music_volume_db: float = BACKGROUND_MUSIC_VOLUME_DB_DEFAULT
+    sentence_prosody_enabled: bool = True
+    prosody_contour_enabled: bool = False
 
     def __post_init__(self) -> None:
         if self.bitrate_kbps != 128 or self.sample_rate_hz != 44100 or self.channels != 1:
@@ -155,6 +157,10 @@ class AudioSettings:
             raise SettingsError("audio timing settings must be positive")
         if not isinstance(self.background_music_enabled, bool):
             raise SettingsError("background_music_enabled must be a boolean")
+        if not isinstance(self.sentence_prosody_enabled, bool):
+            raise SettingsError("sentence_prosody_enabled must be a boolean")
+        if not isinstance(self.prosody_contour_enabled, bool):
+            raise SettingsError("prosody_contour_enabled must be a boolean")
         volume_db = self.background_music_volume_db
         if isinstance(volume_db, bool) or not isinstance(volume_db, (int, float)):
             raise SettingsError("background_music_volume_db must be a number")

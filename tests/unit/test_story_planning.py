@@ -246,9 +246,12 @@ def test_structure_review_parse_and_call_counts() -> None:
     assert not passed and reasons
     with pytest.raises(StoryPlanError):
         parse_structure_review('{"status":"UNVERIFIED","reasons":[]}')
-    assert max_remote_llm_calls(StoryKind.ORIGINAL) == 7
-    assert max_remote_llm_calls(StoryKind.IDIOM) == 8
-    assert max_remote_llm_calls(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == 7
+    assert max_remote_llm_calls(StoryKind.ORIGINAL) == 8
+    assert max_remote_llm_calls(StoryKind.IDIOM) == 9
+    assert max_remote_llm_calls(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == 8
+    assert max_remote_llm_calls(StoryKind.ORIGINAL, sentence_prosody_enabled=False) == 7
+    assert max_remote_llm_calls(StoryKind.IDIOM, sentence_prosody_enabled=False) == 8
+    assert "句級韻律標註 1 次" in remote_call_breakdown(StoryKind.ORIGINAL)
     assert "成語查證 1 次" in remote_call_breakdown(StoryKind.IDIOM)
     assert "查證" not in remote_call_breakdown(StoryKind.IDIOM, NarrativeStyle.BEDTIME)
 
@@ -1542,11 +1545,11 @@ def test_prompt_whitelist_and_packaging_cover_every_active_file() -> None:
 
 
 def test_review_contract_and_call_budget_are_unchanged() -> None:
-    """B3-AC5: the JSON contract and 7/8 logical call caps stay put."""
+    """Review JSON contract stays; call caps are 8/8/9 with prosody."""
     assert parse_structure_review('{"status":"PASS","reasons":[]}') == (True, ())
-    assert max_remote_llm_calls(StoryKind.ORIGINAL) == 7
-    assert max_remote_llm_calls(StoryKind.IDIOM) == 8
-    assert max_remote_llm_calls(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == 7
+    assert max_remote_llm_calls(StoryKind.ORIGINAL) == 8
+    assert max_remote_llm_calls(StoryKind.IDIOM) == 9
+    assert max_remote_llm_calls(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == 8
     review = load_prompt("story_structure_review_v1.txt")
     assert '{"status":"PASS|NEEDS_REVISION","reasons":["..."]}' in review
     assert "SUGGESTION" not in review

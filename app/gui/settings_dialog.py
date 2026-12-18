@@ -115,6 +115,8 @@ class SettingsDialog:
         self.background_music = BooleanVar(value=settings.audio.background_music_enabled)
         self.background_music_volume = DoubleVar(value=settings.audio.background_music_volume_db)
         self.background_music_volume_label = StringVar()
+        self.sentence_prosody = BooleanVar(value=settings.audio.sentence_prosody_enabled)
+        self.prosody_contour = BooleanVar(value=settings.audio.prosody_contour_enabled)
         self._refresh_background_music_volume_label()
         self.status = StringVar(value="API Key 只保存在 Windows 使用者環境變數；一般設定儲存不會儲存 Key。")
         self.model_options: tuple[str, ...] = ()
@@ -309,6 +311,14 @@ class SettingsDialog:
             row=0, column=1, sticky="w", padx=(8, 0)
         )
         self._refresh_background_music_volume_state()
+        ttk.Checkbutton(
+            story, text="句級朗讀韻律（定稿後多一次 LLM 標註，句內語速起伏）",
+            variable=self.sentence_prosody,
+        ).grid(row=4, column=1, sticky="w", pady=3)
+        ttk.Checkbutton(
+            story, text="音高輪廓 contour（實驗，預設關閉）",
+            variable=self.prosody_contour,
+        ).grid(row=5, column=1, sticky="w", pady=3)
 
         add_scroll_binding(scroll_frame)
 
@@ -642,6 +652,8 @@ class SettingsDialog:
                 audio=replace(
                     self.settings.audio,
                     background_music_enabled=bool(getattr(self, "background_music", None).get()) if getattr(self, "background_music", None) is not None else self.settings.audio.background_music_enabled,
+                    sentence_prosody_enabled=bool(getattr(self, "sentence_prosody", None).get()) if getattr(self, "sentence_prosody", None) is not None else self.settings.audio.sentence_prosody_enabled,
+                    prosody_contour_enabled=bool(getattr(self, "prosody_contour", None).get()) if getattr(self, "prosody_contour", None) is not None else self.settings.audio.prosody_contour_enabled,
                     background_music_volume_db=(
                         float(round(float(self.background_music_volume.get())))
                         if getattr(self, "background_music_volume", None) is not None

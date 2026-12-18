@@ -143,26 +143,36 @@ def is_idiom_bedtime(story_kind: StoryKind | str, narrative_style: NarrativeStyl
 def max_remote_llm_calls(
     story_kind: StoryKind | str,
     narrative_style: NarrativeStyle | str = NarrativeStyle.STANDARD,
+    *,
+    sentence_prosody_enabled: bool = True,
 ) -> int:
     """Worst-case logical LLM calls for one generate operation.
 
-    Plan 1 + writing up to 3 + structure review up to 3 = 7. Only standard
-    idiom adds one research call = 8; idiom bedtime is direct metaphor and
-    does not research, so it stays at 7 like original.
+    Plan 1 + writing up to 3 + structure review up to 3 = 7, plus one
+    sentence-prosody annotation call on the final story = 8. Only standard
+    idiom adds one research call = 9; idiom bedtime does not research.
+    With sentence prosody disabled the historical 7/7/8 bound applies.
     """
+    calls = 8 if sentence_prosody_enabled else 7
     if StoryKind(story_kind) is StoryKind.IDIOM and not is_idiom_bedtime(story_kind, narrative_style):
-        return 8
-    return 7
+        calls += 1
+    return calls
 
 
 def remote_call_breakdown(
     story_kind: StoryKind | str,
     narrative_style: NarrativeStyle | str = NarrativeStyle.STANDARD,
+    *,
+    sentence_prosody_enabled: bool = True,
 ) -> str:
     """Human-readable worst-case call breakdown for the confirmation dialog."""
+    parts = []
     if StoryKind(story_kind) is StoryKind.IDIOM and not is_idiom_bedtime(story_kind, narrative_style):
-        return "成語查證 1 次、故事規劃 1 次、寫作最多 3 次、架構審查最多 3 次"
-    return "故事規劃 1 次、寫作最多 3 次、架構審查最多 3 次"
+        parts.append("成語查證 1 次")
+    parts.extend(["故事規劃 1 次", "寫作最多 3 次", "架構審查最多 3 次"])
+    if sentence_prosody_enabled:
+        parts.append("句級韻律標註 1 次")
+    return "、".join(parts)
 
 
 def planning_system_prompt() -> str:

@@ -170,7 +170,7 @@ def test_azure_adapter_without_key_fails_before_network(tmp_path):
     assert not (tmp_path / "never-created.wav").exists()
 
 
-@pytest.mark.parametrize("rate", [0.69, 1.01])  # stage-factored bedtime rate may reach 0.75
+@pytest.mark.parametrize("rate", [0.69, 1.11])  # stage/sentence-factored rate may reach 0.75-1.05
 def test_tts_contract_rejects_rate_outside_allowed_bounds(rate):
     with pytest.raises(ValueError, match="rate"):
         TTSRequest("故事", rate=rate)

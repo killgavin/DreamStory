@@ -12,7 +12,7 @@ import wave
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app.models import PronunciationOverride, TTSRequest
+from app.models import PronunciationOverride, TTSProsodySpan, TTSRequest
 from app.tts.errors import TTSValidationError
 
 MAX_TTS_CHUNK_CHARS = 500
@@ -30,6 +30,10 @@ class TTSChunk:
     start: int
     end: int
     request: TTSRequest
+    #: Sentence-prosody pause landing exactly on this chunk boundary; the
+    #: caller adds it to the chunk trailing silence instead of an SSML
+    #: break, so it never stacks with Tailing-exact.
+    pause_extra_ms: int = 0
 
     @property
     def text(self) -> str:
@@ -143,10 +147,26 @@ def split_tts_request(
             for item in overrides
             if start <= item.start and item.end <= end
         )
+        local_spans = []
+        pause_extra = 0
+        for span in request.prosody_spans:
+            if span.end <= start or span.start >= end:
+                continue
+            clipped_start = max(span.start, start) - start
+            clipped_end = min(span.end, end) - start
+            pause = span.pause_after_ms if span.end < end else 0
+            if span.end == end and end < len(text):
+                pause_extra = max(pause_extra, span.pause_after_ms)
+            local_spans.append(TTSProsodySpan(
+                clipped_start, clipped_end, span.rate, span.pitch_percent,
+                pause_after_ms=pause,
+                contour=span.contour if span.start >= start and span.end <= end else None,
+            ))
         chunk_request = replace(
-            request, text=text[start:end], pronunciation_overrides=local
+            request, text=text[start:end], pronunciation_overrides=local,
+            prosody_spans=tuple(local_spans),
         )
-        chunks.append(TTSChunk(len(chunks), start, end, chunk_request))
+        chunks.append(TTSChunk(len(chunks), start, end, chunk_request, pause_extra))
     return chunks
 
 

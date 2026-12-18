@@ -17,13 +17,16 @@ class FakeLLMAdapter:
                  research_response: Mapping[str, object] | str | None = None,
                  review_response: Mapping[str, object] | str | None = None,
                  plan_response: Mapping[str, object] | str | None = None,
-                 structure_review_response: Mapping[str, object] | str | None = None) -> None:
+                 structure_review_response: Mapping[str, object] | str | None = None,
+                 prosody_response: Mapping[str, object] | str | None = None) -> None:
         self.response = response
         self.polish_transform = polish_transform or (lambda text: text.strip())
         self.research_response = research_response
         self.review_response = review_response
         self.plan_response = plan_response
         self.structure_review_response = structure_review_response
+        self.prosody_response = prosody_response
+        self.prosody_calls: list[str] = []
         self.calls: list[tuple[StoryRequest, tuple[str, ...]]] = []
         self.polish_calls: list[str] = []
         self.research_calls: list[str] = []
@@ -139,6 +142,19 @@ class FakeLLMAdapter:
         """Answer planning/review prompts with deterministic offline fixtures."""
         if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
             raise LLMError(LLMErrorCode.CANCELLED, "operation cancelled; caller may retain the source version")
+        if "朗讀導演" in system_prompt:
+            self.prosody_calls.append(user_prompt)
+            if self.prosody_response is not None:
+                payload = self.prosody_response
+                return payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+            # Sparse deterministic fixture: annotate the first sentence of
+            # each segment slower/reassuring so offline flows exercise spans.
+            import re as _re
+            ids = _re.findall(r'"unit_id": "(s\d+-0)"', user_prompt)
+            return json.dumps({"schema_version": 1, "annotations": [
+                {"unit_id": unit_id, "intent": "reassuring", "pace": "slower",
+                 "pause_after": "brief"} for unit_id in ids
+            ]}, ensure_ascii=False)
         if "故事規劃助手" in system_prompt:
             self.plan_calls.append(user_prompt)
             if self.plan_response is not None:

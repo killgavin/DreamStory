@@ -1041,6 +1041,90 @@ class PronunciationRevisionPlan:
         object.__setattr__(self, "regenerate_segment_indices", regenerate)
 
 
+PROSODY_INTENTS = frozenset({"calm", "discovery", "curious", "reflective", "reassuring", "ending"})
+PROSODY_PACES = frozenset({"default", "slightly_quicker", "slower"})
+PROSODY_PAUSES = frozenset({"default", "brief", "reveal"})
+
+
+@dataclass(frozen=True)
+class ProsodyAnnotation:
+    """One sparse sentence/clause narration annotation from the LLM.
+
+    Core logic: the model only picks a program-assigned unit id plus
+    semantic labels; Python maps labels to numeric SSML parameters, so
+    untrusted output can never inject SSML or extreme values.
+    """
+
+    unit_id: str
+    intent: str = "calm"
+    pace: str = "default"
+    pause_after: str = "default"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.unit_id, str) or not self.unit_id.strip():
+            raise ContractError("prosody unit_id is required")
+        if self.intent not in PROSODY_INTENTS:
+            raise ContractError("unsupported prosody intent")
+        if self.pace not in PROSODY_PACES:
+            raise ContractError("unsupported prosody pace")
+        if self.pause_after not in PROSODY_PAUSES:
+            raise ContractError("unsupported prosody pause")
+
+
+@dataclass(frozen=True)
+class ProsodyPlan:
+    """Sentence-prosody annotations bound to one exact story snapshot."""
+
+    version: str
+    story_sha256: str
+    annotations: tuple[ProsodyAnnotation, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise ContractError("prosody version is required")
+        _validate_sha256(self.story_sha256, "prosody story_sha256")
+        annotations = tuple(self.annotations)
+        if any(not isinstance(item, ProsodyAnnotation) for item in annotations):
+            raise ContractError("prosody annotations are invalid")
+        if len({item.unit_id for item in annotations}) != len(annotations):
+            raise ContractError("prosody annotations cannot repeat a unit")
+        object.__setattr__(self, "annotations", annotations)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "ProsodyPlan":
+        return cls(
+            version=value["version"],
+            story_sha256=value["story_sha256"],
+            annotations=tuple(
+                ProsodyAnnotation(**item) for item in value.get("annotations", ())
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class TTSProsodySpan:
+    """Absolute-rate SSML span inside one TTS request text."""
+
+    start: int
+    end: int
+    rate: float
+    pitch_percent: float = 0.0
+    pause_after_ms: int = 0
+    contour: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.start, bool) or isinstance(self.end, bool) or not 0 <= self.start < self.end:
+            raise ContractError("prosody span offsets are invalid")
+        if isinstance(self.rate, bool) or not 0.7 <= float(self.rate) <= 1.1:
+            raise ContractError("prosody span rate must be between 0.70 and 1.10")
+        if isinstance(self.pitch_percent, bool) or not -20.0 <= float(self.pitch_percent) <= 20.0:
+            raise ContractError("prosody span pitch_percent is invalid")
+        if isinstance(self.pause_after_ms, bool) or not isinstance(self.pause_after_ms, int) or not 0 <= self.pause_after_ms <= 5000:
+            raise ContractError("prosody span pause_after_ms is invalid")
+        if self.contour is not None and (not isinstance(self.contour, str) or not self.contour.strip()):
+            raise ContractError("prosody span contour is invalid")
+
+
 @dataclass(frozen=True)
 class TTSRequest:
     text: str
@@ -1058,6 +1142,8 @@ class TTSRequest:
     sentence_silence_ms: int = 0
     comma_silence_ms: int = 0
     trailing_silence_ms: int = 0
+    prosody_spans: tuple[TTSProsodySpan, ...] = ()
+    prosody_version: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or not self.text:
@@ -1070,8 +1156,8 @@ class TTSRequest:
             raise ContractError("voice_id is required")
         # User-facing rate stays 0.80-1.00 (JobRequest); a TTSRequest rate
         # may already carry a bedtime stage factor, clamped at 0.75 there.
-        if isinstance(self.rate, bool) or not 0.7 <= float(self.rate) <= 1.0:
-            raise ContractError("rate must be between 0.70 and 1.00")
+        if isinstance(self.rate, bool) or not 0.7 <= float(self.rate) <= 1.1:
+            raise ContractError("rate must be between 0.70 and 1.10")
         if isinstance(self.pitch_percent, bool) or not -20.0 <= float(self.pitch_percent) <= 20.0:
             raise ContractError("pitch_percent must be between -20 and 20")
         for name in ("sentence_silence_ms", "comma_silence_ms", "trailing_silence_ms"):
@@ -1082,6 +1168,15 @@ class TTSRequest:
             raise ContractError("TTS output_format must be wav or mp3")
         if not self.pronunciation_transform_version.strip():
             raise ContractError("pronunciation_transform_version is required")
+        spans = tuple(self.prosody_spans)
+        if any(not isinstance(item, TTSProsodySpan) for item in spans):
+            raise ContractError("prosody spans must use the shared contract")
+        if any(item.end > len(self.text) for item in spans):
+            raise ContractError("prosody span exceeds request text")
+        ordered = sorted(spans, key=lambda item: (item.start, item.end))
+        if any(left.end > right.start for left, right in zip(ordered, ordered[1:])):
+            raise ContractError("prosody spans cannot overlap")
+        object.__setattr__(self, "prosody_spans", ordered)
         overrides = tuple(self.pronunciation_overrides)
         if any(not isinstance(item, PronunciationOverride) for item in overrides):
             raise ContractError("TTS pronunciation overrides must use the shared contract")
@@ -1252,6 +1347,7 @@ class JobManifest:
     # already embeds the separators); 2 = one paragraph per segment,
     # blank-line join.  See app/story/text_format.py for the contract.
     text_format_version: int = 1
+    prosody: ProsodyPlan | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -1345,6 +1441,10 @@ class JobManifest:
             object.__setattr__(self, "background_music_cue", MusicCue.from_dict(self.background_music_cue))
         if self.background_music_cue is not None and not isinstance(self.background_music_cue, MusicCue):
             raise ContractError("background_music_cue must use the music cue contract")
+        if isinstance(self.prosody, Mapping):
+            object.__setattr__(self, "prosody", ProsodyPlan.from_dict(self.prosody))
+        if self.prosody is not None and not isinstance(self.prosody, ProsodyPlan):
+            raise ContractError("prosody must use the prosody plan contract")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1380,6 +1480,7 @@ class JobManifest:
             "background_music_volume_db": self.background_music_volume_db,
             "background_music_cue": to_primitive(self.background_music_cue),
             "text_format_version": self.text_format_version,
+            "prosody": to_primitive(self.prosody),
         }
 
     @classmethod
@@ -1433,6 +1534,10 @@ class JobManifest:
                 if isinstance(value.get("background_music_cue"), Mapping) else None
             ),
             text_format_version=value.get("text_format_version", 1),
+            prosody=(
+                ProsodyPlan.from_dict(value["prosody"])
+                if isinstance(value.get("prosody"), Mapping) else None
+            ),
         )
 
 

@@ -54,6 +54,7 @@ _PROMPT_FILES = frozenset({
     "review_v1.txt",
     "polish_v1.txt",
     "pronunciation_review_v1.txt",
+    "prosody_v1.txt",
     "idiom_story_v1.txt",
     "idiom_story_v2.txt",
     "idiom_bedtime_story_v1.txt",

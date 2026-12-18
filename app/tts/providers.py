@@ -62,6 +62,12 @@ def tts_cache_key(request: TTSRequest, adapter_version: str = ADAPTER_VERSION) -
     for name in ("sentence_silence_ms", "comma_silence_ms", "trailing_silence_ms"):
         if getattr(request, name):
             payload[name] = int(getattr(request, name))
+    if request.prosody_spans:
+        payload["prosody_version"] = request.prosody_version
+        payload["prosody_spans"] = [
+            [s.start, s.end, float(s.rate), float(s.pitch_percent), int(s.pause_after_ms), s.contour]
+            for s in request.prosody_spans
+        ]
     pronunciation_digest = canonical_pronunciation_digest(
         request.pronunciation_overrides, request.pronunciation_transform_version
     )
@@ -154,8 +160,60 @@ class MockTTSAdapter:
         return TTSResult(str(output_path), duration, cache_key, provider_request_id=None)
 
 
+def _fill_prosody_text(element, text: str, base: int, active) -> None:
+    """Fill one prosody element with text and its phoneme overrides.
+
+    Callers guarantee no active override crosses this element's range
+    (see _merge_pieces_for_overrides), so every override overlapping
+    the range is emitted whole, never clipped or dropped.
+    """
+    local = [item for item in active if base <= item.start and item.end <= base + len(text)]
+    element.text = text[: local[0].start - base] if local else text
+    for index, item in enumerate(local):
+        phoneme = SubElement(element, "phoneme", {"alphabet": "sapi", "ph": item.reading_bopomofo})
+        phoneme.text = item.matched_text
+        following = local[index + 1].start if index + 1 < len(local) else base + len(text)
+        phoneme.tail = text[item.end - base : following - base]
+
+
+def _merge_pieces_for_overrides(pieces, active):
+    """Merge adjacent prosody pieces an active phoneme override crosses.
+
+    A phoneme element must contain the whole matched word; clipping an
+    override at a span boundary would silently drop the user's reading.
+    Merging keeps the first piece's rate/pitch (the override starts
+    there), the last piece's trailing pause, and drops contour, whose
+    time-percentage curve no longer matches the merged length. Only the
+    conflicting range loses its finer prosody; the reading never does.
+    """
+    merged = list(pieces)
+    for item in active:
+        index = 0
+        while index < len(merged) - 1:
+            left, right = merged[index], merged[index + 1]
+            # Merge only when the shared boundary truly cuts through the
+            # override; a neighbouring piece the override merely overlaps
+            # (or starts/ends exactly at the boundary) keeps its prosody.
+            if item.start < left[1] < item.end:
+                merged[index:index + 2] = [(
+                    left[0], right[1], left[2], left[3], right[4], None,
+                )]
+                # Stay on the merged piece: the same override may still
+                # cross the next boundary.
+                continue
+            index += 1
+    return merged
+
+
 def build_azure_ssml(request: TTSRequest) -> str:
-    """Build escaped Azure-compatible SSML; this function performs no I/O."""
+    """Build escaped Azure-compatible SSML; this function performs no I/O.
+
+    Without sentence-prosody spans this is the legacy single-prosody form.
+    With spans, flat sibling prosody elements carry absolute rate/pitch per
+    sentence/clause (no nested-rate ambiguity), sentence pauses are
+    explicit breaks, and the caller zeroes Sentenceboundary silence so
+    pauses never stack.
+    """
     if request.provider is not TTSProvider.AZURE:
         raise TTSValidationError("Azure SSML requires provider=azure")
     rate_percent = round((float(request.rate) - 1.0) * 100)
@@ -170,29 +228,50 @@ def build_azure_ssml(request: TTSRequest) -> str:
         ("Comma-exact", request.comma_silence_ms),
         ("Tailing-exact", request.trailing_silence_ms),
     )
-    if any(value for _kind, value in silences):
+    if any(value for _kind, value in silences) or request.prosody_spans:
         root_attrs["xmlns:mstts"] = "https://www.w3.org/2001/mstts"
     root = Element("speak", root_attrs)
     voice = SubElement(root, "voice", {"name": request.voice_id})
     for kind, value in silences:
-        if value:
+        # 統一停頓契約：有句級 span 時 Sentenceboundary-exact 明確輸出
+        # 0ms（句停由 span 的 <break> 承擔），不靠省略推定預設值。
+        if value or (kind == "Sentenceboundary-exact" and request.prosody_spans):
             SubElement(voice, "mstts:silence", {"type": kind, "value": f"{int(value)}ms"})
     pitch = (
         f"{float(request.pitch_percent):+g}%"
         if float(request.pitch_percent)
         else f"{pitch_hz:+d}Hz"
     )
-    prosody = SubElement(voice, "prosody", {"rate": f"{rate_percent:+d}%", "pitch": pitch})
     active = sorted(
         (item for item in request.pronunciation_overrides if item.active),
         key=lambda item: (item.start, item.end),
     )
-    prosody.text = request.text[: active[0].start] if active else request.text
-    for index, item in enumerate(active):
-        phoneme = SubElement(prosody, "phoneme", {"alphabet": "sapi", "ph": item.reading_bopomofo})
-        phoneme.text = item.matched_text
-        following_start = active[index + 1].start if index + 1 < len(active) else len(request.text)
-        phoneme.tail = request.text[item.end : following_start]
+    if not request.prosody_spans:
+        prosody = SubElement(voice, "prosody", {"rate": f"{rate_percent:+d}%", "pitch": pitch})
+        _fill_prosody_text(prosody, request.text, 0, active)
+        return tostring(root, encoding="unicode", short_empty_elements=True)
+    cursor = 0
+    pieces: list[tuple[int, int, float, float, int, str | None]] = []
+    for span in request.prosody_spans:
+        if span.start > cursor:
+            pieces.append((cursor, span.start, float(request.rate), float(request.pitch_percent), 0, None))
+        pieces.append((span.start, span.end, float(span.rate), float(span.pitch_percent),
+                       int(span.pause_after_ms), span.contour))
+        cursor = span.end
+    if cursor < len(request.text):
+        pieces.append((cursor, len(request.text), float(request.rate), float(request.pitch_percent), 0, None))
+    pieces = _merge_pieces_for_overrides(pieces, active)
+    for start, end, rate, pitch_percent, pause_ms, contour in pieces:
+        attrs = {
+            "rate": f"{round((rate - 1.0) * 100):+d}%",
+            "pitch": f"{pitch_percent:+g}%",
+        }
+        if contour:
+            attrs["contour"] = contour
+        prosody = SubElement(voice, "prosody", attrs)
+        _fill_prosody_text(prosody, request.text[start:end], start, active)
+        if pause_ms and end < len(request.text):
+            SubElement(voice, "break", {"time": f"{pause_ms}ms"})
     return tostring(root, encoding="unicode", short_empty_elements=True)
 
 

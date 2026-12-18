@@ -33,6 +33,7 @@ from app.models import (
     PronunciationOverride,
     PronunciationRevisionPlan,
     ProcessingMode,
+    ProsodyPlan,
     ResearchVerificationStatus,
     ReviewStatus,
     SegmentRecord,
@@ -363,6 +364,7 @@ class JobStore:
             segments=records,
             source_text_sha256=snapshot_hash,
             storyboard=None,
+            prosody=None,
             text_format_version=TEXT_FORMAT_VERSION_CURRENT,
             updated_at=utc_now(),
         )
@@ -439,6 +441,17 @@ class JobStore:
         write_manifest(updated, self.manifest_path(job_id))
         return updated
 
+    def save_prosody_plan(self, job_id: str, plan: ProsodyPlan) -> JobManifest:
+        """Persist sentence-prosody annotations bound to the saved story."""
+        manifest = self.load(job_id)
+        if not isinstance(plan, ProsodyPlan):
+            raise ValueError("prosody must use the prosody plan contract")
+        if manifest.source_text_sha256 != plan.story_sha256:
+            raise ValueError("prosody plan does not match the saved story version")
+        updated = replace(manifest, prosody=plan, updated_at=utc_now())
+        write_manifest(updated, self.manifest_path(job_id))
+        return updated
+
     def save_edited_draft(self, job_id: str, story: StoryResult) -> JobManifest:
         """Replace a generated prompt draft and invalidate all text-derived outputs."""
         manifest = self.load(job_id)
@@ -466,6 +479,7 @@ class JobStore:
             source_text_sha256=snapshot_hash,
             pronunciation_overrides=overrides,
             storyboard=None,
+            prosody=None,
             text_format_version=TEXT_FORMAT_VERSION_CURRENT,
             review_status=None,
             review_reasons=(),
@@ -936,6 +950,7 @@ class JobStore:
             plan=parent.plan,
             review_status=parent.review_status if text_unchanged else None,
             review_reasons=parent.review_reasons if text_unchanged else (),
+            prosody=parent.prosody if text_unchanged else None,
             text_format_version=version,
         )
         write_manifest(child, self.manifest_path(child_id))

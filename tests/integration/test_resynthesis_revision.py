@@ -193,7 +193,11 @@ def test_bedtime_cache_key_carries_rate_silences_and_digest(tmp_path: Path) -> N
     for entry in captured:
         params = entry["parameters"]
         assert params["audio_profile"] == "bedtime-audio-v1"
-        assert params["sentence_silence_ms"] > 0
+        # Sentence pauses ride explicit prosody-span breaks now, so the
+        # Sentenceboundary silence is zeroed to avoid stacking.
+        assert params["sentence_silence_ms"] == 0
+        assert params["sentence_prosody"] == "sentence-prosody-v1"
+        assert params["prosody_spans"]
         assert params["comma_silence_ms"] > 0
         assert "trailing_silence_ms" in params
         assert "pitch_percent" in params

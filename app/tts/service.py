@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from dataclasses import replace
+
 from app.models import JobRequest, PronunciationOverride, TTSProvider, TTSRequest, TTSResult
 from app.tts.errors import (
     TTSError,
@@ -121,7 +123,13 @@ class TTSService:
                 chunk_path = target.with_name(
                     f".{target.stem}.chunk{chunk.index}.{threading.get_ident()}.tmp.wav"
                 )
-                result = self._synthesize_one(chunk.request, chunk_path)
+                chunk_request = chunk.request
+                if chunk.pause_extra_ms:
+                    chunk_request = replace(
+                        chunk_request,
+                        trailing_silence_ms=min(5000, max(chunk_request.trailing_silence_ms, chunk.pause_extra_ms)),
+                    )
+                result = self._synthesize_one(chunk_request, chunk_path)
                 chunk_paths.append(chunk_path)
                 cache_keys.append(result.cache_key)
                 if progress is not None:
