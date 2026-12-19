@@ -22,6 +22,7 @@ def test_defaults_match_approved_mock_profile():
     assert settings.tts.provider == "azure"
     assert settings.tts.api_key_env_var == "AZURE_SPEECH_KEY"
     assert settings.tts.voice_candidates == ("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural", "zh-TW-YunJheNeural")
+    assert settings.tts.rate == 0.8  # A+ new-settings default; stored rate untouched
     assert settings.story.duration_min == 15
     assert settings.story.duration_options_min == (10, 15, 20)
     assert settings.budget.paid_api_budget_twd == 0
@@ -216,3 +217,17 @@ def test_existing_custom_voice_candidates_are_preserved(tmp_path):
     # Round-trip keeps them too.
     save_settings(loaded, path)
     assert load_settings(path).tts.voice_candidates == loaded.tts.voice_candidates
+
+
+def test_existing_stored_rate_0_9_is_preserved(tmp_path):
+    # A+ default 0.8 is for new settings only; a stored 0.9 stays 0.9
+    # through load and round-trip (never silently rewritten).
+    payload = AppSettings().to_dict()
+    payload["tts"]["rate"] = 0.9
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    loaded = load_settings(path)
+    assert loaded.tts.rate == 0.9
+    save_settings(loaded, path)
+    assert load_settings(path).tts.rate == 0.9
+    assert json.loads(path.read_text(encoding="utf-8"))["tts"]["rate"] == 0.9

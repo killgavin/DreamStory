@@ -274,9 +274,13 @@ def segment_prosody_spans(
         delta = INTENT_PITCH_DELTA[annotation.intent] if annotation else 0.0
         if phase in {"winding_down", "ending"} and delta > 0:
             delta = 0.0
-        pitch = round(base.pitch_percent + delta, 2)
+        # Female/unknown voices: pitch stays exactly 0, intent deltas
+        # included (stage pitch drop masculinized them in listening).
+        pitch = 0.0 if base.pitch_locked_zero else round(base.pitch_percent + delta, 2)
         contour = None
-        if contour_enabled and annotation is not None:
+        # pitch_locked_zero also forbids contour: it is a pitch curve,
+        # so allowing it would reintroduce the masculinizing shift.
+        if contour_enabled and annotation is not None and not base.pitch_locked_zero:
             contour = _contour_for(annotation.intent)
             if phase in {"winding_down", "ending"} and annotation.intent in {
                 "discovery", "curious",

@@ -108,7 +108,9 @@ class TTSSettings:
         "zh-TW-HsiaoYuNeural",
         "zh-TW-YunJheNeural",
     )
-    rate: float = 0.9
+    # A+ listening test (2026-12-20): 0.8 felt right, 0.9 still fast.
+    # New-settings default only; a stored rate is never rewritten.
+    rate: float = 0.8
 
     def __post_init__(self) -> None:
         if self.provider not in {"mock", "azure"}:

@@ -11,7 +11,7 @@ abrupt start/end.
 ## Decision (ChatGPT/Gemini discussion, middle values)
 
 All parameters live in `app/audio/profile.py`
-(`BEDTIME_AUDIO_PROFILE_VERSION = "bedtime-audio-v2"`, joins the TTS cache
+(`BEDTIME_AUDIO_PROFILE_VERSION = "bedtime-audio-v3"`, joins the TTS cache
 key; bump it when values change).
 
 - **Loudness**: bedtime target **-24 LUFS** (v2; was -23), true peak ≤ **-3 dBTP**,
@@ -28,10 +28,10 @@ key; bump it when values change).
 
   | phase | rate factor | pitch | gain | sentence | comma | paragraph |
   |---|---|---|---|---|---|---|
-  | opening | 0.94 | -1% | -0.5 dB | 400 ms | 225 ms | 700 ms |
+  | opening | 0.96 | 0% | 0 dB | 400 ms | 225 ms | 700 ms |
   | exploration | 1.00 | 0% | 0 dB | 350 ms | 200 ms | 800 ms |
-  | winding_down | 0.90 | -3% | -1 dB | 500 ms | 250 ms | 900 ms |
-  | ending | 0.88 | -5% | -2.5 dB | 600 ms | 250 ms | 1000 ms |
+  | winding_down | 0.96 | -1% (male) / 0% (female) | -0.6 dB | 700 ms | 250 ms | 900 ms |
+  | ending | 0.94 | -2% (male) / 0% (female) | -1.2 dB | 900 ms | 250 ms | 1000 ms |
 
   Pauses use Azure SSML `mstts:silence`
   (`Sentenceboundary-exact` / `Comma-exact` / `Tailing-exact`); the
@@ -41,6 +41,19 @@ key; bump it when values change).
   hard cuts mid-sentence get none). Pronunciation
   phoneme markup is unchanged. Stage gain is applied at merge time in
   FFmpeg, so the TTS cache stays gain-independent.
+- **Base rate default 0.8** (v3, A+ listening test 2026-12-20: 0.9
+  still fast, 0.8 felt right; YunJhe articulation softest). New-settings
+  default only -- a stored rate is never rewritten, so existing users
+  set 0.80 in the UI themselves. Stage factors only nudge on top of the
+  base (effective 0.752-0.8 at base 0.8:
+  0.768/0.8/0.768/0.752); the hard floor
+  `max(0.75, base x factor)` still applies. Pitch is split by voice:
+  female voices (HsiaoChen/HsiaoYu incl. Dragon), unknown voices and an
+  unspecified voice (`voice_id=None`) get exactly 0% -- stage pitch,
+  intent deltas and contour alike (`pitch_locked_zero`; contour is a
+  pitch curve, and pitch drop at slow rate made female voices sound
+  male). Only YunJhe keeps 0/0/-1/-2% and may use contour.
+  Winding/ending slowness comes from 700/900 ms sentence pauses.
 - **Intro/outro**: 6 s music intro (2.5 s fade-in, bed eases down to the
   under-narration level over the last 1.5 s) and 15 s outro (bed rises back,
   9 s final fade). Without music, 1.0 s / 2.5 s silence padding instead.
@@ -48,7 +61,7 @@ key; bump it when values change).
   front ~70% stronger "B" (highpass 75 Hz, +1.2 dB @ 250 Hz, -3.5 dB @
   3.2 kHz, -1 dB @ 6 kHz, -3.5 dB shelf @ 6 kHz), back lighter "A"
   (+0.8 / -2.5 / -2.5 dB), 5 s crossfade. No reverb, no sidechain ducking.
-- **Ending voice fade** (v2): last 12 s of narration ease down -4 dB
+- **Ending voice fade** (introduced v2 at -4 dB; **v3**: -1.8 dB): last 12 s of narration ease down -1.8 dB (tail total -3.0 dB with the ending stage gain; was -6.5 dB, too much)
   (smoothstep, voice only; music outro shape unchanged), mirroring the
   user's own reading analysis: slower articulation, shorter pauses,
   target roughly 165-180 chars/min, settling by volume not dragging.

@@ -261,7 +261,7 @@ class MainWindow:
         self.duration_combo = ttk.Combobox(options, textvariable=self.duration_var, state="readonly", values=duration_options, width=8)
         self.duration_combo.grid(row=0, column=1, sticky="w", padx=(4, 16))
         ttk.Label(options, text="語速").grid(row=0, column=2, sticky="w")
-        self.rate_var = StringVar(value="0.90")
+        self.rate_var = StringVar(value="0.80")
         self.rate_combo = ttk.Combobox(options, textvariable=self.rate_var, state="readonly", values=("0.80", "0.85", "0.90", "0.95", "1.00"), width=8)
         self.rate_combo.grid(row=0, column=3, sticky="w", padx=(4, 0))
         ttk.Label(options, text="聲線候選").grid(row=1, column=0, sticky="w", pady=(6, 0))

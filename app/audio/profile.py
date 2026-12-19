@@ -16,11 +16,11 @@ keeps its previous behaviour; see ``STANDARD_*`` below.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 #: Bump when any value below changes; it joins the TTS cache key so old
 #: synthesized segments are never reused under new prosody.
-BEDTIME_AUDIO_PROFILE_VERSION = "bedtime-audio-v2"
+BEDTIME_AUDIO_PROFILE_VERSION = "bedtime-audio-v3"
 
 # --- Final loudness (two-pass: measure, then one fixed gain) ---------------
 #: Bedtime target.  -19 LUFS measured "too loud" and flat; -23 LUFS is the
@@ -69,7 +69,7 @@ EQ_CROSSFADE_SECONDS = 5.0
 #: Final narration seconds ease down by this much (voice only, music bed
 #: keeps its outro shape); length comes from the recording analysis.
 ENDING_VOICE_FADE_SECONDS = 12.0
-ENDING_VOICE_FADE_DB = -4.0
+ENDING_VOICE_FADE_DB = -1.8
 
 # --- Per-stage prosody -------------------------------------------------------
 #: Azure rate below about -25% starts to drag/artefact, so the effective
@@ -80,30 +80,53 @@ MIN_EFFECTIVE_RATE = 0.75
 @dataclass(frozen=True)
 class StageProsody:
     rate_factor: float
+    #: Male-voice stage pitch.  Female voices resolve to 0 in
+    #: ``stage_prosody`` (pitch drop made them sound male, 2026-12-20).
     pitch_percent: float
     gain_db: float
     sentence_silence_ms: int
     comma_silence_ms: int
     paragraph_silence_ms: int
+    #: True when pitch must stay exactly 0 (female/unknown voice):
+    #: sentence-level intent pitch deltas are suppressed too.
+    pitch_locked_zero: bool = False
 
 
-#: Keyed by StoryPhase value.  Energy walks downhill: exploration is the
-#: reference, winding_down/ending get slower, lower, quieter, airier.
+#: Keyed by StoryPhase value.  A+ (2026-12-20): the user's base rate
+#: 0.8 carries the overall slowing, so stage factors only nudge
+#: (0.96/1.00/0.96/0.94 -> effective 0.752-0.8 at base 0.8, never
+#: under the 0.75 floor); winding/ending slowness comes from longer sentence pauses
+#: (700/900 ms) instead of dragging rate.  Gains plus the -1.8 dB
+#: ending fade total -3.0 dB at the tail (was -6.5 dB, too much).
 BEDTIME_STAGE_PROSODY: dict[str, StageProsody] = {
-    "opening": StageProsody(0.94, -1.0, -0.5, 400, 225, 700),
+    "opening": StageProsody(0.96, 0.0, 0.0, 400, 225, 700),
     "exploration": StageProsody(1.00, 0.0, 0.0, 350, 200, 800),
-    "winding_down": StageProsody(0.90, -3.0, -1.0, 500, 250, 900),
-    "ending": StageProsody(0.88, -5.0, -2.5, 600, 250, 1000),
+    "winding_down": StageProsody(0.96, -1.0, -0.6, 700, 250, 900),
+    "ending": StageProsody(0.94, -2.0, -1.2, 900, 250, 1000),
 }
 
 #: Segments without a phase (imported text read as bedtime, legacy drafts)
 #: use the calm middle rather than the fastest stage.
 DEFAULT_STAGE_PROSODY = BEDTIME_STAGE_PROSODY["winding_down"]
 
+#: Known zh-TW male voices keep the gentle stage pitch drop; female
+#: voices (HsiaoChen/HsiaoYu incl. Dragon) and unknown voices get 0,
+#: because SSML pitch drop at slow rate masculinizes female formants.
+_MALE_VOICE_MARKERS = ("YunJhe",)
 
-def stage_prosody(phase: object | None) -> StageProsody:
+
+def stage_prosody(
+    phase: object | None, voice_id: str | None = None
+) -> StageProsody:
     value = getattr(phase, "value", phase)
-    return BEDTIME_STAGE_PROSODY.get(str(value), DEFAULT_STAGE_PROSODY)
+    prosody = BEDTIME_STAGE_PROSODY.get(str(value), DEFAULT_STAGE_PROSODY)
+    # Only a known male voice (YunJhe) keeps the pitch drop.  An
+    # unspecified voice (None) is unknown, so it locks to zero too.
+    if not voice_id or not any(
+        marker in voice_id for marker in _MALE_VOICE_MARKERS
+    ):
+        return replace(prosody, pitch_percent=0.0, pitch_locked_zero=True)
+    return prosody
 
 
 def effective_rate(user_rate: float, prosody: StageProsody) -> float:

@@ -33,10 +33,36 @@ def test_stage_prosody_walks_downhill():
 
 def test_effective_rate_scales_and_clamps():
     ending = stage_prosody(StoryPhase.ENDING)
-    assert effective_rate(1.0, ending) == 0.88
-    # 0.85 x 0.88 = 0.748 would drag; clamped at the artefact floor.
-    assert effective_rate(0.85, ending) == MIN_EFFECTIVE_RATE
-    assert stage_prosody(None).sentence_silence_ms == 500  # calm middle
+    assert effective_rate(1.0, ending) == 0.94
+    # A+ base 0.8: exact effective rates, all above the 0.75 floor.
+    assert [effective_rate(0.8, stage_prosody(phase)) for phase in StoryPhase] == [
+        0.768, 0.8, 0.768, 0.752,
+    ]
+    # 0.79 x 0.94 = 0.7426 would drag; hard floor max(0.75, ...) holds.
+    assert effective_rate(0.79, ending) == MIN_EFFECTIVE_RATE
+    assert stage_prosody(None).sentence_silence_ms == 700  # calm middle
+
+
+def test_a_plus_stage_values_and_pitch_split_by_voice():
+    from app.audio.profile import ENDING_VOICE_FADE_DB
+    factors = [BEDTIME_STAGE_PROSODY[p].rate_factor for p in
+               ("opening", "exploration", "winding_down", "ending")]
+    assert factors == [0.96, 1.00, 0.96, 0.94]
+    gains = [BEDTIME_STAGE_PROSODY[p].gain_db for p in
+             ("opening", "exploration", "winding_down", "ending")]
+    assert gains == [0.0, 0.0, -0.6, -1.2]
+    assert gains[-1] + ENDING_VOICE_FADE_DB == -3.0  # tail total
+    assert BEDTIME_STAGE_PROSODY["winding_down"].sentence_silence_ms == 700
+    assert BEDTIME_STAGE_PROSODY["ending"].sentence_silence_ms == 900
+    # Male keeps gentle drop; female/unknown exactly 0, locked.
+    assert stage_prosody("ending", "zh-TW-YunJheNeural").pitch_percent == -2.0
+    assert stage_prosody("winding_down", "zh-TW-YunJheNeural").pitch_percent == -1.0
+    # Unspecified (None) is unknown too: only YunJhe drops pitch.
+    for voice in (None, "", "zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural",
+                  "zh-TW-HsiaoChen:DragonLatestNeural", "voice-a"):
+        for phase in StoryPhase:
+            resolved = stage_prosody(phase, voice)
+            assert resolved.pitch_percent == 0.0 and resolved.pitch_locked_zero
 
 
 def test_ssml_carries_silences_pitch_percent_and_phoneme():
@@ -96,8 +122,8 @@ def test_cache_key_changes_with_prosody_only_when_set():
 
 def test_chunk_boundary_pause_follows_ending_punctuation():
     prosody = stage_prosody(StoryPhase.ENDING)
-    assert chunk_trailing_silence_ms("星星亮了。", prosody) == 600
-    assert chunk_trailing_silence_ms("她小聲問？」", prosody) == 600
+    assert chunk_trailing_silence_ms("星星亮了。", prosody) == 900
+    assert chunk_trailing_silence_ms("她小聲問？」", prosody) == 900
     assert chunk_trailing_silence_ms("風慢慢吹，", prosody) == 250
     assert chunk_trailing_silence_ms("沒有標點的硬切", prosody) == 0
 

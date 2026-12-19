@@ -83,18 +83,31 @@ def test_mapping_clause_override_ending_no_accelerate_and_clamp() -> None:
         ),
     )
     spans = segment_prosody_spans(
-        plan, story, 0, user_rate=1.0, base=stage_prosody("exploration")
+        plan, story, 0, user_rate=1.0, base=stage_prosody("exploration", "zh-TW-YunJheNeural")
     )
     assert spans[0].rate == 1.05  # 1.0 * 1.06 clamped at ceiling
     assert spans[0].pitch_percent == 1.5
     assert spans[1].rate == 0.94
     assert spans[1].pause_after_ms == 350  # 子句 pause 忽略，停頓僅句級
     ending = segment_prosody_spans(
-        plan, story, 1, user_rate=0.9, base=stage_prosody("ending")
+        plan, story, 1, user_rate=0.9, base=stage_prosody("ending", "zh-TW-YunJheNeural")
     )
     # Ending never accelerates and positive pitch delta is suppressed.
-    assert ending[0].rate == 0.792  # 0.9*0.88, no accelerate
-    assert ending[0].pitch_percent == -5.0
+    assert ending[0].rate == 0.846  # 0.9*0.94, no accelerate
+    assert ending[0].pitch_percent == -2.0
+
+
+def test_female_voice_pitch_locked_zero_including_intent_delta() -> None:
+    story = _story()
+    plan = ProsodyPlan(
+        PROSODY_VERSION, story_snapshot_hash(story, 2),
+        (ProsodyAnnotation("s0-0", "discovery", "slightly_quicker"),),
+    )
+    spans = segment_prosody_spans(
+        plan, story, 0, user_rate=0.8,
+        base=stage_prosody("exploration", "zh-TW-HsiaoChenNeural"),
+    )
+    assert spans and all(span.pitch_percent == 0.0 for span in spans)
 
 
 def test_contour_only_when_enabled() -> None:
@@ -103,13 +116,22 @@ def test_contour_only_when_enabled() -> None:
         PROSODY_VERSION, story_snapshot_hash(story, 2),
         (ProsodyAnnotation("s0-0", "discovery", "slightly_quicker"),),
     )
-    off = segment_prosody_spans(plan, story, 0, user_rate=0.9, base=stage_prosody("exploration"))
+    male = stage_prosody("exploration", "zh-TW-YunJheNeural")
+    off = segment_prosody_spans(plan, story, 0, user_rate=0.9, base=male)
     on = segment_prosody_spans(
-        plan, story, 0, user_rate=0.9, base=stage_prosody("exploration"),
-        contour_enabled=True,
+        plan, story, 0, user_rate=0.9, base=male, contour_enabled=True,
     )
     assert off[0].contour is None
     assert on[0].contour is not None
+    # pitch_locked_zero (female/unknown/unspecified) forbids contour too:
+    # it is a pitch curve and would reintroduce the pitch shift.
+    for voice in (None, "zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural", "voice-a"):
+        locked = segment_prosody_spans(
+            plan, story, 0, user_rate=0.9,
+            base=stage_prosody("exploration", voice), contour_enabled=True,
+        )
+        assert locked and all(span.contour is None for span in locked)
+        assert all(span.pitch_percent == 0.0 for span in locked)
 
 
 def test_ssml_spans_breaks_and_cache_key() -> None:
@@ -327,7 +349,7 @@ def test_winding_down_no_accelerate_and_contour_restricted() -> None:
     spans = segment_prosody_spans(plan, story, 0, user_rate=1.0,
                                   base=stage_prosody("winding_down"),
                                   contour_enabled=True)
-    assert spans[0].rate == 0.9  # 降溫階段禁加速
+    assert spans[0].rate == 0.96  # 降溫階段禁加速
     assert spans[0].contour is None  # 降溫階段不套上揚 contour
 
 

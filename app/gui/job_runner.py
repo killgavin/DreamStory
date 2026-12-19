@@ -1332,7 +1332,11 @@ class JobRunner:
                     provider,
                     pronunciation_overrides=pronunciation_overrides,
                 )
-                prosody = stage_prosody(segment.phase) if bedtime_profile else None
+                prosody = (
+                    stage_prosody(segment.phase, tts_request.voice_id)
+                    if bedtime_profile
+                    else None
+                )
                 segment_gains_db.append(prosody.gain_db if prosody else 0.0)
                 # Sentence prosody applies on top of the stage baseline
                 # (neutral baseline in standard mode). Annotations only
