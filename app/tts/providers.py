@@ -261,6 +261,26 @@ def build_azure_ssml(request: TTSRequest) -> str:
     if cursor < len(request.text):
         pieces.append((cursor, len(request.text), float(request.rate), float(request.pitch_percent), 0, None))
     pieces = _merge_pieces_for_overrides(pieces, active)
+    # Fewer SSML boundaries = better phrase 連讀: merge neighbours with
+    # identical rate/pitch when no pause break sits between them.
+    # Contour pieces never merge: its time-percentage curve would
+    # stretch over the combined length.
+    merged_pieces: list[tuple[int, int, float, float, int, str | None]] = []
+    for piece in pieces:
+        if (
+            merged_pieces
+            and merged_pieces[-1][1] == piece[0]
+            and merged_pieces[-1][4] == 0
+            and merged_pieces[-1][2] == piece[2]
+            and merged_pieces[-1][3] == piece[3]
+            and merged_pieces[-1][5] is None
+            and piece[5] is None
+        ):
+            prev = merged_pieces[-1]
+            merged_pieces[-1] = (prev[0], piece[1], prev[2], prev[3], piece[4], prev[5])
+        else:
+            merged_pieces.append(piece)
+    pieces = merged_pieces
     for start, end, rate, pitch_percent, pause_ms, contour in pieces:
         attrs = {
             "rate": f"{round((rate - 1.0) * 100):+d}%",

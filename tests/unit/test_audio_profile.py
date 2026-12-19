@@ -27,16 +27,16 @@ def test_stage_prosody_walks_downhill():
     assert ending.gain_db < opening.gain_db
     assert ending.sentence_silence_ms > opening.sentence_silence_ms
     assert ending.paragraph_silence_ms > opening.paragraph_silence_ms
-    assert BEDTIME_TARGET_LUFS == -23.0
+    assert BEDTIME_TARGET_LUFS == -24.0
     assert INTRO_SECONDS == 6.0 and OUTRO_SECONDS == 15.0
 
 
 def test_effective_rate_scales_and_clamps():
     ending = stage_prosody(StoryPhase.ENDING)
-    assert effective_rate(1.0, ending) == 0.8
-    # 0.85 x 0.80 = 0.68 would drag; clamped at the artefact floor.
+    assert effective_rate(1.0, ending) == 0.88
+    # 0.85 x 0.88 = 0.748 would drag; clamped at the artefact floor.
     assert effective_rate(0.85, ending) == MIN_EFFECTIVE_RATE
-    assert stage_prosody(None).sentence_silence_ms == 750  # calm middle
+    assert stage_prosody(None).sentence_silence_ms == 500  # calm middle
 
 
 def test_ssml_carries_silences_pitch_percent_and_phoneme():
@@ -96,9 +96,9 @@ def test_cache_key_changes_with_prosody_only_when_set():
 
 def test_chunk_boundary_pause_follows_ending_punctuation():
     prosody = stage_prosody(StoryPhase.ENDING)
-    assert chunk_trailing_silence_ms("星星亮了。", prosody) == 950
-    assert chunk_trailing_silence_ms("她小聲問？」", prosody) == 950
-    assert chunk_trailing_silence_ms("風慢慢吹，", prosody) == 350
+    assert chunk_trailing_silence_ms("星星亮了。", prosody) == 600
+    assert chunk_trailing_silence_ms("她小聲問？」", prosody) == 600
+    assert chunk_trailing_silence_ms("風慢慢吹，", prosody) == 250
     assert chunk_trailing_silence_ms("沒有標點的硬切", prosody) == 0
 
 
@@ -121,3 +121,17 @@ def test_override_never_split_across_chunk_boundary():
     local = holders[0].request.pronunciation_overrides[0]
     assert (local.start, local.end) == (0, 2)
     assert holders[0].text[local.start:local.end] == "小熊"
+
+
+def test_bedtime_narration_graph_front_back_eq_and_ending_fade():
+    from app.audio.processor import AudioProcessor
+    graph = AudioProcessor._bedtime_narration_graph(100.0, 6.0, 15.0, 121.0)
+    assert "asplit=2" in graph
+    # Correlated front/back: complementary linear gains summing to 1,
+    # never equal-power cos/sin (+3 dB midpoint bump).
+    assert "cos(" not in graph and "sin(" not in graph
+    assert "1-(t-70.000)/5.000" in graph and "(t-70.000)/5.000" in graph
+    assert "g=-3.5" in graph and "g=-2.5" in graph  # front B stronger, back A lighter
+    assert "lt(t,88.000)" in graph  # last 12 s voice fade
+    short = AudioProcessor._bedtime_narration_graph(0.5, 1.0, 2.5, 4.0)
+    assert "asplit" not in short

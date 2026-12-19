@@ -43,6 +43,7 @@ from app.tts.duration import (
 )
 from app.imports.text_source import read_txt
 from app.story.planning import max_remote_llm_calls, remote_call_breakdown
+from app.story.prosody import DRAGON_VOICE_WARNING, is_dragon_voice
 from app.story.storyboard import storyboard_is_current, storyboard_to_markdown
 from app.story.validation import StoryValidationError, validate_topic
 
@@ -273,6 +274,13 @@ class MainWindow:
             options, textvariable=self.voice_var, state="readonly", values=voice_options or (default_voice,), width=26
         )
         self.voice_combo.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(4, 0), pady=(6, 0))
+        self.voice_warning_var = StringVar(value="")
+        ttk.Label(
+            options, textvariable=self.voice_warning_var, wraplength=340,
+            foreground="#b45309",
+        ).grid(row=2, column=1, columnspan=3, sticky="w", padx=(4, 0))
+        self.voice_var.trace_add("write", lambda *_: self._refresh_voice_warning())
+        self._refresh_voice_warning()
         self.duration_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
         self.rate_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
 
@@ -1975,6 +1983,12 @@ class MainWindow:
             self.generate_story_button.configure(state="disabled")
             self.save_draft_button.configure(state="disabled")
         self._refresh_idiom_labels()
+
+    def _refresh_voice_warning(self) -> None:
+        # Dragon 聲線不吃 SSML prosody：只警告不阻擋，使用者仍可選用。
+        warning = DRAGON_VOICE_WARNING if is_dragon_voice(self.voice_var.get()) else ""
+        if self.voice_warning_var.get() != warning:
+            self.voice_warning_var.set(warning)
 
     def _prepare_azure_operation(self) -> bool:
         if not messagebox.askyesno(

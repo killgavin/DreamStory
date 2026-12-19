@@ -27,10 +27,12 @@ from app.story.text_format import canonical_story_text
 
 #: Bump when mapping values or the annotation contract change; joins the
 #: TTS cache key so old audio is never reused under new prosody.
-PROSODY_VERSION = "sentence-prosody-v1"
+PROSODY_VERSION = "sentence-prosody-v3"
 PROSODY_PROMPT_FILE = "prosody_v1.txt"
 
-PACE_FACTORS = {"default": 1.0, "slightly_quicker": 1.07, "slower": 0.93}
+# Soft-first mapping (2026-12-19): clause narration slightly quicker so
+# phrases connect, landing points slightly slower; no forced contrast.
+PACE_FACTORS = {"default": 1.0, "slightly_quicker": 1.06, "slower": 0.94}
 INTENT_PITCH_DELTA = {
     "calm": -0.5,
     "discovery": 1.5,
@@ -43,6 +45,16 @@ INTENT_PITCH_DELTA = {
 PAUSE_EXTRA_MS = {"default": 0, "brief": 150, "reveal": 400}
 MIN_SENTENCE_RATE = 0.75
 MAX_SENTENCE_RATE = 1.05
+
+DRAGON_VOICE_WARNING = (
+    "注意：Dragon 聲線不支援 SSML prosody，句級韻律與四階段"
+    "語速／音高／停頓可能不生效；要聽韻律效果請改用一般聲線。"
+)
+
+
+def is_dragon_voice(voice_id: str | None) -> bool:
+    """Dragon HD voices ignore SSML prosody (紙鳶研究 V2); warn, never block."""
+    return "dragon" in (voice_id or "").lower()
 
 _SENTENCE_ENDERS = "。！？!?…"
 _CLAUSE_BREAKS = "，；：,;:"  # 、列舉頓號不切子句，避免碎片
@@ -302,4 +314,38 @@ def segment_prosody_spans(
             last.start, last.end, last.rate, last.pitch_percent,
             pause_after_ms=pause,
         )
-    return tuple(spans)
+    return _merge_adjacent_spans(spans)
+
+
+def _merge_adjacent_spans(spans: list[TTSProsodySpan]) -> tuple[TTSProsodySpan, ...]:
+    """Merge neighbouring spans with identical parameters.
+
+    Every SSML prosody boundary risks breaking phrase-level 連讀 and
+    re-articulating the next word; identical neighbours (the common case
+    for unannotated sentences sharing the stage baseline, separated only
+    by a sentence pause) must stay one element, with the pause kept as
+    an explicit break inside it via pause_after_ms on the merged span
+    only when it is the final piece.  A span carrying a pause therefore
+    never merges forward, but merges backward into an identical span.
+    """
+    merged: list[TTSProsodySpan] = []
+    for span in spans:
+        if (
+            merged
+            and merged[-1].end == span.start
+            and merged[-1].pause_after_ms == 0
+            and merged[-1].rate == span.rate
+            and merged[-1].pitch_percent == span.pitch_percent
+            # Contour is time-percentage based; merging would stretch
+            # its curve over the combined length, so never merge it.
+            and merged[-1].contour is None
+            and span.contour is None
+        ):
+            prev = merged[-1]
+            merged[-1] = TTSProsodySpan(
+                prev.start, span.end, prev.rate, prev.pitch_percent,
+                pause_after_ms=span.pause_after_ms, contour=prev.contour,
+            )
+        else:
+            merged.append(span)
+    return tuple(merged)

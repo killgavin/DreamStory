@@ -85,15 +85,15 @@ def test_mapping_clause_override_ending_no_accelerate_and_clamp() -> None:
     spans = segment_prosody_spans(
         plan, story, 0, user_rate=1.0, base=stage_prosody("exploration")
     )
-    assert spans[0].rate == 1.05  # 1.0 * 1.07 clamped
+    assert spans[0].rate == 1.05  # 1.0 * 1.06 clamped at ceiling
     assert spans[0].pitch_percent == 1.5
-    assert spans[1].rate == 0.93
-    assert spans[1].pause_after_ms == 450  # 子句 pause 忽略，停頓僅句級
+    assert spans[1].rate == 0.94
+    assert spans[1].pause_after_ms == 350  # 子句 pause 忽略，停頓僅句級
     ending = segment_prosody_spans(
         plan, story, 1, user_rate=0.9, base=stage_prosody("ending")
     )
     # Ending never accelerates and positive pitch delta is suppressed.
-    assert ending[0].rate == 0.75  # no accelerate, clamped at floor
+    assert ending[0].rate == 0.792  # 0.9*0.88, no accelerate
     assert ending[0].pitch_percent == -5.0
 
 
@@ -327,7 +327,7 @@ def test_winding_down_no_accelerate_and_contour_restricted() -> None:
     spans = segment_prosody_spans(plan, story, 0, user_rate=1.0,
                                   base=stage_prosody("winding_down"),
                                   contour_enabled=True)
-    assert spans[0].rate == 0.88  # 降溫階段禁加速
+    assert spans[0].rate == 0.9  # 降溫階段禁加速
     assert spans[0].contour is None  # 降溫階段不套上揚 contour
 
 
@@ -336,3 +336,73 @@ def test_standard_mode_prompt_distinguishes_non_bedtime() -> None:
     standard = prosody_system_prompt(bedtime=False)
     assert "睡前" in bedtime
     assert "非睡前" in standard and "逐漸安靜" not in standard
+
+
+def test_dragon_voice_detection_and_soft_prompt() -> None:
+    from app.story.prosody import DRAGON_VOICE_WARNING, is_dragon_voice
+
+    assert is_dragon_voice("zh-TW-HsiaoChen:DragonLatestNeural")
+    assert not is_dragon_voice("zh-TW-HsiaoChenNeural")
+    assert not is_dragon_voice(None)
+    assert "prosody" in DRAGON_VOICE_WARNING
+    prompt = prosody_system_prompt()
+    assert "柔和優先" in prompt and "不要為了製造起伏強制快慢對比" in prompt
+    assert "每段至少標註一至兩句" not in prompt
+
+
+def test_adjacent_identical_spans_merge_for_phrase_flow() -> None:
+    from app.story.prosody import _merge_adjacent_spans
+    from app.models import TTSProsodySpan
+    merged = _merge_adjacent_spans([
+        TTSProsodySpan(0, 5, 0.9, -1.0),
+        TTSProsodySpan(5, 10, 0.9, -1.0, pause_after_ms=400),
+        TTSProsodySpan(10, 15, 0.9, -1.0),
+    ])
+    # Pause-bearing span never merges forward (break must survive).
+    assert [(s.start, s.end, s.pause_after_ms) for s in merged] == [(0, 10, 400), (10, 15, 0)]
+
+
+def test_contour_spans_never_merge() -> None:
+    from app.story.prosody import _merge_adjacent_spans
+    contour = "(0%,+0st) (100%,-1st)"
+    merged = _merge_adjacent_spans([
+        TTSProsodySpan(0, 5, 0.9, -1.0, contour=contour),
+        TTSProsodySpan(5, 10, 0.9, -1.0, contour=contour),
+        TTSProsodySpan(10, 15, 0.9, -1.0),
+        TTSProsodySpan(15, 20, 0.9, -1.0),
+    ])
+    # Identical contour still must not merge (time-% curve would stretch);
+    # plain identical neighbours still do.
+    assert [(s.start, s.end) for s in merged] == [(0, 5), (5, 10), (10, 20)]
+
+
+def test_ssml_merge_final_output_keeps_text_phoneme_and_break() -> None:
+    text = "他走進銀行裡面存錢。夜深了，晚安。"
+    override = PronunciationOverride(
+        start=3, end=5, matched_text="銀行",
+        reading_bopomofo="ㄧㄣˊ ㄏㄤˊ",
+        source_text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    )
+    contour = "(0%,+0st) (100%,-1st)"
+    request = TTSRequest(
+        text=text, provider=TTSProvider.AZURE, rate=0.9,
+        pronunciation_overrides=(override,),
+        prosody_version=PROSODY_VERSION,
+        prosody_spans=(
+            TTSProsodySpan(0, 6, 0.9, -1.0),
+            TTSProsodySpan(6, 10, 0.9, -1.0, pause_after_ms=400),
+            TTSProsodySpan(10, 14, 0.9, -1.0, contour=contour),
+            TTSProsodySpan(14, len(text), 0.9, -1.0, contour=contour),
+        ),
+    )
+    ssml = build_azure_ssml(request)
+    # First two plain spans merge into one element; contour pieces stay
+    # separate even though identical.
+    assert ssml.count("<prosody") == 3
+    assert ssml.count(f'contour="{contour}"') == 2
+    # Nothing lost in merging: full text, phoneme, and the break.
+    assert '<phoneme alphabet="sapi" ph="ㄧㄣˊ ㄏㄤˊ">銀行</phoneme>' in ssml
+    assert '<break time="400ms" />' in ssml
+    import re
+    spoken = re.sub(r"<[^>]+>", "", ssml)
+    assert spoken == text

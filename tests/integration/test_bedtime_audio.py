@@ -60,7 +60,7 @@ def test_bedtime_render_loudness_intro_outro_and_pauses(tmp_path):
     # 6 s intro + 12 s narration + 15 s outro.
     assert result.duration_sec == pytest.approx(33.0, abs=0.3)
     measured = _measure(output)
-    assert float(measured["input_i"]) == pytest.approx(-23.0, abs=1.0)
+    assert float(measured["input_i"]) == pytest.approx(-24.0, abs=1.0)
     assert float(measured["input_tp"]) <= -3.0
     # Music is present (not silence) in the intro and outro windows:
     # no >0.4 s silence starting inside the first 5 s, and the last
@@ -114,7 +114,7 @@ def test_bedtime_hot_narration_true_peak_ceiling(tmp_path):
     )
     measured = _measure(output)
     assert float(measured["input_tp"]) <= -3.0
-    assert float(measured["input_i"]) == pytest.approx(-23.0, abs=1.5)
+    assert float(measured["input_i"]) == pytest.approx(-24.0, abs=1.5)
 
 
 def test_bgm_mix_failure_degrades_to_narration_only(tmp_path):
@@ -216,3 +216,44 @@ def test_peak_cap_quiet_output_allowed_with_warning(tmp_path):
     )
     assert len(encodes) == 1
     assert any("低於目標" in warning for warning in warnings)
+
+
+def _mean_volume_db(path, start, end) -> float:
+    result = subprocess.run(
+        [shutil.which("ffmpeg"), "-hide_banner", "-nostdin", "-i", str(path),
+         "-af", f"atrim={start}:{end},volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, check=True,
+    )
+    match = re.search(r"mean_volume:\s*(-?[\d.]+) dB", result.stderr)
+    assert match, result.stderr
+    return float(match.group(1))
+
+
+def test_eq_crossfade_midpoint_has_no_level_bump(tmp_path):
+    # Actual-audio regression: front/back EQ are the same correlated
+    # signal, so equal-power cos/sin gains summed to +3 dB at the
+    # crossfade midpoint.  Complementary linear gains (sum = 1) must
+    # keep the midpoint level in line with both sides.  100 s of
+    # 1 kHz sine: split at 70 s, 5 s crossfade, ending fade at 88 s.
+    source = tmp_path / "sine.wav"
+    subprocess.run(
+        [shutil.which("ffmpeg"), "-hide_banner", "-nostdin", "-y",
+         "-f", "lavfi", "-i", "sine=frequency=1000:duration=100",
+         "-af", "volume=0.5", "-ar", "44100", "-ac", "1", str(source)],
+        capture_output=True, text=True, check=True,
+    )
+    graph = AudioProcessor._bedtime_narration_graph(100.0, 0.0, 0.0, 100.0)
+    rendered = tmp_path / "rendered.wav"
+    subprocess.run(
+        [shutil.which("ffmpeg"), "-hide_banner", "-nostdin", "-y",
+         "-i", str(source), "-filter_complex", graph.replace("[narr]", "[out]"),
+         "-map", "[out]", "-c:a", "pcm_f32le", str(rendered)],
+        capture_output=True, text=True, check=True,
+    )
+    before = _mean_volume_db(rendered, 65.0, 69.0)
+    midpoint = _mean_volume_db(rendered, 71.5, 73.5)
+    after = _mean_volume_db(rendered, 76.0, 80.0)
+    # Front/back EQ differ slightly at 1 kHz, hence the tolerance;
+    # the old cos/sin bump was ~+3 dB and would fail by far.
+    assert midpoint <= max(before, after) + 0.7
+    assert midpoint >= min(before, after) - 0.7

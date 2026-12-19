@@ -17,8 +17,8 @@
 - 解析驗證：schema_version 須為 1（否則整份回落）；未知/重複/非字串 ID、壞 enum 個別丟棄；子句只允許 intent/pace，停頓僅句級；整份壞 JSON 或呼叫失敗
   回落階段韻律，不阻止草稿產出。取消（LLM CANCELLED 或 cancel event 已設定）
   一律傳播為 JobCancelled，工作結束於 CANCELLED，不吞成回落。
-- 映射（Python，`app/story/prosody.py`，`sentence-prosody-v1`）：
-  稍快 ×1.07、稍慢 ×0.93，相對階段基準相乘，絕對 rate 夾擠
+- 映射（Python，`app/story/prosody.py`，`sentence-prosody-v3`）：
+  稍快 ×1.06（子句敘述連讀）、稍慢 ×0.94（情緒落點），相對階段基準相乘，絕對 rate 夾擠
   [0.75, 1.05]；winding_down/ending 程式端禁加速、不加正 pitch，降溫階段不套上揚 contour；
   intent pitch 微調 ±0.5～1.5%。子句標註覆蓋句標註的對應範圍。
 - 停頓統一管理：有句級 span 時 Sentenceboundary-exact 明確輸出 0ms（統一停頓契約，不靠省略推定），句停改由
@@ -45,7 +45,15 @@
 
 ## 未驗證
 
-真實 Azure 聽感（±7% 是否恰好、子句切割拼接感、contour 是否傷聲調）、
+真實 Azure 聽感（2026-12-19 試聽後轉柔和優先：取消 ×1.12/×0.88 放大與強制快慢對比，改 ×1.06/×0.94；子句切割拼接感、contour 是否傷聲調）、
 標註品質與稀疏程度，待實機 A/B：基準版 vs 句級版同篇試聽。
 
 - 一般（非睡前）模式使用區分版韻律 prompt，不套睡前降溫約束。
+
+- 2026-12-19 柔和優先（Gavin 核准前三名，取代未推送放大版）：稍快
+  ×1.06／稍慢 ×0.94（夾擠 [0.75, 1.05] 不變），prompt 稀疏標註、不強制
+  快慢對比，子句敘述連讀稍快、落點稍慢；`PROSODY_VERSION` 升
+  `sentence-prosody-v3`，舊標註回落階段韻律、快取以版本隔離。相鄰同參數
+  span／SSML piece 合併（帶停頓者不向前合併，break 不遺失），減少切分
+  破壞詞組連讀。Dragon 聲線警告保留（只警告不阻擋）；三種 zh-TW 聲線
+  預設可選供咬字 A/B。

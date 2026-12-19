@@ -21,7 +21,7 @@ def test_defaults_match_approved_mock_profile():
     assert settings.llm.api_key_env_var == "LLMSHARE_API_KEY"
     assert settings.tts.provider == "azure"
     assert settings.tts.api_key_env_var == "AZURE_SPEECH_KEY"
-    assert settings.tts.voice_candidates == ("zh-TW-HsiaoChenNeural",)
+    assert settings.tts.voice_candidates == ("zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural", "zh-TW-YunJheNeural")
     assert settings.story.duration_min == 15
     assert settings.story.duration_options_min == (10, 15, 20)
     assert settings.budget.paid_api_budget_twd == 0
@@ -201,3 +201,18 @@ def test_example_settings_is_loadable():
     settings = AppSettings.from_dict(example)
     assert settings.llm.timeout_sec == 120
     assert settings.schema_version == 3
+
+
+def test_existing_custom_voice_candidates_are_preserved(tmp_path):
+    # New three-voice default must not overwrite a stored custom list.
+    payload = AppSettings().to_dict()
+    payload["tts"]["voice_candidates"] = ["my-custom-voice", "zh-TW-YunJheNeural"]
+    payload["tts"]["voice_id"] = "my-custom-voice"
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    loaded = load_settings(path)
+    assert loaded.tts.voice_candidates == ("my-custom-voice", "zh-TW-YunJheNeural")
+    assert loaded.tts.voice_id == "my-custom-voice"
+    # Round-trip keeps them too.
+    save_settings(loaded, path)
+    assert load_settings(path).tts.voice_candidates == loaded.tts.voice_candidates

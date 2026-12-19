@@ -101,7 +101,13 @@ class TTSSettings:
     region: str = ""
     voice_id: str = DEFAULT_VOICE_ID
     api_key_env_var: str = "AZURE_SPEECH_KEY"
-    voice_candidates: tuple[str, ...] = (DEFAULT_VOICE_ID,)
+    # All three standard zh-TW voices selectable out of the box so the
+    # user can A/B articulation softness without fetching the Azure list.
+    voice_candidates: tuple[str, ...] = (
+        "zh-TW-HsiaoChenNeural",
+        "zh-TW-HsiaoYuNeural",
+        "zh-TW-YunJheNeural",
+    )
     rate: float = 0.9
 
     def __post_init__(self) -> None:

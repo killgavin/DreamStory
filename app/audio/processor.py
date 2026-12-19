@@ -20,8 +20,13 @@ from app.audio.profile import (
     INTRO_BGM_BOOST_DB,
     INTRO_FADE_IN_SECONDS,
     INTRO_SECONDS,
+    ENDING_VOICE_FADE_DB,
+    ENDING_VOICE_FADE_SECONDS,
+    EQ_CROSSFADE_SECONDS,
+    EQ_FRONT_FRACTION,
     INTRO_SETTLE_SECONDS,
-    NARRATION_EQ_FILTERS,
+    NARRATION_EQ_BACK_FILTERS,
+    NARRATION_EQ_FRONT_FILTERS,
     OUTRO_FADE_SECONDS,
     OUTRO_SECONDS,
     STANDARD_MAX_TRUE_PEAK_DBTP,
@@ -331,6 +336,60 @@ class AudioProcessor:
             batch_files, batch_durations, work_dir, codec="pcm_f32le"
         )
 
+    @staticmethod
+    def _bedtime_narration_graph(
+        narration_duration: float, intro: float, outro: float, total: float
+    ) -> str:
+        """Narration chain: front/back EQ softening + ending voice fade.
+
+        Front ~70% gets the stronger tested "B" EQ, the back the lighter
+        "A", crossfaded so no seam is audible.  The last
+        ENDING_VOICE_FADE_SECONDS of voice (not music) ease down by
+        ENDING_VOICE_FADE_DB with a smoothstep curve, mirroring how the
+        user's own reading settles by volume rather than by dragging.
+        """
+        split = narration_duration * EQ_FRONT_FRACTION
+        fade = min(EQ_CROSSFADE_SECONDS, narration_duration * 0.2)
+        end_factor = 10 ** (ENDING_VOICE_FADE_DB / 20.0)
+        fade_start = max(0.0, narration_duration - ENDING_VOICE_FADE_SECONDS)
+        fade_len = max(0.001, narration_duration - fade_start)
+        drop = 1.0 - end_factor
+        volume_expr = (
+            f"if(lt(t,{fade_start:.3f}),1,"
+            f"1-{drop:.4f}*pow((t-{fade_start:.3f})/{fade_len:.3f},2)"
+            f"*(3-2*(t-{fade_start:.3f})/{fade_len:.3f}))"
+        )
+        tail = [f"volume='{volume_expr}':eval=frame"]
+        if intro > 0:
+            tail.append(f"adelay={round(intro * 1000)}:all=1")
+        if outro > 0:
+            tail.append(f"apad=pad_dur={outro:.3f}")
+        tail.append(f"atrim=0:{total:.3f}")
+        if narration_duration < 3.0 or fade <= 0.05 or split <= fade:
+            return f"[0:a]{NARRATION_EQ_FRONT_FILTERS},{','.join(tail)}[narr]"
+        # Complementary linear crossfade via volume envelopes
+        # (acrossfade ate samples/timestamps in testing; envelopes
+        # preserve duration).  Front/back are the same correlated
+        # signal through different EQ, so gains must sum to 1 --
+        # equal-power cos/sin would bump +3 dB at the midpoint.
+        front_env = (
+            f"if(lt(t,{split:.3f}),1,if(gt(t,{split + fade:.3f}),0,"
+            f"1-(t-{split:.3f})/{fade:.3f}))"
+        )
+        back_env = (
+            f"if(lt(t,{split:.3f}),0,if(gt(t,{split + fade:.3f}),1,"
+            f"(t-{split:.3f})/{fade:.3f}))"
+        )
+        return (
+            "[0:a]asplit=2[front_in][back_in];"
+            f"[front_in]{NARRATION_EQ_FRONT_FILTERS},"
+            f"volume='{front_env}':eval=frame[front];"
+            f"[back_in]{NARRATION_EQ_BACK_FILTERS},"
+            f"volume='{back_env}':eval=frame[back];"
+            f"[front][back]amix=inputs=2:duration=first:normalize=0,"
+            f"{','.join(tail)}[narr]"
+        )
+
     def _render_mix(
         self, narration_wav: Path, bgm_wav: Path | None, mix_wav: Path, *,
         narration_duration: float, intro: float, outro: float,
@@ -345,18 +404,22 @@ class AudioProcessor:
         3 s fade-in, 4 s fade-out) with no intro/outro or EQ.
         """
         total = intro + narration_duration + outro
-        narration_chain = []
         if bedtime_profile:
-            narration_chain.append(NARRATION_EQ_FILTERS)
-        if intro > 0:
-            narration_chain.append(f"adelay={round(intro * 1000)}:all=1")
-        if outro > 0:
-            narration_chain.append(f"apad=pad_dur={outro:.3f}")
-        # Standard mode: no fade here; the historical ending fade runs
-        # after loudnorm in _encode_standard, on the whole mix.
-        narration_chain.append(f"atrim=0:{total:.3f}")
+            narration_graph = self._bedtime_narration_graph(
+                narration_duration, intro, outro, total
+            )
+        else:
+            narration_chain = []
+            if intro > 0:
+                narration_chain.append(f"adelay={round(intro * 1000)}:all=1")
+            if outro > 0:
+                narration_chain.append(f"apad=pad_dur={outro:.3f}")
+            # Standard mode: no fade here; the historical ending fade runs
+            # after loudnorm in _encode_standard, on the whole mix.
+            narration_chain.append(f"atrim=0:{total:.3f}")
+            narration_graph = f"[0:a]{','.join(narration_chain)}[narr]"
         if bgm_wav is None:
-            graph = f"[0:a]{','.join(narration_chain)}[out]"
+            graph = narration_graph.replace("[narr]", "[out]")
             argv = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(narration_wav),
                     "-filter_complex", graph, "-map", "[out]"]
         else:
@@ -388,7 +451,7 @@ class AudioProcessor:
                     f"afade=t=out:st={fade_start:.3f}:d={fade_duration:.3f}:curve=hsin,atrim=0:{total:.3f}"
                 )
             graph = (
-                f"[0:a]{','.join(narration_chain)}[narr];"
+                f"{narration_graph};"
                 f"[1:a]{bgm_chain}[bgm];"
                 f"[narr][bgm]amix=inputs=2:duration=first:normalize=0[out]"
             )
