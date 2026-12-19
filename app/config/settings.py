@@ -19,6 +19,7 @@ class SettingsError(ValueError):
 
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_REGION_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 #: Background-music bed level under narration, in dB. Default -15 dB: the
 #: -12 dB default made the finished bedtime file loud and flat overall
@@ -34,6 +35,14 @@ def validate_environment_variable_name(name: str) -> str:
     if not isinstance(name, str) or not _ENV_NAME_RE.fullmatch(name):
         raise SettingsError("environment variable name is invalid")
     return name
+
+
+def normalize_azure_region(region: str) -> str:
+    """Return a normalized Azure region slug, or an empty string if invalid."""
+    if not isinstance(region, str):
+        return ""
+    normalized = region.strip().lower()
+    return normalized if _REGION_SLUG_RE.fullmatch(normalized) else ""
 
 
 def parse_duration_options(value: str) -> tuple[int, ...]:
@@ -90,7 +99,6 @@ class LLMSettings:
 class TTSSettings:
     provider: str = "azure"
     region: str = ""
-    region_env_var: str = "AZURE_SPEECH_REGION"
     voice_id: str = DEFAULT_VOICE_ID
     api_key_env_var: str = "AZURE_SPEECH_KEY"
     voice_candidates: tuple[str, ...] = (DEFAULT_VOICE_ID,)
@@ -102,7 +110,6 @@ class TTSSettings:
         if not self.voice_id.strip():
             raise SettingsError("voice_id is required")
         validate_environment_variable_name(self.api_key_env_var)
-        validate_environment_variable_name(self.region_env_var)
         if not isinstance(self.voice_candidates, (list, tuple)) or any(
             not isinstance(item, str) or not item.strip() for item in self.voice_candidates
         ):
@@ -195,10 +202,10 @@ class AppSettings:
     audio: AudioSettings = AudioSettings()
     budget: BudgetSettings = BudgetSettings()
     output_dir: str = ""
-    schema_version: int = 2
+    schema_version: int = 3
 
     def __post_init__(self) -> None:
-        if self.schema_version != 2:
+        if self.schema_version != 3:
             raise SettingsError("unsupported settings schema_version")
 
     def to_dict(self) -> dict[str, Any]:
@@ -207,7 +214,7 @@ class AppSettings:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> AppSettings:
         schema_version = value.get("schema_version", 1)
-        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version not in {1, 2}:
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version not in {1, 2, 3}:
             raise SettingsError("unsupported settings schema_version")
         for group in ("llm", "tts", "story", "audio", "budget"):
             if not isinstance(value.get(group, {}), Mapping):
@@ -217,6 +224,18 @@ class AppSettings:
         llm_section = dict(value.get("llm", {}))
         tts_section = dict(value.get("tts", {}))
         story_section = dict(value.get("story", {}))
+        legacy_region_env_name = tts_section.pop("region_env_var", None)
+        if schema_version < 3:
+            region_env_name = validate_environment_variable_name(
+                "AZURE_SPEECH_REGION"
+                if legacy_region_env_name is None
+                else legacy_region_env_name
+            )
+            environment_region = normalize_azure_region(os.environ.get(region_env_name, ""))
+            if environment_region:
+                # Preserve the old env-first behavior once, then make settings.json
+                # the sole source of truth for the region.
+                tts_section["region"] = environment_region
         # v1 used Credential Manager and older files recorded mock_mode. Both
         # are unknown fields now and are discarded while all other non-secret
         # preferences are kept. A retired llm provider "mock" normalizes to the
@@ -248,7 +267,7 @@ class AppSettings:
                 audio=AudioSettings(**value.get("audio", {})),
                 budget=BudgetSettings(**value.get("budget", {})),
                 output_dir=value.get("output_dir", ""),
-                schema_version=2,
+                schema_version=3,
             )
         except TypeError as exc:
             raise SettingsError("settings contain unknown or missing fields") from exc
@@ -264,7 +283,11 @@ def load_settings(path: str | Path) -> AppSettings:
         raise SettingsError("settings file could not be read") from exc
     if not isinstance(value, Mapping):
         raise SettingsError("settings root must be a JSON object")
-    return AppSettings.from_dict(value)
+    settings = AppSettings.from_dict(value)
+    source_version = value.get("schema_version", 1)
+    if isinstance(source_version, int) and not isinstance(source_version, bool) and source_version < 3:
+        save_settings(settings, settings_path)
+    return settings
 
 
 def save_settings(settings: AppSettings, path: str | Path) -> None:

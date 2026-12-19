@@ -93,7 +93,7 @@ class SettingsDialog:
         self.llm_key_env_name = StringVar(value=settings.llm.api_key_env_var)
         self.llm_key = StringVar(value=os.environ.get(settings.llm.api_key_env_var, ""))
         self.llm_key_visible = BooleanVar(value=False)
-        self.azure_region = StringVar(value=resolve_azure_region(settings.tts.region))
+        self.azure_region = StringVar(value=settings.tts.region)
         self.azure_key_env_name = StringVar(value=settings.tts.api_key_env_var)
         self.azure_key = StringVar(value=os.environ.get(settings.tts.api_key_env_var, ""))
         self.azure_key_visible = BooleanVar(value=False)
@@ -104,11 +104,6 @@ class SettingsDialog:
         self.provider_notice = StringVar(
             value=MOCK_PROVIDER_NOTICE if settings.tts.provider == "mock" else AZURE_PROVIDER_NOTICE
         )
-        # Region holds the settings.json fallback slug; the dropdown shows a
-        # Chinese label while the env-var column shows the effective override.
-        self.azure_region = StringVar(value=settings.tts.region)
-        self.region_env_name = StringVar(value=settings.tts.region_env_var)
-        self.region_env_value = StringVar(value=os.environ.get(settings.tts.region_env_var, ""))
         self.duration_options = StringVar(value="|".join(str(item) for item in settings.story.duration_options_min))
         # Show the effective default when the JSON setting remains empty.
         self.output_dir = StringVar(value=settings.output_dir or str(paths.default_output_dir))
@@ -122,8 +117,6 @@ class SettingsDialog:
         self.model_options: tuple[str, ...] = ()
         self.llm_key_env_name.trace_add("write", lambda *_: self._refresh_environment_key("llm"))
         self.azure_key_env_name.trace_add("write", lambda *_: self._refresh_environment_key("azure"))
-        self.region_env_name.trace_add("write", lambda *_: self._refresh_region_env_value())
-
         frame = ttk.Frame(self.window, padding=12)
         frame.grid(row=0, column=0, sticky="nsew")
         self.window.columnconfigure(0, weight=1)
@@ -189,32 +182,22 @@ class SettingsDialog:
             row=0, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3
         )
         ttk.Label(tts, text="Azure Speech Region").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
-        region_row = ttk.Frame(tts)
-        region_row.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
-        region_row.columnconfigure(3, weight=1)
-        ttk.Label(region_row, text="環境變數名稱").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        ttk.Entry(region_row, textvariable=self.region_env_name, width=20).grid(row=0, column=1, sticky="ew")
-        ttk.Label(region_row, text="目前環境變數值").grid(row=0, column=2, sticky="w", padx=(8, 6))
-        ttk.Entry(region_row, textvariable=self.region_env_value, state="readonly").grid(row=0, column=3, sticky="ew")
         region_select = ttk.Frame(tts)
-        region_select.grid(row=2, column=1, columnspan=3, sticky="ew", pady=3)
-        region_select.columnconfigure(1, weight=1)
-        ttk.Label(region_select, text="區域（備用值）").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        region_select.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
+        region_select.columnconfigure(0, weight=1)
         self.region_combo = ttk.Combobox(
             region_select,
             state="readonly",
             values=tuple(label for _slug, label in AZURE_REGION_CHOICES),
             width=34,
         )
-        self.region_combo.grid(row=0, column=1, sticky="ew")
+        self.region_combo.grid(row=0, column=0, sticky="ew")
         self.region_combo.set(region_display(self.azure_region.get()) or AZURE_REGION_CHOICES[0][1])
         self.azure_region.set(region_slug(self.region_combo.get()))
         self.region_combo.bind(
             "<<ComboboxSelected>>",
             lambda _event: self.azure_region.set(region_slug(self.region_combo.get())),
         )
-        ttk.Button(region_select, text="儲存環境變數", command=self._save_environment_region).grid(row=0, column=2, padx=(6, 0))
-        ttk.Button(region_select, text="清除環境變數", command=self._clear_environment_region).grid(row=0, column=3, padx=(6, 0))
 
         credentials = ttk.LabelFrame(scroll_frame, text="憑證管理（Windows 使用者環境變數）", padding=8)
         credentials.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
@@ -346,32 +329,6 @@ class SettingsDialog:
             return
         key_var.set(os.environ.get(name, ""))
 
-    def _refresh_region_env_value(self) -> None:
-        name = self.region_env_name.get().strip()
-        self.region_env_value.set(os.environ.get(name, "") if name else "")
-
-    def _save_environment_region(self) -> None:
-        try:
-            name = validate_environment_variable_name(self.region_env_name.get().strip())
-            save_user_environment_variable(name, self.azure_region.get().strip())
-        except (SettingsError, EnvironmentVariableError):
-            self.status.set("環境變數儲存失敗；請確認名稱及 Windows 使用者環境變數權限。")
-            return
-        self._refresh_region_env_value()
-        self.status.set(f"已儲存 {name} 至 Windows 使用者環境變數，並更新目前程序。")
-
-    def _clear_environment_region(self) -> None:
-        try:
-            name = validate_environment_variable_name(self.region_env_name.get().strip())
-            clear_user_environment_variable(name)
-        except (SettingsError, EnvironmentVariableError):
-            self.status.set("環境變數清除失敗；請確認名稱及 Windows 使用者環境變數權限。")
-            return
-        self._refresh_region_env_value()
-        self.status.set(
-            f"已清除 {name} 的使用者層與目前程序值；同名 Machine 環境變數不會被清除，重新啟動後可能再次取得。"
-        )
-
     def _toggle_key_visibility(self, service: str) -> None:
         """Toggle one key's visibility; kept for tests and programmatic use."""
         if service == "llm":
@@ -478,10 +435,7 @@ class SettingsDialog:
         self._start_llm_models_request("llm-models")
 
     def _azure_adapter(self) -> AzureTTSAdapter:
-        region = resolve_azure_region(
-            self.azure_region.get(),
-            variable_name=validate_environment_variable_name(self.region_env_name.get().strip()),
-        )
+        region = resolve_azure_region(self.azure_region.get())
         name = validate_environment_variable_name(self.azure_key_env_name.get().strip())
         if not region:
             raise SettingsError("Azure Speech region is invalid")
@@ -642,8 +596,7 @@ class SettingsDialog:
                 ),
                 tts=replace(
                     self.settings.tts,
-                    region=resolve_azure_region(self.azure_region.get(), environ={}),
-                    region_env_var=validate_environment_variable_name(self.region_env_name.get().strip()),
+                    region=resolve_azure_region(self.azure_region.get()),
                     provider=provider,
                     api_key_env_var=azure_env_name,
                     voice_candidates=candidates,

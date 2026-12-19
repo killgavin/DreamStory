@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import os
-import re
 import threading
 from enum import StrEnum
 from typing import Mapping
 
-from app.config.settings import validate_environment_variable_name
+from app.config.settings import normalize_azure_region, validate_environment_variable_name
 
 
 AZURE_ENVIRONMENT_VARIABLE = "AZURE_SPEECH_KEY"
@@ -77,19 +76,6 @@ class AzureSpeechCredentialResolver:
         return resolved.source if resolved else AzureCredentialSource.UNSET
 
 
-_REGION_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-
-
-def resolve_azure_region(
-    configured: str = "",
-    *,
-    environ: Mapping[str, str] | None = None,
-    variable_name: str = "AZURE_SPEECH_REGION",
-) -> str:
-    environment = os.environ if environ is None else environ
-    name = validate_environment_variable_name(variable_name)
-    environment_region = environment.get(name, "").strip().lower()
-    if environment_region and _REGION_RE.fullmatch(environment_region):
-        return environment_region
-    region = configured.strip().lower()
-    return region if _REGION_RE.fullmatch(region) else ""
+def resolve_azure_region(configured: str = "") -> str:
+    """Validate the region configured in settings; environment variables are ignored."""
+    return normalize_azure_region(configured)

@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -14,7 +15,7 @@ from app.config.settings import (
 
 def test_defaults_match_approved_mock_profile():
     settings = AppSettings()
-    assert settings.schema_version == 2
+    assert settings.schema_version == 3
     assert settings.llm.timeout_sec == 120
     assert settings.llm.allow_remote is False
     assert settings.llm.api_key_env_var == "LLMSHARE_API_KEY"
@@ -28,7 +29,8 @@ def test_defaults_match_approved_mock_profile():
     assert settings.budget.allow_paid_fallback is False
 
 
-def test_v1_settings_migrate_non_secret_preferences_and_drop_credential_manager_selector():
+def test_v1_settings_migrate_non_secret_preferences_and_drop_credential_manager_selector(monkeypatch):
+    monkeypatch.delenv("AZURE_SPEECH_REGION", raising=False)
     legacy = {
         "schema_version": 1,
         "llm": {
@@ -46,13 +48,14 @@ def test_v1_settings_migrate_non_secret_preferences_and_drop_credential_manager_
 
     migrated = AppSettings.from_dict(legacy)
 
-    assert migrated.schema_version == 2
+    assert migrated.schema_version == 3
     assert migrated.llm.model == "retained-model"
     assert migrated.llm.provider == "openai-compatible"
     assert migrated.llm.api_key_env_var == "LLMSHARE_API_KEY"
     assert not hasattr(migrated.llm, "api_key_storage")
     assert not hasattr(migrated.llm, "mock_mode")
     assert migrated.tts.provider == "mock"
+    assert migrated.tts.region == "eastus"
     assert migrated.tts.voice_candidates == ("voice-retained",)
     assert migrated.story.duration_options_min == (10, 15, 20)
     assert migrated.story.duration_min == 20
@@ -73,20 +76,58 @@ def test_legacy_mock_fields_are_dropped_or_normalized_on_load(tmp_path):
     assert loaded.tts.provider == "azure"
 
 
-def test_legacy_settings_without_region_env_var_get_default(tmp_path):
+def test_v2_settings_migrate_effective_environment_region_to_json_once(tmp_path, monkeypatch):
     payload = AppSettings().to_dict()
-    del payload["tts"]["region_env_var"]
+    payload["schema_version"] = 2
+    payload["tts"]["region"] = "eastus"
+    payload["tts"]["region_env_var"] = "CUSTOM_REGION"
+    monkeypatch.setenv("CUSTOM_REGION", " westus2 ")
     path = tmp_path / "settings.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
 
     loaded = load_settings(path)
 
-    assert loaded.tts.region_env_var == "AZURE_SPEECH_REGION"
+    assert loaded.schema_version == 3
+    assert loaded.tts.region == "westus2"
+    assert os.environ["CUSTOM_REGION"] == " westus2 "
+    migrated_payload = json.loads(path.read_text(encoding="utf-8"))
+    assert migrated_payload["tts"]["region"] == "westus2"
+    assert "region_env_var" not in migrated_payload["tts"]
+    monkeypatch.setenv("CUSTOM_REGION", "centralus")
+    assert load_settings(path).tts.region == "westus2"
 
 
-def test_invalid_region_env_var_name_is_rejected():
+def test_v2_settings_without_region_env_name_migrate_default_environment_region(tmp_path, monkeypatch):
+    payload = AppSettings().to_dict()
+    payload["schema_version"] = 2
+    payload["tts"]["region"] = ""
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "japaneast")
+
+    assert load_settings(path).tts.region == "japaneast"
+    assert json.loads(path.read_text(encoding="utf-8"))["tts"]["region"] == "japaneast"
+    assert os.environ["AZURE_SPEECH_REGION"] == "japaneast"
+
+
+def test_v2_settings_migrate_saved_region_when_environment_region_is_invalid(tmp_path, monkeypatch):
+    payload = AppSettings().to_dict()
+    payload["schema_version"] = 2
+    payload["tts"]["region"] = "eastus"
+    payload["tts"]["region_env_var"] = "CUSTOM_REGION"
+    monkeypatch.setenv("CUSTOM_REGION", "bad.region")
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_settings(path).tts.region == "eastus"
+    migrated_payload = json.loads(path.read_text(encoding="utf-8"))
+    assert "region_env_var" not in migrated_payload["tts"]
+
+
+@pytest.mark.parametrize("name", ["", "BAD-NAME"])
+def test_invalid_legacy_region_env_var_name_is_rejected(name):
     with pytest.raises(SettingsError):
-        AppSettings.from_dict({"tts": {"region_env_var": "BAD-NAME"}})
+        AppSettings.from_dict({"schema_version": 2, "tts": {"region_env_var": name}})
 
 
 def test_settings_save_load_is_utf8_atomic_and_contains_no_secret(tmp_path):
@@ -96,6 +137,8 @@ def test_settings_save_load_is_utf8_atomic_and_contains_no_secret(tmp_path):
     assert load_settings(path) == settings
     payload = path.read_text(encoding="utf-8")
     assert '"api_key_env_var": "LLMSHARE_API_KEY"' in payload
+    assert '"schema_version": 3' in payload
+    assert "region_env_var" not in payload
     assert "api_key_storage" not in payload
     assert "mock_mode" not in payload
     assert '"api_key":' not in payload
@@ -157,4 +200,4 @@ def test_example_settings_is_loadable():
     example = json.loads(Path("config/settings.example.json").read_text(encoding="utf-8"))
     settings = AppSettings.from_dict(example)
     assert settings.llm.timeout_sec == 120
-    assert settings.schema_version == 2
+    assert settings.schema_version == 3

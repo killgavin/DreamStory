@@ -64,7 +64,7 @@ py -3.12 -m venv .venv
 
 設定與工作資料預設存於 `%LOCALAPPDATA%\DreamStory`，MP3 預設輸出至 `%USERPROFILE%\Music\DreamStory`。貼上或匯入他人文字前，使用者必須確認具有適當使用權；原始文字保存在工作目錄，修飾結果另存且不覆寫原文。故事草稿保存在工作 manifest，編輯稿是後續語音生成的依據。
 
-設定檔 v1 會在載入時遷移非機密偏好至 v2；舊 Credential Manager 值保持在作業系統，不會被本程式讀取、寫入、清除或遷移。使用者層環境變數可供同一 Windows 使用者執行的程序讀取。
+設定檔 v1/v2 會在載入時遷移非機密偏好至 v3；舊 Azure Region 環境變數的有效值會一次遷移至設定檔中的 `tts.region`，但環境變數本身不會被刪除。舊 Credential Manager 值保持在作業系統，不會被本程式讀取、寫入、清除或遷移。使用者層環境變數可供同一 Windows 使用者執行的程序讀取。
 
 ## 驗證與打包
 

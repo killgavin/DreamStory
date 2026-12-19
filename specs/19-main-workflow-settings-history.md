@@ -78,3 +78,9 @@
 - 主題生成與既有草稿以已保存的實際 TTS 文字分析；AI 修飾以已保存的修飾稿為分析來源。每一 LLM 區塊操作前，UI 顯示主機、用途及區塊序號並逐次確認。
 - 歷史完成工作可開啟 pronunciation review；輸出後校正建立 child revision，顯示 parent、序號與狀態。仍有 child 的 parent 暫不可刪除，須先逐一處理 child，不採 cascade。
 - Azure 試聽或 revision 重合成前要求使用者明確確認 NT$0 額度並取得 Azure key；額度未知或取消時不得送出。自動化只用 Stub/Fake。
+
+## 2026-12-19 區域設定修訂
+
+- Azure Region 為非機密偏好，實際值只保存於 settings.json 的 `tts.region`；執行時不讀取區域環境變數。設定頁以區域下拉選單編輯，透過「儲存設定」寫入。
+- 設定 schema 升至 v3。讀取 schema v1/v2 時，若舊 `tts.region_env_var` 指向的環境變數包含有效區域，將其有效值一次遷移至 `tts.region`；否則保留原設定值。遷移會保存 v3 設定，不會刪除 Windows 環境變數。
+- LLM/Azure Key 的環境變數名稱設定與 Key 取值流程不變。本次不改既有工作 manifest 所記錄的 Region 或工作重試／恢復語意。

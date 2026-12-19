@@ -2,7 +2,7 @@
 
 ## GUI 畫面
 主視窗：故事主題輸入框、長度 10/15/20 分鐘、聲線下拉、速度 80–100%、產生按鈕、取消按鈕、進度條、狀態/錯誤訊息、輸出路徑、開啟資料夾。
-設定視窗（2026-11-18 重組）：LLM API Base URL、Model 與單一「連線測試並載入模型清單」按鈕（只呼叫 GET /models）；TTS Provider（僅 azure）與 Azure Region（readonly 下拉選單，顯示 `slug｜中文說明` 之 16 項精選地區；另有環境變數名稱（可編輯，預設 `AZURE_SPEECH_REGION`）｜目前環境變數值（唯讀、不遮罩）｜儲存環境變數｜清除環境變數 一列，下拉選單為環境變數未設定時的 settings.json 備用值）；「憑證管理」一列式 API Key 管理（環境變數名稱｜值｜☑顯示｜儲存｜清除，LLM／Azure 各一列）；聲線管理（取得 Azure 聲線清單（含連線測試）、候選加入／移除、手動聲線 ID）；故事輸出設定（時長清單、輸出目錄與瀏覽）。設定視窗不再顯示靜態說明文字；Machine scope 限制與 NT$0 政策改以操作後的狀態列訊息與遠端逐次授權對話框傳達。費用限制維持每篇新增 API 上限 NT$0（不可設定，見 09）。
+設定視窗（2026-12-19 區域設定修訂）：LLM API Base URL、Model 與單一「連線測試並載入模型清單」按鈕（只呼叫 GET /models）；TTS Provider（僅 azure）與 Azure Region readonly 下拉選單（顯示 `slug｜中文說明` 之 16 項精選地區，實際區域值直接儲存於 settings.json）；「憑證管理」一列式 API Key 管理（環境變數名稱｜值｜☑顯示｜儲存｜清除，LLM／Azure 各一列）；聲線管理（取得 Azure 聲線清單（含連線測試）、候選加入／移除、手動聲線 ID）；故事輸出設定（時長清單、輸出目錄與瀏覽）。設定視窗不再顯示靜態說明文字；Machine scope 限制與 NT$0 政策改以操作後的狀態列訊息與遠端逐次授權對話框傳達。費用限制維持每篇新增 API 上限 NT$0（不可設定，見 09）。
 
 ## 狀態與 UI
 - 啟動時檢查 ffmpeg/ffprobe、可寫資料夾、API 設定；缺失提供修復說明。
@@ -13,7 +13,7 @@
 - Cancel 設置 token；進行中的遠端請求可能不能即時取消。
 
 ## 設定與安全
-- settings.json 只保存非敏感設定；LLM/Azure Speech Key 從設定指定的 Windows 使用者環境變數讀取，預設名稱分別為 `LLMSHARE_API_KEY`、`AZURE_SPEECH_KEY`；Azure Speech Region 亦由環境變數解析（名稱可設定，預設 `AZURE_SPEECH_REGION`，欄位 `tts.region_env_var`），解析順序為環境變數優先、`settings.json` 的 `tts.region` 為環境變數未設定時的備用值；應用程式不使用 Credential Manager。
+- settings.json 只保存非敏感設定；LLM/Azure Speech Key 從設定指定的 Windows 使用者環境變數讀取，預設名稱分別為 `LLMSHARE_API_KEY`、`AZURE_SPEECH_KEY`。Azure Speech Region 是非機密設定，實際區域值直接存於 `tts.region`，不讀取區域環境變數；舊 schema v1/v2 設定會把舊區域環境變數的有效值一次遷移至 settings.json，並保留使用者的環境變數不動。應用程式不使用 Credential Manager。
 - log 不得寫入 Key、完整請求標頭、敏感回應；提供「清除金鑰」操作。
 - 資料目錄採 `%LOCALAPPDATA%/DreamStory/`；輸出預設 `%USERPROFILE%/Music/DreamStory/`，可設定。
 - 不使用 admin 權限；不得自行開放入站網路埠。
@@ -34,7 +34,7 @@
 ## Azure Speech 設定與安全
 - TTS Provider 預設 azure（設定視窗只提供 azure；舊設定值 mock 照舊可載入，其去留列為後續重新評估項目）。選擇 azure 不會自動連線；使用者按下連線測試或開始 Azure 工作才發出請求。
 - API Key 預設遮蔽，每組 Key 以「名稱｜值｜☑顯示｜儲存｜清除」一列管理。清除只操作 Windows 使用者層與目前程序；Machine scope 不由應用程式處理。設定檔不存 Key。
-- Azure Region 以 readonly 下拉選單選取（16 項精選地區，顯示 `slug｜中文說明`；legacy slug 顯示 `slug（未在精選清單）` 並可改選）。Region 非機密，環境變數列不遮罩：名稱可編輯、唯讀顯示目前環境變數值，「儲存環境變數」把下拉 slug 寫入使用者層＋目前程序，「清除環境變數」只清除環境變數並保留 settings.json 備用值。
+- Azure Region 以 readonly 下拉選單選取（16 項精選地區，顯示 `slug｜中文說明`；legacy slug 顯示 `slug（未在精選清單）` 並可改選），一般設定儲存時直接寫入 settings.json。區域環境變數僅於一次性舊設定遷移時讀取；不提供區域環境變數編輯、儲存或清除操作。
 - Key 和認證錯誤文字不得進入 log、例外訊息、錯誤回報、JSON、manifest、cache、音檔或 EXE；不使用明文檔案回退。
 - Tk widget 操作只在 UI thread；連線測試、TTS HTTP 請求在背景執行。認證替代透過 UI thread 收集一次輸入。
 

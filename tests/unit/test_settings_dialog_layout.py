@@ -72,9 +72,11 @@ def test_static_notes_are_removed_and_request_buttons_are_merged(tmp_path, monke
         assert not any("費用上限" in text for text in labels)
         assert not any("Machine 層" in text for text in labels)
 
-        # Region column keeps an editable env-var name and a plain (unmasked) value.
-        assert "環境變數名稱" in labels
-        assert "目前環境變數值" in labels
+        # Region is selected directly; only the API-key rows use environment variables.
+        assert not hasattr(dialog, "region_env_name")
+        assert not hasattr(dialog, "region_env_value")
+        assert "儲存環境變數" not in buttons
+        assert "清除環境變數" not in buttons
 
         # Redundant connection-test buttons are gone; each service has one
         # request button that covers both connectivity and listing.
@@ -100,17 +102,15 @@ def test_static_notes_are_removed_and_request_buttons_are_merged(tmp_path, monke
         root.destroy()
 
 
-def test_region_dropdown_lists_curated_choices_with_env_var_column(tmp_path, monkeypatch):
+def test_region_dropdown_lists_curated_choices_and_uses_saved_value(tmp_path, monkeypatch):
     root, dialog = build_dialog(tmp_path, monkeypatch)
     try:
-        assert dialog.region_env_name.get() == "AZURE_SPEECH_REGION"
-        assert dialog.region_env_value.get() == ""
         assert str(dialog.region_combo.cget("state")) == "readonly"
         values = tuple(dialog.region_combo.cget("values"))
         assert len(values) == 16
         assert all("｜" in label for label in values)
         assert values[0] == "eastasia｜東亞・香港"
-        # The dropdown is bound to the settings.json fallback slug, not free text.
+        # The selected value is the actual settings.json region.
         assert dialog.region_combo.get() in values
         assert dialog.azure_region.get() in {
             slug for slug, _label in AZURE_REGION_CHOICES
@@ -152,13 +152,6 @@ def test_key_rows_use_independent_show_checkbuttons(tmp_path, monkeypatch):
         assert dialog.azure_key_visible.get() is False
         assert dialog.azure_key_entry.cget("show") == "*"
 
-        # Region env value is plain text (no masking) and refreshes when the
-        # configured environment variable name changes.
-        assert dialog.region_env_value.get() == ""
-        monkeypatch.setenv("CUSTOM_REGION", "westus2")
-        dialog.region_env_name.set("CUSTOM_REGION")
-        dialog._refresh_region_env_value()
-        assert dialog.region_env_value.get() == "westus2"
     finally:
         dialog._close()
         root.destroy()

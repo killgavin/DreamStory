@@ -297,7 +297,7 @@ class AzureTTSAdapter:
 
         # The caller resolves the region (env-first via the configured variable
         # name); validate the slug here without re-reading the default env name.
-        self.region = resolve_azure_region(region, environ={})
+        self.region = resolve_azure_region(region)
         self._key_provider = key_provider or (lambda: None)
         self._transport = transport or _azure_https_transport
         self.timeout_sec = timeout_sec

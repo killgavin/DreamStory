@@ -55,29 +55,15 @@ def test_resolved_credential_cannot_be_serialized_to_json():
 
 @pytest.mark.parametrize("region", ["westus2", "east-us", "japaneast"])
 def test_region_accepts_expected_azure_region_slug(region):
-    assert resolve_azure_region("", environ={"AZURE_SPEECH_REGION": region}) == region
+    assert resolve_azure_region(region) == region
 
 
 @pytest.mark.parametrize("region", ["", "https://host", "westus2.attacker", "../westus2", "-westus"])
 def test_region_rejects_missing_or_host_injection_values(region):
-    assert resolve_azure_region(region, environ={}) == ""
+    assert resolve_azure_region(region) == ""
 
 
-def test_environment_region_has_priority_over_gui_value():
-    assert resolve_azure_region("eastus", environ={"AZURE_SPEECH_REGION": "westus2"}) == "westus2"
-
-
-def test_invalid_environment_region_can_be_corrected_by_gui_value():
-    assert resolve_azure_region("eastus", environ={"AZURE_SPEECH_REGION": "bad.region"}) == "eastus"
-
-
-def test_custom_environment_variable_name_is_honoured():
-    assert (
-        resolve_azure_region("eastus", environ={"CUSTOM_REGION": "westus2"}, variable_name="CUSTOM_REGION")
-        == "westus2"
-    )
-    assert resolve_azure_region("eastus", environ={}, variable_name="CUSTOM_REGION") == "eastus"
-
-
-def test_default_variable_name_keeps_backwards_compatibility():
-    assert resolve_azure_region("", environ={"AZURE_SPEECH_REGION": "japaneast"}) == "japaneast"
+def test_region_resolution_uses_configured_value_only(monkeypatch):
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "westus2")
+    assert resolve_azure_region("eastus") == "eastus"
+    assert resolve_azure_region("") == ""

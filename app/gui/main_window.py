@@ -1985,17 +1985,14 @@ class MainWindow:
         ):
             self.status_var.set("已取消 Azure TTS；沒有送出 Azure 請求。")
             return False
-        region = resolve_azure_region(
-            self.settings.tts.region,
-            variable_name=self.settings.tts.region_env_var,
-        )
+        region = resolve_azure_region(self.settings.tts.region)
         if not region:
             entered_region = simpledialog.askstring(
                 "Azure Speech Region",
-                "請輸入 Azure Speech Region（備用值，環境變數未設定時生效）：",
+                "請輸入 Azure Speech Region（儲存於一般設定）：",
                 parent=self.root,
             )
-            region = resolve_azure_region(entered_region or "", environ={})
+            region = resolve_azure_region(entered_region or "")
             if not region:
                 self.status_var.set("Region 未設定或格式無效；沒有送出 Azure 請求。")
                 return False
