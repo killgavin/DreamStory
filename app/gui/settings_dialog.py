@@ -37,16 +37,29 @@ from app.security.llm_credentials import (
     LLMCredentialResolver,
 )
 from app.tts.errors import TTSAuthError, TTSError, network_error_category
-from app.tts.providers import AzureTTSAdapter, AzureVoice
+from app.security.gemini_credentials import GEMINI_ENVIRONMENT_VARIABLE
+from app.tts.providers import GEMINI_VOICES, AzureTTSAdapter, AzureVoice
 
 
-TTS_PROVIDER_CHOICES = ("azure", "mock")
+TTS_PROVIDER_CHOICES = ("azure", "gemini", "mock")
 
 MOCK_PROVIDER_NOTICE = (
     "mock 為離線測試用提示音，不含故事朗讀，也不會呼叫 Azure、不需要 Key 與 Region；"
     "僅供流程測試，不可作為語音品質驗收。"
 )
 AZURE_PROVIDER_NOTICE = ""
+GEMINI_PROVIDER_NOTICE = (
+    "gemini 為付費 API（Gemini 3.8 Flash TTS，整篇一次生成）；"
+    "產生語音前會跳費用確認，費用由 Cloud 抵免額折抵，不宣稱 NT$0。"
+)
+
+
+def provider_notice(provider: str) -> str:
+    if provider == "mock":
+        return MOCK_PROVIDER_NOTICE
+    if provider == "gemini":
+        return GEMINI_PROVIDER_NOTICE
+    return AZURE_PROVIDER_NOTICE
 
 
 def is_loopback_url(base_url: str) -> bool:
@@ -97,13 +110,15 @@ class SettingsDialog:
         self.azure_key_env_name = StringVar(value=settings.tts.api_key_env_var)
         self.azure_key = StringVar(value=os.environ.get(settings.tts.api_key_env_var, ""))
         self.azure_key_visible = BooleanVar(value=False)
+        self.gemini_key_env_name = StringVar(value=settings.tts.gemini_api_key_env_var)
+        self.gemini_key = StringVar(value=os.environ.get(settings.tts.gemini_api_key_env_var, ""))
+        self.gemini_key_visible = BooleanVar(value=False)
+        self.gemini_voice = StringVar(value=settings.tts.gemini_voice_id)
         self.azure_provider = StringVar(value=settings.tts.provider)
         # Both providers stay selectable: "mock" is an offline fixture used for
         # end-to-end flow testing, "azure" is the production provider. The
         # notice below the dropdown explains what mock does and does not do.
-        self.provider_notice = StringVar(
-            value=MOCK_PROVIDER_NOTICE if settings.tts.provider == "mock" else AZURE_PROVIDER_NOTICE
-        )
+        self.provider_notice = StringVar(value=provider_notice(settings.tts.provider))
         self.duration_options = StringVar(value="|".join(str(item) for item in settings.story.duration_options_min))
         # Show the effective default when the JSON setting remains empty.
         self.output_dir = StringVar(value=settings.output_dir or str(paths.default_output_dir))
@@ -117,6 +132,7 @@ class SettingsDialog:
         self.model_options: tuple[str, ...] = ()
         self.llm_key_env_name.trace_add("write", lambda *_: self._refresh_environment_key("llm"))
         self.azure_key_env_name.trace_add("write", lambda *_: self._refresh_environment_key("azure"))
+        self.gemini_key_env_name.trace_add("write", lambda *_: self._refresh_environment_key("gemini"))
         frame = ttk.Frame(self.window, padding=12)
         frame.grid(row=0, column=0, sticky="nsew")
         self.window.columnconfigure(0, weight=1)
@@ -198,6 +214,18 @@ class SettingsDialog:
             "<<ComboboxSelected>>",
             lambda _event: self.azure_region.set(region_slug(self.region_combo.get())),
         )
+        ttk.Label(tts, text="Gemini 聲線").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.gemini_voice_combo = ttk.Combobox(
+            tts,
+            textvariable=self.gemini_voice,
+            values=GEMINI_VOICES,
+            width=18,
+        )
+        self.gemini_voice_combo.grid(row=2, column=1, sticky="w", pady=3)
+        ttk.Label(
+            tts, text="預建聲線下拉；也可輸入延伸聲線 ID。與 Azure 聲線分開保存。",
+            foreground="#b45309", wraplength=420,
+        ).grid(row=2, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3)
 
         credentials = ttk.LabelFrame(scroll_frame, text="憑證管理（Windows 使用者環境變數）", padding=8)
         credentials.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
@@ -237,6 +265,22 @@ class SettingsDialog:
         )
         ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("azure")).grid(
             row=2, column=5, padx=(6, 0)
+        )
+        ttk.Label(credentials, text="Gemini").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Entry(credentials, textvariable=self.gemini_key_env_name, width=20).grid(row=3, column=1, sticky="ew", pady=3)
+        self.gemini_key_entry = ttk.Entry(credentials, textvariable=self.gemini_key, show="*")
+        self.gemini_key_entry.grid(row=3, column=2, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Checkbutton(
+            credentials,
+            text="",
+            variable=self.gemini_key_visible,
+            command=lambda: self._apply_key_visibility("gemini"),
+        ).grid(row=3, column=3, padx=(6, 0))
+        ttk.Button(credentials, text="儲存", command=lambda: self._save_environment_key("gemini")).grid(
+            row=3, column=4, padx=(6, 0)
+        )
+        ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("gemini")).grid(
+            row=3, column=5, padx=(6, 0)
         )
 
         voices = ttk.LabelFrame(scroll_frame, text="聲線管理", padding=8)
@@ -319,6 +363,8 @@ class SettingsDialog:
     def _set_key_var(self, service: str) -> tuple[StringVar, StringVar, str]:
         if service == "llm":
             return self.llm_key_env_name, self.llm_key, LLM_ENVIRONMENT_VARIABLE
+        if service == "gemini":
+            return self.gemini_key_env_name, self.gemini_key, GEMINI_ENVIRONMENT_VARIABLE
         return self.azure_key_env_name, self.azure_key, AZURE_ENVIRONMENT_VARIABLE
 
     def _refresh_environment_key(self, service: str) -> None:
@@ -333,6 +379,8 @@ class SettingsDialog:
         """Toggle one key's visibility; kept for tests and programmatic use."""
         if service == "llm":
             self.llm_key_visible.set(not self.llm_key_visible.get())
+        elif service == "gemini":
+            self.gemini_key_visible.set(not self.gemini_key_visible.get())
         else:
             self.azure_key_visible.set(not self.azure_key_visible.get())
         self._apply_key_visibility(service)
@@ -340,6 +388,8 @@ class SettingsDialog:
     def _apply_key_visibility(self, service: str) -> None:
         if service == "llm":
             self.llm_key_entry.configure(show="" if self.llm_key_visible.get() else "*")
+        elif service == "gemini":
+            self.gemini_key_entry.configure(show="" if self.gemini_key_visible.get() else "*")
         else:
             self.azure_key_entry.configure(show="" if self.azure_key_visible.get() else "*")
 
@@ -547,9 +597,7 @@ class SettingsDialog:
 
     def _on_provider_changed(self, *_args: object) -> None:
         """Explain the selected provider, especially that mock is a test fixture."""
-        self.provider_notice.set(
-            MOCK_PROVIDER_NOTICE if self.azure_provider.get() == "mock" else AZURE_PROVIDER_NOTICE
-        )
+        self.provider_notice.set(provider_notice(self.azure_provider.get()))
 
     def _refresh_background_music_volume_label(self) -> None:
         volume_db = round(float(self.background_music_volume.get()))
@@ -572,6 +620,22 @@ class SettingsDialog:
             durations = parse_duration_options(self.duration_options.get())
             llm_env_name = validate_environment_variable_name(self.llm_key_env_name.get().strip())
             azure_env_name = validate_environment_variable_name(self.azure_key_env_name.get().strip())
+            # getattr fallbacks keep light duck-typed doubles (and any
+            # partially built dialog) saving with the stored Gemini values.
+            gemini_env_var = getattr(self, "gemini_key_env_name", None)
+            gemini_env_name = validate_environment_variable_name(
+                gemini_env_var.get().strip()
+                if gemini_env_var is not None
+                else self.settings.tts.gemini_api_key_env_var
+            )
+            gemini_voice_var = getattr(self, "gemini_voice", None)
+            gemini_voice = (
+                gemini_voice_var.get().strip()
+                if gemini_voice_var is not None
+                else self.settings.tts.gemini_voice_id
+            )
+            if not gemini_voice:
+                raise SettingsError("gemini_voice_id is required")
             provider = self.azure_provider.get()
             if provider not in TTS_PROVIDER_CHOICES:
                 raise SettingsError("unsupported TTS provider")
@@ -601,6 +665,8 @@ class SettingsDialog:
                     api_key_env_var=azure_env_name,
                     voice_candidates=candidates,
                     voice_id=self.settings.tts.voice_id if self.settings.tts.voice_id in candidates else candidates[0],
+                    gemini_voice_id=gemini_voice,
+                    gemini_api_key_env_var=gemini_env_name,
                 ),
                 audio=replace(
                     self.settings.audio,

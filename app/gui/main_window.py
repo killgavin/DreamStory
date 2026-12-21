@@ -33,6 +33,8 @@ from app.models import (
     StoryKind,
 )
 from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
+from app.security.gemini_credentials import GeminiCredentialResolver
+from app.tts.chunking import estimate_gemini_calls
 from app.llm.adapter import RemoteAuthorization
 from app.tts.duration import (
     NEW_WORK_PACING_POLICY,
@@ -76,10 +78,11 @@ _ERROR_MESSAGES = {
     "AUDIO_PROCESSING_FAILED": "音訊處理失敗（FFmpeg/ffprobe 執行錯誤）；可從歷史工作重試，錯誤細節請見下方說明。",
     "TTS_TIMEOUT": "片段音訊處理逾時；已完成片段會保留。",
     "TTS_QUOTA_ERROR": "語音服務回報額度限制；工作已停止。",
-    "TTS_AUTH_ERROR": "Azure Speech 認證失敗或替代輸入已取消；工作已停止。",
+    "TTS_AUTH_ERROR": "語音服務（Azure Speech／Gemini）認證失敗或替代輸入已取消；工作已停止。",
     "TTS_PROVIDER_DISABLED": "目前的 TTS provider 無法使用；請檢查設定。",
-    "TTS_UNAVAILABLE": "Azure Speech 連線或伺服器暫時無法使用；詳細欄位會區分網路錯誤（network error）與伺服器錯誤（server error / HTTP 狀態碼），可稍後重按「產生語音」。",
-    "TTS_INVALID_REQUEST": "Azure Speech 拒絕了這次語音請求；請檢查聲線與文字後重試，詳細欄位含 HTTP 狀態碼。",
+    "TTS_UNAVAILABLE": "語音服務（Azure Speech／Gemini）連線或伺服器暫時無法使用；詳細欄位會區分網路錯誤（network error）與伺服器錯誤（server error / HTTP 狀態碼），可稍後重按「產生語音」。",
+    "TTS_INVALID_REQUEST": "語音服務（Azure Speech／Gemini）拒絕了這次語音請求；請檢查聲線與文字後重試，詳細欄位含 HTTP 狀態碼。",
+    "TTS_UNSUPPORTED": "目前的 TTS provider 不支援這項功能；工作已停止，未送出請求。詳細欄位會說明原因與替代做法。",
     "TTS_PROCESS_FAILED": "語音合成處理失敗；可從歷史工作重試，錯誤細節請見下方說明。",
     "TTS_OUTPUT_INVALID": "片段音訊格式無效；已完成片段會保留。",
     "SOURCE_READ_FAILED": "無法讀取 TXT；請確認檔案為 UTF-8 或 UTF-8 BOM。",
@@ -145,6 +148,9 @@ class MainWindow:
         self.settings = settings or load_settings(self.paths.settings_file)
         self.azure_credentials = AzureSpeechCredentialResolver(
             environment_variable_name=self.settings.tts.api_key_env_var
+        )
+        self.gemini_credentials = GeminiCredentialResolver(
+            environment_variable_name=self.settings.tts.gemini_api_key_env_var
         )
         self.runner = runner or JobRunner(self.paths, self.settings)
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -1044,7 +1050,13 @@ class MainWindow:
             if not story_text.strip():
                 self._show_error("REQUEST_INVALID")
                 return
-            if self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
+            current = self._manifest_for_job(job_id)
+            effective_provider = (
+                self.settings.tts.provider
+                if current is None or current.state is JobState.COMPLETED
+                else (current.tts_provider or self.settings.tts.provider)
+            )
+            if not self._prepare_tts_operation(effective_provider, story_text):
                 return
             voice_id = self.voice_var.get()
             try:
@@ -1052,7 +1064,6 @@ class MainWindow:
             except (ValueError, TypeError):
                 self._show_error("REQUEST_INVALID")
                 return
-            current = self._manifest_for_job(job_id)
             voice_rate_unchanged = bool(
                 current
                 and current.request.voice_id == voice_id
@@ -1118,7 +1129,19 @@ class MainWindow:
         except (ValueError, TypeError):
             self._show_error("REQUEST_INVALID")
             return
-        if self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
+        effective_provider = self.settings.tts.provider
+        if self._current_pronunciation_job_id:
+            try:
+                prepared_manifest = self.runner.jobs.load(self._current_pronunciation_job_id)
+                if prepared_manifest.request == request and prepared_manifest.state is JobState.DRAFT_READY:
+                    effective_provider = (
+                        prepared_manifest.tts_provider or self.settings.tts.provider
+                    )
+            except (OSError, ValueError, TypeError):
+                pass
+        if not self._prepare_tts_operation(
+            effective_provider, self.input_text.get("1.0", "end-1c")
+        ):
             return
         if self._current_pronunciation_job_id:
             try:
@@ -1247,6 +1270,9 @@ class MainWindow:
             azure_prepare=self._prepare_azure_operation,
             azure_key_provider=self.azure_credentials.current_key,
             azure_finish=self.azure_credentials.end_operation,
+            gemini_prepare=self._prepare_gemini_operation,
+            gemini_key_provider=self.gemini_credentials.current_key,
+            gemini_finish=self.gemini_credentials.end_operation,
             on_complete=self.refresh_history,
         )
 
@@ -1266,8 +1292,16 @@ class MainWindow:
             )
             if authorization is None:
                 return
-        if not retrying_story_generation and self.settings.tts.provider == "azure" and not self._prepare_azure_operation():
-            return
+        if not retrying_story_generation:
+            effective_provider = (
+                self.settings.tts.provider
+                if manifest is None or manifest.state is JobState.COMPLETED
+                else (manifest.tts_provider or self.settings.tts.provider)
+            )
+            if not self._prepare_tts_operation(
+                effective_provider, self.input_text.get("1.0", "end-1c")
+            ):
+                return
         if manifest and manifest.request.source_type is SourceType.PROMPT and manifest.story is not None:
             self._launch_job(
                 job_id=selected,
@@ -1341,61 +1375,50 @@ class MainWindow:
                         job_id,
                         progress=report,
                         cancel_event=self._cancel_event,
-                        azure_key_provider=self.azure_credentials.current_key if self.settings.tts.provider == "azure" else None,
+                        azure_key_provider=self.azure_credentials.current_key,
+                        gemini_key_provider=self.gemini_credentials.current_key,
+                        gemini_authorized_calls=getattr(self, "_gemini_authorized_calls", 0),
                     )
                 elif action == "synthesize_draft" and job_id and draft_text is not None:
-                    if self.settings.tts.provider == "azure":
-                        outcome = self.runner.synthesize_draft(
-                            job_id,
-                            draft_text,
-                            voice_id=voice_id,
-                            rate=rate,
-                            progress=report,
-                            cancel_event=self._cancel_event,
-                            azure_key_provider=self.azure_credentials.current_key,
-                        )
-                    else:
-                        outcome = self.runner.synthesize_draft(
-                            job_id,
-                            draft_text,
-                            voice_id=voice_id,
-                            rate=rate,
-                            progress=report,
-                            cancel_event=self._cancel_event,
-                        )
+                    outcome = self.runner.synthesize_draft(
+                        job_id,
+                        draft_text,
+                        voice_id=voice_id,
+                        rate=rate,
+                        progress=report,
+                        cancel_event=self._cancel_event,
+                        azure_key_provider=self.azure_credentials.current_key,
+                        gemini_key_provider=self.gemini_credentials.current_key,
+                        gemini_authorized_calls=getattr(self, "_gemini_authorized_calls", 0),
+                    )
                 elif action == "resume" and job_id:
-                    if self.settings.tts.provider == "azure":
-                        outcome = self.runner.resume(
-                            job_id,
-                            authorization=authorization,
-                            progress=report,
-                            cancel_event=self._cancel_event,
-                            azure_key_provider=self.azure_credentials.current_key,
-                        )
-                    else:
-                        outcome = self.runner.resume(
-                            job_id, authorization=authorization, progress=report, cancel_event=self._cancel_event
-                        )
+                    outcome = self.runner.resume(
+                        job_id,
+                        authorization=authorization,
+                        progress=report,
+                        cancel_event=self._cancel_event,
+                        azure_key_provider=self.azure_credentials.current_key,
+                        gemini_key_provider=self.gemini_credentials.current_key,
+                        gemini_authorized_calls=getattr(self, "_gemini_authorized_calls", 0),
+                    )
                 elif job_id:
-                    if self.settings.tts.provider == "azure":
-                        outcome = self.runner.resume(
-                            job_id,
-                            progress=report,
-                            cancel_event=self._cancel_event,
-                            azure_key_provider=self.azure_credentials.current_key,
-                        )
-                    else:
-                        outcome = self.runner.resume(job_id, progress=report, cancel_event=self._cancel_event)
+                    outcome = self.runner.resume(
+                        job_id,
+                        progress=report,
+                        cancel_event=self._cancel_event,
+                        azure_key_provider=self.azure_credentials.current_key,
+                        gemini_key_provider=self.gemini_credentials.current_key,
+                        gemini_authorized_calls=getattr(self, "_gemini_authorized_calls", 0),
+                    )
                 elif request is not None:
-                    if self.settings.tts.provider == "azure":
-                        outcome = self.runner.run(
-                            request,
-                            progress=report,
-                            cancel_event=self._cancel_event,
-                            azure_key_provider=self.azure_credentials.current_key,
-                        )
-                    else:
-                        outcome = self.runner.run(request, progress=report, cancel_event=self._cancel_event)
+                    outcome = self.runner.run(
+                        request,
+                        progress=report,
+                        cancel_event=self._cancel_event,
+                        azure_key_provider=self.azure_credentials.current_key,
+                        gemini_key_provider=self.gemini_credentials.current_key,
+                        gemini_authorized_calls=getattr(self, "_gemini_authorized_calls", 0),
+                    )
                 else:
                     raise RuntimeError("request or job_id is required")
                 self._events.put(("done", outcome))
@@ -1404,8 +1427,8 @@ class MainWindow:
                     ("error", (worker_job_id[0], self.runner._error_code(exc), self.runner._error_detail(exc)))
                 )
             finally:
-                if self.settings.tts.provider == "azure":
-                    self.azure_credentials.end_operation()
+                self.azure_credentials.end_operation()
+                self.gemini_credentials.end_operation()
 
         self._worker = threading.Thread(target=work, name="dreamstory-job", daemon=True)
         self._worker.start()
@@ -1464,6 +1487,8 @@ class MainWindow:
                                 self._draft_dirty = False
                         if self.settings.tts.provider == "azure":
                             message = f"Azure Speech 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。"
+                        elif self.settings.tts.provider == "gemini":
+                            message = f"Gemini TTS 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。"
                         else:
                             message = (
                                 f"Mock 工作完成：{payload.title}；檔案：{payload.output_path or '尚無'}。"
@@ -1927,6 +1952,9 @@ class MainWindow:
         self.azure_credentials = AzureSpeechCredentialResolver(
             environment_variable_name=settings.tts.api_key_env_var
         )
+        self.gemini_credentials = GeminiCredentialResolver(
+            environment_variable_name=settings.tts.gemini_api_key_env_var
+        )
         duration_options = tuple(str(value) for value in settings.story.duration_options_min)
         self.duration_combo.configure(values=duration_options)
         if self.duration_var.get() not in duration_options:
@@ -1941,7 +1969,13 @@ class MainWindow:
         self._refresh_editor_state()
         if self.source_var.get() == "主題生成":
             self.start_button.configure(text="產生語音")
-            self.mock_warning.set("主題故事使用設定的 LLM；遠端服務每次生成前都會確認 NT$0 費用與額度政策。")
+            if getattr(getattr(self, "settings", None), "tts", None) is not None and self.settings.tts.provider == "gemini":
+                self.mock_warning.set(
+                    "主題故事使用設定的 LLM；語音選用 Gemini 付費 TTS（整篇生成），"
+                    "產生語音前會跳費用確認。Azure 聲線／語速選擇不適用於 Gemini。"
+                )
+            else:
+                self.mock_warning.set("主題故事使用設定的 LLM；遠端服務每次生成前都會確認 NT$0 費用與額度政策。")
             manifest = self._history.get(self._current_draft_job_id or "")
             can_synthesize = bool(
                 self._current_draft_job_id
@@ -1975,6 +2009,12 @@ class MainWindow:
             if self.settings.tts.provider == "azure":
                 self.start_button.configure(text="開始 Azure TTS 工作")
                 self.mock_warning.set("目前選用 Azure Speech；開始工作前會再次確認免費額度，Mock 不會自動替代。")
+            elif self.settings.tts.provider == "gemini":
+                self.start_button.configure(text="開始 Gemini TTS 工作")
+                self.mock_warning.set(
+                    "目前選用 Gemini 付費 TTS（整篇生成）；開始工作前會跳費用確認，"
+                    "不會自動改用 Azure／Mock。Azure 聲線／語速選擇不適用。"
+                )
             else:
                 self.start_button.configure(text="開始 Mock 工作")
                 self.mock_warning.set("目前輸出為離線 Mock 測試音（提示音），不含故事朗讀；不會呼叫 Azure。")
@@ -2024,6 +2064,53 @@ class MainWindow:
             )
             return False
         self.azure_credentials.begin_operation(resolved)
+        return True
+
+    def _prepare_gemini_operation(self, estimated_calls: int = 1) -> bool:
+        """Fail-closed paid-API confirmation for Gemini TTS (specs/42).
+
+        Order: key validation first, then confirmation of the actual
+        cache-miss call count; 0 misses needs no confirmation. Overrides
+        are blocked earlier in the runner/adapter shared entry points.
+        """
+        calls = max(0, int(estimated_calls))
+        self._gemini_authorized_calls = 0
+        resolved = self.gemini_credentials.resolve()
+        if calls == 0:
+            # Pure cache hit: no paid call, no key or confirmation needed.
+            if resolved is not None:
+                self.gemini_credentials.begin_operation(resolved)
+            self._gemini_authorized_calls = 0
+            return True
+        if resolved is None:
+            self.status_var.set(
+                f"找不到環境變數 {self.settings.tts.gemini_api_key_env_var}；"
+                "請在設定頁儲存 Gemini Key。沒有送出 Gemini 請求。"
+            )
+            return False
+        if not messagebox.askyesno(
+            "Gemini TTS 費用確認",
+            "Gemini 3.8 Flash TTS 是付費 API，不適用 NT$0 政策。\n\n"
+            f"本次實際待呼叫 {calls} 次（已扣除快取命中；整篇一次生成，"
+            "超長才依段落切大段）。金額未確定，Cloud 抵免額是否適用"
+            "或足夠不保證。失敗不自動重試；人工重產會重新確認。\n\n"
+            "Gemini 不支援發音校正（overrides）：若有啟用中的發音校正，"
+            "工作會停止並提示改用 Azure，不會靜默忽略。\n\n"
+            "確認要繼續嗎？",
+            parent=self.root,
+            default="no",
+        ):
+            self.status_var.set("已取消 Gemini TTS；沒有送出 Gemini 請求。")
+            return False
+        self.gemini_credentials.begin_operation(resolved)
+        self._gemini_authorized_calls = calls
+        return True
+
+    def _prepare_tts_operation(self, provider: str, text: str = "") -> bool:
+        if provider == "azure":
+            return self._prepare_azure_operation()
+        if provider == "gemini":
+            return self._prepare_gemini_operation(self.runner.gemini_paid_call_count(text))
         return True
 
     def _assert_ui_thread(self) -> None:

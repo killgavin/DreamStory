@@ -176,6 +176,7 @@ class ReviewStatus(StrEnum):
 class TTSProvider(StrEnum):
     MOCK = "mock"
     AZURE = "azure"
+    GEMINI = "gemini"
 
 
 class TopicType(StrEnum):

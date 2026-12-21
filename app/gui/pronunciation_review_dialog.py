@@ -143,6 +143,9 @@ class PronunciationReviewDialog:
         azure_prepare: Callable[[], bool] | None = None,
         azure_key_provider: Callable[[], str | None] | None = None,
         azure_finish: Callable[[], None] | None = None,
+        gemini_prepare: Callable[[], bool] | None = None,
+        gemini_key_provider: Callable[[], str | None] | None = None,
+        gemini_finish: Callable[[], None] | None = None,
         on_complete: Callable[[], None] | None = None,
         audio_player: Callable[[Path, threading.Event], None] | None = None,
         audio_stopper: Callable[[], None] | None = None,
@@ -155,6 +158,10 @@ class PronunciationReviewDialog:
         self.azure_key_provider = azure_key_provider
         self.azure_finish = azure_finish or (lambda: None)
         self._azure_active = False
+        self.gemini_prepare = gemini_prepare or (lambda: False)
+        self.gemini_key_provider = gemini_key_provider
+        self.gemini_finish = gemini_finish or (lambda: None)
+        self._gemini_active = False
         self.on_complete = on_complete or (lambda: None)
         self.audio_player = audio_player or play_preview_audio
         self.audio_stopper = audio_stopper or stop_preview_audio
@@ -445,6 +452,9 @@ class PronunciationReviewDialog:
                 if self._azure_active:
                     self.azure_finish()
                     self._azure_active = False
+                if getattr(self, "_gemini_active", False):
+                    self.gemini_finish()
+                    self._gemini_active = False
         self.worker = threading.Thread(target=work, name=f"pronunciation-{name}", daemon=True)
         self.worker.start()
         self.status_var.set("工作執行中；可取消，不會阻塞介面。")
@@ -490,7 +500,19 @@ class PronunciationReviewDialog:
         start, end = sentence_preview_range(self.text, start, end)
         provider = self.manifest.tts_provider or self.runner.settings.tts.provider
         cost_verified = False
-        if provider == "azure":
+        gemini_verified = False
+        if provider == "gemini":
+            if any(item.active and item.start < end and start < item.end for item in self.overrides):
+                self.status_var.set(
+                    "Gemini 不支援發音校正（pronunciation overrides），已停止且未送出請求；"
+                    "請改用 Azure，或停用發音校正後再試。"
+                )
+                return
+            if not getattr(self, "gemini_prepare", lambda: False)():
+                return
+            self._gemini_active = True
+            gemini_verified = True
+        elif provider == "azure":
             if not messagebox.askyesno("Azure Speech 試聽費用確認", "本次試聽須確認 credentials 可用且新增費用為 NT$0；未知或超出額度請選否。確認後才會呼叫 Azure。", parent=self.window):
                 self.status_var.set("已取消 Azure 試聽；沒有送出請求。")
                 return
@@ -504,6 +526,8 @@ class PronunciationReviewDialog:
                 self.job_id, start, end,
                 azure_key_provider=self.azure_key_provider,
                 azure_cost_verified=cost_verified,
+                gemini_key_provider=getattr(self, "gemini_key_provider", None),
+                gemini_cost_verified=gemini_verified,
                 cancel_event=cancel,
             )
             try:
@@ -523,6 +547,15 @@ class PronunciationReviewDialog:
             return
         if override_signature(self.overrides) == override_signature(self.base_overrides):
             self.status_var.set("尚未修改此修正版的發音設定。")
+            return
+        _provider = getattr(self.manifest, "tts_provider", None) or getattr(
+            getattr(getattr(self.runner, "settings", None), "tts", None), "provider", None
+        )
+        if _provider == "gemini":
+            self.status_var.set(
+                "Gemini 不支援發音校正（pronunciation overrides），未建立修正版；"
+                "請改用 Azure，或停用發音校正後再試。"
+            )
             return
         overrides = self.overrides
         def plan_and_run(cancel: threading.Event) -> object:

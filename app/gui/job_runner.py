@@ -67,6 +67,7 @@ from app.models import (
     StorySegment,
     Storyboard,
     TTSProvider,
+    TTSRequest,
     TTSResult,
     canonical_pronunciation_digest,
     safe_error_detail,
@@ -113,13 +114,25 @@ from app.story.text_format import (
     story_from_editor_text,
 )
 from app.tts.duration import LEGACY_PACING_POLICY_VERSION, pacing_policy_for_prompt_version
-from app.tts.providers import AzureTTSAdapter, MOCK_SAMPLE_RATE, MockTTSAdapter
-from app.tts.chunking import merge_wav_files, split_tts_request
+from app.tts.errors import TTSUnsupportedError
+from app.tts.providers import (
+    GEMINI_HTTP_TIMEOUT_SEC,
+    GEMINI_MAX_GROUP_CHARS,
+    GEMINI_MODEL,
+    GEMINI_OVERRIDES_BLOCKED_MESSAGE,
+    GEMINI_STYLE_VERSION,
+    AzureTTSAdapter,
+    GeminiTTSAdapter,
+    MOCK_SAMPLE_RATE,
+    MockTTSAdapter,
+)
+from app.tts.chunking import gemini_groups, merge_wav_files, split_tts_request
 from app.tts.service import TTSService, make_tts_request
 
 
 ProgressCallback = Callable[[dict[str, object]], None]
 AzureKeyProvider = Callable[[], str | None]
+GeminiKeyProvider = Callable[[], str | None]
 
 
 class PronunciationAnalyzer(Protocol):
@@ -190,6 +203,7 @@ class JobRunner:
         audio_processor: AudioProcessor | None = None,
         tts_service_factory: Callable[[float], TTSService] | None = None,
         azure_transport: Callable | None = None,
+        gemini_transport: Callable | None = None,
         pronunciation_analyzer: PronunciationAnalyzer | None = None,
         idiom_researcher: object | None = None,
     ) -> None:
@@ -204,8 +218,32 @@ class JobRunner:
         self.audio = audio_processor or AudioProcessor()
         self.tts_service_factory = tts_service_factory or self._make_mock_tts
         self.azure_transport = azure_transport
+        self.gemini_transport = gemini_transport
         self.pronunciation_analyzer = pronunciation_analyzer
         self.idiom_researcher = idiom_researcher
+
+    def gemini_paid_call_count(self, text: str) -> int:
+        """Actual cache-miss calls for editor text (fee dialog, specs/42).
+
+        Paragraphs mirror segment texts for generated/imported stories;
+        each group's raw-audio cache key is checked read-only, so a pure
+        cache hit reports 0 and never prompts for a paid call.
+        """
+        paragraphs = [part for part in text.split("\n\n") if part.strip()]
+        if not paragraphs:
+            return 0
+        misses = 0
+        for group in gemini_groups(paragraphs, max_chars=GEMINI_MAX_GROUP_CHARS):
+            key = self.cache.tts_key(
+                group.text, voice_id=self.settings.tts.gemini_voice_id, rate=1.0,
+                provider=TTSProvider.GEMINI.value,
+                parameters={"model": GEMINI_MODEL, "style_version": GEMINI_STYLE_VERSION,
+                            "output_format": "wav-24khz",
+                            "group_segments": list(group.segment_indices)},
+                version="gemini-rest-v1")
+            if self.cache.get("tts", key) is None:
+                misses += 1
+        return misses
 
     def run(
         self,
@@ -214,6 +252,8 @@ class JobRunner:
         progress: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         azure_key_provider: AzureKeyProvider | None = None,
+        gemini_key_provider: GeminiKeyProvider | None = None,
+        gemini_authorized_calls: int = 0,
     ) -> JobOutcome:
         request.validate_ready_for_processing()
         if request.source_type is SourceType.PROMPT:
@@ -226,6 +266,8 @@ class JobRunner:
             progress=progress,
             cancel_event=cancel_event,
             azure_key_provider=azure_key_provider,
+            gemini_key_provider=gemini_key_provider,
+            gemini_authorized_calls=gemini_authorized_calls,
         )
 
     def generate_draft(
@@ -337,6 +379,8 @@ class JobRunner:
         progress: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         azure_key_provider: AzureKeyProvider | None = None,
+        gemini_key_provider: GeminiKeyProvider | None = None,
+        gemini_authorized_calls: int = 0,
     ) -> JobOutcome:
         """Synthesize an already persisted review job without creating a duplicate."""
         manifest = self.jobs.load(job_id)
@@ -347,6 +391,8 @@ class JobRunner:
             progress=progress,
             cancel_event=cancel_event,
             azure_key_provider=azure_key_provider,
+            gemini_key_provider=gemini_key_provider,
+            gemini_authorized_calls=gemini_authorized_calls,
         )
 
     def get_pronunciation_snapshot(self, job_id: str) -> tuple[str, str]:
@@ -482,7 +528,10 @@ class JobRunner:
         end: int,
         *,
         azure_key_provider: AzureKeyProvider | None = None,
+        gemini_key_provider: GeminiKeyProvider | None = None,
+        gemini_authorized_calls: int = 0,
         azure_cost_verified: bool = False,
+        gemini_cost_verified: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> Path:
         """Synthesize one selected source range without touching output or shared cache."""
@@ -517,6 +566,22 @@ class JobRunner:
         output = preview_dir / f"preview-{threading.get_ident()}-{uuid4().hex}.wav"
         if provider is TTSProvider.MOCK:
             service = self.tts_service_factory(1.0)
+        elif provider is TTSProvider.GEMINI:
+            if local_overrides:
+                raise TTSUnsupportedError(GEMINI_OVERRIDES_BLOCKED_MESSAGE)
+            if not gemini_cost_verified:
+                raise ValueError("Gemini preview requires explicit paid-API confirmation")
+            if gemini_key_provider is None:
+                raise ValueError("Gemini credentials were not prepared")
+            request = replace(
+                request, voice_id=self.settings.tts.gemini_voice_id, rate=1.0
+            )
+            service = TTSService(
+                GeminiTTSAdapter(
+                    key_provider=gemini_key_provider, transport=self.gemini_transport
+                ),
+                timeout_sec=GEMINI_HTTP_TIMEOUT_SEC + 30.0,
+            )
         else:
             if not azure_cost_verified:
                 raise ValueError("Azure preview requires verified NT$0 authorization")
@@ -560,7 +625,10 @@ class JobRunner:
         *,
         confirm_full_regeneration: bool = False,
         azure_cost_verified: bool = False,
+        gemini_cost_verified: bool = False,
         azure_key_provider: AzureKeyProvider | None = None,
+        gemini_key_provider: GeminiKeyProvider | None = None,
+        gemini_authorized_calls: int = 0,
         progress: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> JobOutcome:
@@ -571,6 +639,10 @@ class JobRunner:
         if plan.requires_full_regeneration and not confirm_full_regeneration:
             raise ValueError("full pronunciation regeneration requires explicit confirmation")
         parent = self.jobs.load(parent_job_id)
+        if parent.tts_provider == TTSProvider.GEMINI.value:
+            # A pronunciation revision exists to apply overrides, which
+            # Gemini cannot honour; block before creating any child job.
+            raise TTSUnsupportedError(GEMINI_OVERRIDES_BLOCKED_MESSAGE)
         if parent.tts_provider == TTSProvider.AZURE.value and plan.estimated_azure_calls > 0:
             if not azure_cost_verified or azure_key_provider is None:
                 raise ValueError("Azure revision requires verified NT$0 authorization and credentials")
@@ -580,6 +652,8 @@ class JobRunner:
             progress=progress,
             cancel_event=cancel_event,
             azure_key_provider=azure_key_provider,
+            gemini_key_provider=gemini_key_provider,
+            gemini_authorized_calls=gemini_authorized_calls,
         )
 
     def list_revisions(self, parent_job_id: str) -> tuple[JobManifest, ...]:
@@ -676,6 +750,8 @@ class JobRunner:
         progress: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         azure_key_provider: AzureKeyProvider | None = None,
+        gemini_key_provider: GeminiKeyProvider | None = None,
+        gemini_authorized_calls: int = 0,
     ) -> JobOutcome:
         """Synthesize the editor text, applying the UI voice/rate selection.
 
@@ -715,6 +791,11 @@ class JobRunner:
                 else:
                     overrides.append(replace(item, active=False))
                     dropped += 1
+            if self.settings.tts.provider == TTSProvider.GEMINI.value and any(
+                item.active for item in overrides
+            ):
+                # Block before creating a child job that can only fail.
+                raise TTSUnsupportedError(GEMINI_OVERRIDES_BLOCKED_MESSAGE)
             child = self.jobs.create_resynthesis_revision_job(
                 job_id,
                 story=story,
@@ -732,6 +813,8 @@ class JobRunner:
                 progress=progress,
                 cancel_event=cancel_event,
                 azure_key_provider=azure_key_provider,
+                gemini_key_provider=gemini_key_provider,
+                gemini_authorized_calls=gemini_authorized_calls,
             )
             if dropped:
                 outcome = replace(
@@ -753,6 +836,8 @@ class JobRunner:
             progress=progress,
             cancel_event=cancel_event,
             azure_key_provider=azure_key_provider,
+            gemini_key_provider=gemini_key_provider,
+            gemini_authorized_calls=gemini_authorized_calls,
         )
 
     def resume(
@@ -762,6 +847,8 @@ class JobRunner:
         progress: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         azure_key_provider: AzureKeyProvider | None = None,
+        gemini_key_provider: GeminiKeyProvider | None = None,
+        gemini_authorized_calls: int = 0,
         authorization: RemoteAuthorization | None = None,
     ) -> JobOutcome:
         manifest = self.jobs.recover(job_id)
@@ -779,6 +866,8 @@ class JobRunner:
             progress=progress,
             cancel_event=cancel_event,
             azure_key_provider=azure_key_provider,
+            gemini_key_provider=gemini_key_provider,
+            gemini_authorized_calls=gemini_authorized_calls,
         )
 
     def _generate_draft_for_job(
@@ -1216,6 +1305,8 @@ class JobRunner:
         progress: ProgressCallback | None,
         cancel_event: threading.Event | None,
         azure_key_provider: AzureKeyProvider | None,
+        gemini_key_provider: GeminiKeyProvider | None = None,
+        gemini_authorized_calls: int = 0,
     ) -> JobOutcome:
         emit = progress or (lambda _event: None)
         cancelled = cancel_event or threading.Event()
@@ -1277,10 +1368,21 @@ class JobRunner:
 
             manifest = self.jobs.load(job_id)
             selected_provider = TTSProvider(manifest.tts_provider or self.settings.tts.provider)
-            selected_region = manifest.tts_region or (
-                resolve_azure_region(self.settings.tts.region)
-                if selected_provider is TTSProvider.AZURE
-                else None
+            if selected_provider is TTSProvider.GEMINI and any(
+                item.active for item in manifest.pronunciation_overrides
+            ):
+                # Fail closed before any paid call; never silently ignore a
+                # confirmed reading Gemini cannot honour (specs/42).
+                raise TTSUnsupportedError(GEMINI_OVERRIDES_BLOCKED_MESSAGE)
+            selected_region = (
+                None
+                if selected_provider is TTSProvider.GEMINI
+                else manifest.tts_region
+                or (
+                    resolve_azure_region(self.settings.tts.region)
+                    if selected_provider is TTSProvider.AZURE
+                    else None
+                )
             )
             if manifest.tts_provider != selected_provider.value or manifest.tts_region != selected_region:
                 manifest = replace(
@@ -1301,6 +1403,16 @@ class JobRunner:
             segment_duration = (expected_duration / segment_count) if expected_duration else 1.0
             if selected_provider is TTSProvider.MOCK:
                 tts_service = self.tts_service_factory(segment_duration)
+            elif selected_provider is TTSProvider.GEMINI:
+                if gemini_key_provider is None:
+                    raise RuntimeError("Gemini credentials were not prepared")
+                tts_service = TTSService(
+                    GeminiTTSAdapter(
+                        key_provider=gemini_key_provider,
+                        transport=self.gemini_transport,
+                    ),
+                    timeout_sec=GEMINI_HTTP_TIMEOUT_SEC + 30.0,
+                )
             else:
                 if azure_key_provider is None:
                     raise RuntimeError("Azure Speech credentials were not prepared")
@@ -1314,259 +1426,274 @@ class JobRunner:
             bedtime_profile = (
                 manifest.request.effective_narrative_style is NarrativeStyle.BEDTIME
             )
-            segment_gains_db: list[float] = []
-            staged_segments: list[Path] = []
-            for index in range(segment_count):
-                if cancelled.is_set():
-                    raise JobCancelled("cancel requested")
-                current_segment = index
-                manifest = self.jobs.load(job_id)
-                record = manifest.segments[index]
-                final_segment = self.jobs.job_dir(job_id) / "segments" / f"{index:04d}.wav"
-                segment = self.jobs.get_segment(job_id, index)
-                provider = selected_provider
-                pronunciation_overrides = self.jobs.segment_overrides(job_id, index)
-                tts_request = make_tts_request(
-                    segment.text,
-                    manifest.request,
-                    provider,
-                    pronunciation_overrides=pronunciation_overrides,
-                )
-                prosody = (
-                    stage_prosody(segment.phase, tts_request.voice_id)
-                    if bedtime_profile
-                    else None
-                )
-                segment_gains_db.append(prosody.gain_db if prosody else 0.0)
-                # Sentence prosody applies on top of the stage baseline
-                # (neutral baseline in standard mode). Annotations only
-                # apply to the exact snapshot they were planned for; any
-                # edit or legacy manifest falls back to stage-only.
-                base_prosody = prosody or StageProsody(1.0, 0.0, 0.0, 450, 280, 0)
-                sentence_spans = ()
-                if (
-                    self.settings.audio.sentence_prosody_enabled
-                    and manifest.prosody is not None
-                    # Annotations from another prosody version use unit
-                    # ids from older segmentation rules; fall back to
-                    # the stage profile instead of rebinding them.
-                    and manifest.prosody.version == PROSODY_VERSION
-                    and manifest.story is not None
-                    and index < len(manifest.story.segments)
-                    and manifest.story.segments[index].text == segment.text
-                    and manifest.prosody.story_sha256
-                    == story_snapshot_hash(manifest.story, manifest.text_format_version)
-                ):
-                    sentence_spans = segment_prosody_spans(
-                        manifest.prosody,
-                        manifest.story,
-                        index,
-                        user_rate=manifest.request.rate,
-                        base=base_prosody,
-                        contour_enabled=self.settings.audio.prosody_contour_enabled,
-                    )
-                if sentence_spans:
-                    tts_request = replace(
-                        tts_request,
-                        rate=effective_rate(manifest.request.rate, base_prosody),
-                        pitch_percent=base_prosody.pitch_percent,
-                        # Sentence pauses are explicit breaks in the spans;
-                        # Sentenceboundary silence would stack on top.
-                        sentence_silence_ms=0,
-                        comma_silence_ms=base_prosody.comma_silence_ms,
-                        trailing_silence_ms=base_prosody.paragraph_silence_ms,
-                        prosody_spans=sentence_spans,
-                        prosody_version=PROSODY_VERSION,
-                    )
-                elif prosody is not None:
-                    tts_request = replace(
-                        tts_request,
-                        rate=effective_rate(manifest.request.rate, prosody),
-                        pitch_percent=prosody.pitch_percent,
-                        sentence_silence_ms=prosody.sentence_silence_ms,
-                        comma_silence_ms=prosody.comma_silence_ms,
-                        trailing_silence_ms=prosody.paragraph_silence_ms,
-                    )
-                # Long segments synthesize in ~500-char chunks so one Azure
-                # request never has to return minutes of audio inside the
-                # HTTP timeout; each chunk caches and retries on its own.
-                chunks = split_tts_request(tts_request)
-                if len(chunks) > 1 and (prosody is not None or sentence_spans):
-                    # Paragraph pause after the last chunk only; earlier
-                    # chunks get the sentence/comma pause their ending
-                    # punctuation calls for, so boundaries do not run on.
-                    # A sentence-prosody pause on the boundary replaces
-                    # (never stacks with) that punctuation pause.
-                    chunks = [
-                        replace(
-                            chunk,
-                            request=replace(
-                                chunk.request,
-                                trailing_silence_ms=max(
-                                    chunk_trailing_silence_ms(chunk.text, base_prosody),
-                                    chunk.pause_extra_ms,
-                                ),
-                            ),
-                        )
-                        if chunk.index < len(chunks) - 1 else chunk
-                        for chunk in chunks
-                    ]
+            if selected_provider is TTSProvider.GEMINI:
+                def _set_current_segment(index: int | None) -> None:
+                    nonlocal current_segment
+                    current_segment = index
 
-                def mock_chunk_duration(chunk) -> float:
-                    share = len(chunk.text) / max(len(segment.text), 1)
-                    base = segment_duration * share
-                    if prosody is None and not sentence_spans:
-                        return base
-                    # Slower stage rate stretches speech; SSML pauses add
-                    # on top.  Mock duration mirrors both so offline
-                    # verification measures the same shape as Azure output.
-                    if chunk.request.prosody_spans:
-                        weighted = sum(
-                            (span.end - span.start) / span.rate
-                            for span in chunk.request.prosody_spans
-                        )
-                        covered = sum(
-                            span.end - span.start for span in chunk.request.prosody_spans
-                        )
-                        rest = max(len(chunk.text) - covered, 0) / chunk.request.rate
-                        effective = len(chunk.text) / max(weighted + rest, 1e-9)
-                    else:
-                        effective = chunk.request.rate
-                    stretched = base * (manifest.request.rate / effective)
-                    pauses = (
-                        sum(chunk.text.count(mark) for mark in "。！？!?…")
-                        * chunk.request.sentence_silence_ms
-                        + sum(chunk.text.count(mark) for mark in "，、；：,;:")
-                        * chunk.request.comma_silence_ms
-                        + sum(span.pause_after_ms for span in chunk.request.prosody_spans)
-                        + chunk.request.trailing_silence_ms
-                    ) / 1000.0
-                    return stretched + pauses
-                chunk_keys: list[str] = []
-                for chunk in chunks:
-                    if provider is TTSProvider.MOCK:
-                        parameters = {
-                            "mock_duration_sec": round(mock_chunk_duration(chunk), 3),
-                            "sample_rate": MOCK_SAMPLE_RATE,
-                        }
-                        cache_version = "mock-tts-v1"
-                    else:
-                        parameters = {"region": selected_region, "output_format": "riff-24khz-16bit-mono-pcm"}
-                        cache_version = "azure-rest-v1"
-                    if prosody is not None or chunk.request.prosody_spans:
-                        # Prosody is part of audio identity; standard-mode
-                        # parameters stay byte-identical to the legacy key
-                        # when no sentence prosody applies.
-                        parameters = {
-                            **parameters,
-                            "audio_profile": BEDTIME_AUDIO_PROFILE_VERSION,
-                            "pitch_percent": chunk.request.pitch_percent,
-                            "sentence_silence_ms": chunk.request.sentence_silence_ms,
-                            "comma_silence_ms": chunk.request.comma_silence_ms,
-                            "trailing_silence_ms": chunk.request.trailing_silence_ms,
-                        }
-                        if chunk.request.prosody_spans:
-                            parameters = {
-                                **parameters,
-                                "sentence_prosody": PROSODY_VERSION,
-                                "prosody_spans": [
-                                    [s.start, s.end, s.rate, s.pitch_percent,
-                                     s.pause_after_ms, s.contour]
-                                    for s in chunk.request.prosody_spans
-                                ],
-                                "prosody_pause_extra_ms": chunk.pause_extra_ms,
-                            }
-                    chunk_keys.append(
-                        self.cache.tts_key(
-                            chunk.text,
-                            voice_id=chunk.request.voice_id,
-                            rate=chunk.request.rate,
-                            provider=provider.value,
-                            parameters=parameters,
-                            version=cache_version,
-                            pronunciation_digest=canonical_pronunciation_digest(
-                                chunk.request.pronunciation_overrides,
-                                chunk.request.pronunciation_transform_version,
-                            ),
-                        )
-                    )
-                # A single chunk keeps the legacy segment cache key; a
-                # multi-chunk segment records the hash of its chunk keys.
-                cache_key = (
-                    chunk_keys[0]
-                    if len(chunk_keys) == 1
-                    else canonical_hash({"tts_chunk_keys": chunk_keys})
+                staged_segments, segment_gains_db = self._synthesize_gemini_groups(
+                    job_id,
+                    segment_count,
+                    tts_service,
+                    emit=emit,
+                    cancelled=cancelled,
+                    set_current_segment=_set_current_segment,
+                    gemini_authorized_calls=gemini_authorized_calls,
                 )
-                if (
-                    record.state is SegmentState.DONE
-                    and record.cache_key == cache_key
-                    and record.file_path
-                    and Path(record.file_path).is_file()
-                ):
-                    staged_segments.append(Path(record.file_path))
-                    emit(self._segment_event(job_id, index, segment_count, cache_hit=True))
-                    continue
-                if record.state is SegmentState.DONE:
-                    self.jobs.set_segment_state(job_id, index, SegmentState.PENDING)
-                self.jobs.set_segment_state(job_id, index, SegmentState.RUNNING, cache_key=cache_key)
-                work_dir = self.jobs.job_dir(job_id) / "tmp"
-                work_dir.mkdir(parents=True, exist_ok=True)
-                generated_wav = work_dir / f"tts-{index:04d}.wav"
-
-                chunk_paths: list[Path] = []
-                all_cache_hit = True
-                for chunk, chunk_key in zip(chunks, chunk_keys):
+            else:
+                segment_gains_db: list[float] = []
+                staged_segments: list[Path] = []
+                for index in range(segment_count):
                     if cancelled.is_set():
                         raise JobCancelled("cancel requested")
-                    chunk_wav = work_dir / f"tts-{index:04d}-{chunk.index:02d}.wav"
-                    if provider is TTSProvider.MOCK:
-                        chunk_service = self.tts_service_factory(
-                            max(mock_chunk_duration(chunk), 0.05)
-                        )
-                    else:
-                        chunk_service = tts_service
-
-                    def synthesize(
-                        current_request=chunk.request,
-                        destination=chunk_wav,
-                        service=chunk_service,
-                    ) -> Path:
-                        result: TTSResult = service.synthesize_segment(
-                            current_request, destination
-                        )
-                        return Path(result.path)
-
-                    resolution = self.cache.resolve_tts(
-                        job_id,
-                        index,
-                        chunk_key,
-                        synthesize,
-                        chunk_index=chunk.index if len(chunks) > 1 else None,
+                    current_segment = index
+                    manifest = self.jobs.load(job_id)
+                    record = manifest.segments[index]
+                    final_segment = self.jobs.job_dir(job_id) / "segments" / f"{index:04d}.wav"
+                    segment = self.jobs.get_segment(job_id, index)
+                    provider = selected_provider
+                    pronunciation_overrides = self.jobs.segment_overrides(job_id, index)
+                    tts_request = make_tts_request(
+                        segment.text,
+                        manifest.request,
+                        provider,
+                        pronunciation_overrides=pronunciation_overrides,
                     )
-                    all_cache_hit = all_cache_hit and resolution.hit
-                    chunk_paths.append(Path(resolution.path))
-                    if len(chunks) > 1:
-                        emit(
-                            self._segment_event(
-                                job_id,
-                                index,
-                                segment_count,
-                                cache_hit=resolution.hit,
-                                chunk=chunk.index + 1,
-                                chunk_total=len(chunks),
+                    prosody = (
+                        stage_prosody(segment.phase, tts_request.voice_id)
+                        if bedtime_profile
+                        else None
+                    )
+                    segment_gains_db.append(prosody.gain_db if prosody else 0.0)
+                    # Sentence prosody applies on top of the stage baseline
+                    # (neutral baseline in standard mode). Annotations only
+                    # apply to the exact snapshot they were planned for; any
+                    # edit or legacy manifest falls back to stage-only.
+                    base_prosody = prosody or StageProsody(1.0, 0.0, 0.0, 450, 280, 0)
+                    sentence_spans = ()
+                    if (
+                        self.settings.audio.sentence_prosody_enabled
+                        and manifest.prosody is not None
+                        # Annotations from another prosody version use unit
+                        # ids from older segmentation rules; fall back to
+                        # the stage profile instead of rebinding them.
+                        and manifest.prosody.version == PROSODY_VERSION
+                        and manifest.story is not None
+                        and index < len(manifest.story.segments)
+                        and manifest.story.segments[index].text == segment.text
+                        and manifest.prosody.story_sha256
+                        == story_snapshot_hash(manifest.story, manifest.text_format_version)
+                    ):
+                        sentence_spans = segment_prosody_spans(
+                            manifest.prosody,
+                            manifest.story,
+                            index,
+                            user_rate=manifest.request.rate,
+                            base=base_prosody,
+                            contour_enabled=self.settings.audio.prosody_contour_enabled,
+                        )
+                    if sentence_spans:
+                        tts_request = replace(
+                            tts_request,
+                            rate=effective_rate(manifest.request.rate, base_prosody),
+                            pitch_percent=base_prosody.pitch_percent,
+                            # Sentence pauses are explicit breaks in the spans;
+                            # Sentenceboundary silence would stack on top.
+                            sentence_silence_ms=0,
+                            comma_silence_ms=base_prosody.comma_silence_ms,
+                            trailing_silence_ms=base_prosody.paragraph_silence_ms,
+                            prosody_spans=sentence_spans,
+                            prosody_version=PROSODY_VERSION,
+                        )
+                    elif prosody is not None:
+                        tts_request = replace(
+                            tts_request,
+                            rate=effective_rate(manifest.request.rate, prosody),
+                            pitch_percent=prosody.pitch_percent,
+                            sentence_silence_ms=prosody.sentence_silence_ms,
+                            comma_silence_ms=prosody.comma_silence_ms,
+                            trailing_silence_ms=prosody.paragraph_silence_ms,
+                        )
+                    # Long segments synthesize in ~500-char chunks so one Azure
+                    # request never has to return minutes of audio inside the
+                    # HTTP timeout; each chunk caches and retries on its own.
+                    chunks = split_tts_request(tts_request)
+                    if len(chunks) > 1 and (prosody is not None or sentence_spans):
+                        # Paragraph pause after the last chunk only; earlier
+                        # chunks get the sentence/comma pause their ending
+                        # punctuation calls for, so boundaries do not run on.
+                        # A sentence-prosody pause on the boundary replaces
+                        # (never stacks with) that punctuation pause.
+                        chunks = [
+                            replace(
+                                chunk,
+                                request=replace(
+                                    chunk.request,
+                                    trailing_silence_ms=max(
+                                        chunk_trailing_silence_ms(chunk.text, base_prosody),
+                                        chunk.pause_extra_ms,
+                                    ),
+                                ),
+                            )
+                            if chunk.index < len(chunks) - 1 else chunk
+                            for chunk in chunks
+                        ]
+
+                    def mock_chunk_duration(chunk) -> float:
+                        share = len(chunk.text) / max(len(segment.text), 1)
+                        base = segment_duration * share
+                        if prosody is None and not sentence_spans:
+                            return base
+                        # Slower stage rate stretches speech; SSML pauses add
+                        # on top.  Mock duration mirrors both so offline
+                        # verification measures the same shape as Azure output.
+                        if chunk.request.prosody_spans:
+                            weighted = sum(
+                                (span.end - span.start) / span.rate
+                                for span in chunk.request.prosody_spans
+                            )
+                            covered = sum(
+                                span.end - span.start for span in chunk.request.prosody_spans
+                            )
+                            rest = max(len(chunk.text) - covered, 0) / chunk.request.rate
+                            effective = len(chunk.text) / max(weighted + rest, 1e-9)
+                        else:
+                            effective = chunk.request.rate
+                        stretched = base * (manifest.request.rate / effective)
+                        pauses = (
+                            sum(chunk.text.count(mark) for mark in "。！？!?…")
+                            * chunk.request.sentence_silence_ms
+                            + sum(chunk.text.count(mark) for mark in "，、；：,;:")
+                            * chunk.request.comma_silence_ms
+                            + sum(span.pause_after_ms for span in chunk.request.prosody_spans)
+                            + chunk.request.trailing_silence_ms
+                        ) / 1000.0
+                        return stretched + pauses
+                    chunk_keys: list[str] = []
+                    for chunk in chunks:
+                        if provider is TTSProvider.MOCK:
+                            parameters = {
+                                "mock_duration_sec": round(mock_chunk_duration(chunk), 3),
+                                "sample_rate": MOCK_SAMPLE_RATE,
+                            }
+                            cache_version = "mock-tts-v1"
+                        else:
+                            parameters = {"region": selected_region, "output_format": "riff-24khz-16bit-mono-pcm"}
+                            cache_version = "azure-rest-v1"
+                        if prosody is not None or chunk.request.prosody_spans:
+                            # Prosody is part of audio identity; standard-mode
+                            # parameters stay byte-identical to the legacy key
+                            # when no sentence prosody applies.
+                            parameters = {
+                                **parameters,
+                                "audio_profile": BEDTIME_AUDIO_PROFILE_VERSION,
+                                "pitch_percent": chunk.request.pitch_percent,
+                                "sentence_silence_ms": chunk.request.sentence_silence_ms,
+                                "comma_silence_ms": chunk.request.comma_silence_ms,
+                                "trailing_silence_ms": chunk.request.trailing_silence_ms,
+                            }
+                            if chunk.request.prosody_spans:
+                                parameters = {
+                                    **parameters,
+                                    "sentence_prosody": PROSODY_VERSION,
+                                    "prosody_spans": [
+                                        [s.start, s.end, s.rate, s.pitch_percent,
+                                         s.pause_after_ms, s.contour]
+                                        for s in chunk.request.prosody_spans
+                                    ],
+                                    "prosody_pause_extra_ms": chunk.pause_extra_ms,
+                                }
+                        chunk_keys.append(
+                            self.cache.tts_key(
+                                chunk.text,
+                                voice_id=chunk.request.voice_id,
+                                rate=chunk.request.rate,
+                                provider=provider.value,
+                                parameters=parameters,
+                                version=cache_version,
+                                pronunciation_digest=canonical_pronunciation_digest(
+                                    chunk.request.pronunciation_overrides,
+                                    chunk.request.pronunciation_transform_version,
+                                ),
                             )
                         )
-                if len(chunk_paths) == 1:
-                    merged_wav = chunk_paths[0]
-                else:
-                    merge_wav_files(chunk_paths, generated_wav)
-                    merged_wav = generated_wav
-                final_segment.parent.mkdir(parents=True, exist_ok=True)
-                promoted_wav = work_dir / f"promote-{index:04d}.wav"
-                shutil.copyfile(merged_wav, promoted_wav)
-                self.jobs.commit_segment_artifact(job_id, index, promoted_wav, final_segment, cache_key=cache_key)
-                staged_segments.append(final_segment)
-                emit(self._segment_event(job_id, index, segment_count, cache_hit=all_cache_hit))
+                    # A single chunk keeps the legacy segment cache key; a
+                    # multi-chunk segment records the hash of its chunk keys.
+                    cache_key = (
+                        chunk_keys[0]
+                        if len(chunk_keys) == 1
+                        else canonical_hash({"tts_chunk_keys": chunk_keys})
+                    )
+                    if (
+                        record.state is SegmentState.DONE
+                        and record.cache_key == cache_key
+                        and record.file_path
+                        and Path(record.file_path).is_file()
+                    ):
+                        staged_segments.append(Path(record.file_path))
+                        emit(self._segment_event(job_id, index, segment_count, cache_hit=True))
+                        continue
+                    if record.state is SegmentState.DONE:
+                        self.jobs.set_segment_state(job_id, index, SegmentState.PENDING)
+                    self.jobs.set_segment_state(job_id, index, SegmentState.RUNNING, cache_key=cache_key)
+                    work_dir = self.jobs.job_dir(job_id) / "tmp"
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    generated_wav = work_dir / f"tts-{index:04d}.wav"
+
+                    chunk_paths: list[Path] = []
+                    all_cache_hit = True
+                    for chunk, chunk_key in zip(chunks, chunk_keys):
+                        if cancelled.is_set():
+                            raise JobCancelled("cancel requested")
+                        chunk_wav = work_dir / f"tts-{index:04d}-{chunk.index:02d}.wav"
+                        if provider is TTSProvider.MOCK:
+                            chunk_service = self.tts_service_factory(
+                                max(mock_chunk_duration(chunk), 0.05)
+                            )
+                        else:
+                            chunk_service = tts_service
+
+                        def synthesize(
+                            current_request=chunk.request,
+                            destination=chunk_wav,
+                            service=chunk_service,
+                        ) -> Path:
+                            result: TTSResult = service.synthesize_segment(
+                                current_request, destination
+                            )
+                            return Path(result.path)
+
+                        resolution = self.cache.resolve_tts(
+                            job_id,
+                            index,
+                            chunk_key,
+                            synthesize,
+                            chunk_index=chunk.index if len(chunks) > 1 else None,
+                        )
+                        all_cache_hit = all_cache_hit and resolution.hit
+                        chunk_paths.append(Path(resolution.path))
+                        if len(chunks) > 1:
+                            emit(
+                                self._segment_event(
+                                    job_id,
+                                    index,
+                                    segment_count,
+                                    cache_hit=resolution.hit,
+                                    chunk=chunk.index + 1,
+                                    chunk_total=len(chunks),
+                                )
+                            )
+                    if len(chunk_paths) == 1:
+                        merged_wav = chunk_paths[0]
+                    else:
+                        merge_wav_files(chunk_paths, generated_wav)
+                        merged_wav = generated_wav
+                    final_segment.parent.mkdir(parents=True, exist_ok=True)
+                    promoted_wav = work_dir / f"promote-{index:04d}.wav"
+                    shutil.copyfile(merged_wav, promoted_wav)
+                    self.jobs.commit_segment_artifact(job_id, index, promoted_wav, final_segment, cache_key=cache_key)
+                    staged_segments.append(final_segment)
+                    emit(self._segment_event(job_id, index, segment_count, cache_hit=all_cache_hit))
 
             current_segment = None
             manifest = self.jobs.load(job_id)
@@ -1662,6 +1789,151 @@ class JobRunner:
             code = self._error_code(exc)
             self._mark_failed(job_id, current_segment, code, self._error_detail(exc), self._error_diagnostics(exc))
             raise
+
+    def _synthesize_gemini_groups(
+        self,
+        job_id: str,
+        segment_count: int,
+        tts_service: TTSService,
+        *,
+        emit: ProgressCallback,
+        cancelled: threading.Event,
+        set_current_segment: Callable[[int | None], None],
+        gemini_authorized_calls: int = 0,
+    ) -> tuple[list[Path], list[float]]:
+        """Synthesize the whole story per Gemini group (specs/42).
+
+        One call carries the whole story when it fits; longer stories split
+        only at paragraph boundaries into large groups. Each group WAV is
+        committed to the group's first segment record and every covered
+        record shares the group cache key, so resume/recovery and the
+        cross-job cache stay coherent without duplicating audio per
+        paragraph. Per-segment bedtime gains are disabled on this path
+        (the fixed style plus ending fade carry the settling); BGM phase
+        fractions and loudness/EQ post-processing are unchanged. The UI
+        Azure voice/rate do not apply: voice is ``gemini_voice_id`` and
+        rate is fixed at 1.0 so a rate change never re-bills.
+        """
+        segment_texts = [
+            self.jobs.get_segment(job_id, index).text
+            for index in range(segment_count)
+        ]
+        groups = gemini_groups(segment_texts, max_chars=GEMINI_MAX_GROUP_CHARS)
+        voice_id = self.settings.tts.gemini_voice_id
+        # An oversize single segment split into pieces shares one segment
+        # record/file; those groups stage the distinct cache artifacts so
+        # a later piece cannot overwrite an earlier staged piece.
+        index_group_counts: dict[int, int] = {}
+        for group in groups:
+            for index in set(group.segment_indices):
+                index_group_counts[index] = index_group_counts.get(index, 0) + 1
+        staged: list[Path] = []
+        # Single-operation paid-call budget (specs/42): every actual
+        # dispatch (cache miss) consumes one confirmed call; exceeding
+        # the confirmed count stops before any further paid request,
+        # even if cache was invalidated after the fee dialog counted.
+        dispatched = [0]
+        for group in groups:
+            if cancelled.is_set():
+                raise JobCancelled("cancel requested")
+            first_index = group.segment_indices[0]
+            set_current_segment(first_index)
+            parameters = {
+                "model": GEMINI_MODEL,
+                "style_version": GEMINI_STYLE_VERSION,
+                "output_format": "wav-24khz",
+                "group_segments": list(group.segment_indices),
+            }
+            cache_key = self.cache.tts_key(
+                group.text,
+                voice_id=voice_id,
+                rate=1.0,
+                provider=TTSProvider.GEMINI.value,
+                parameters=parameters,
+                version="gemini-rest-v1",
+            )
+            manifest = self.jobs.load(job_id)
+            records = [manifest.segments[index] for index in group.segment_indices]
+            repeated = any(
+                index_group_counts[index] > 1 for index in group.segment_indices
+            )
+            if (
+                not repeated
+                and all(
+                    record.state is SegmentState.DONE
+                    and record.cache_key == cache_key
+                    and record.file_path
+                    and Path(record.file_path).is_file()
+                    for record in records
+                )
+            ):
+                staged.append(Path(records[0].file_path or ""))
+                emit(self._segment_event(
+                    job_id, group.segment_indices[-1], segment_count, cache_hit=True
+                ))
+                continue
+            for index in group.segment_indices:
+                record = self.jobs.load(job_id).segments[index]
+                if record.state is SegmentState.DONE:
+                    self.jobs.set_segment_state(job_id, index, SegmentState.PENDING)
+                self.jobs.set_segment_state(
+                    job_id, index, SegmentState.RUNNING, cache_key=cache_key
+                )
+            work_dir = self.jobs.job_dir(job_id) / "tmp"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            group_wav = work_dir / f"tts-gemini-{first_index:04d}.wav"
+            request = TTSRequest(
+                text=group.text,
+                voice_id=voice_id,
+                rate=1.0,
+                provider=TTSProvider.GEMINI,
+            )
+
+            def synthesize(
+                current_request=request, destination=group_wav
+            ) -> Path:
+                if dispatched[0] >= max(0, int(gemini_authorized_calls)):
+                    raise ValueError(
+                        "Gemini 付費呼叫已達本次確認次數上限，已停止且未送出"
+                        "額外請求；請重新確認費用後再產生。"
+                    )
+                dispatched[0] += 1
+                result: TTSResult = tts_service.synthesize_segment(
+                    current_request, destination
+                )
+                return Path(result.path)
+
+            resolution = self.cache.resolve_tts(
+                job_id, first_index, cache_key, synthesize
+            )
+            final_segment = (
+                self.jobs.job_dir(job_id) / "segments" / f"{first_index:04d}.wav"
+            )
+            final_segment.parent.mkdir(parents=True, exist_ok=True)
+            promoted_wav = work_dir / f"promote-gemini-{first_index:04d}.wav"
+            shutil.copyfile(resolution.path, promoted_wav)
+            self.jobs.commit_segment_artifact(
+                job_id, first_index, promoted_wav, final_segment,
+                cache_key=cache_key,
+            )
+            for index in group.segment_indices[1:]:
+                # Covered paragraphs share the group artifact and key; the
+                # staged list still carries the group WAV exactly once.
+                self.jobs.set_segment_state(
+                    job_id, index, SegmentState.DONE,
+                    cache_key=cache_key, file_path=str(final_segment.resolve()),
+                )
+            staged.append(
+                Path(resolution.path)
+                if index_group_counts[first_index] > 1
+                else final_segment
+            )
+            emit(self._segment_event(
+                job_id, group.segment_indices[-1], segment_count,
+                cache_hit=resolution.hit,
+            ))
+        set_current_segment(None)
+        return staged, [0.0] * len(staged)
 
     @staticmethod
     def _phase_fractions(manifest: JobManifest) -> tuple[float, float, float, float] | None:

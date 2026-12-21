@@ -12,7 +12,7 @@ import wave
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app.models import PronunciationOverride, TTSProsodySpan, TTSRequest
+from app.models import PronunciationOverride, TTSProsodySpan, TTSProvider, TTSRequest
 from app.tts.errors import TTSValidationError
 
 MAX_TTS_CHUNK_CHARS = 500
@@ -207,3 +207,68 @@ def merge_wav_files(sources: list[Path], destination: Path) -> float:
         staged.unlink(missing_ok=True)
         raise
     return total_frames / params[2]
+
+
+@dataclass(frozen=True)
+class GeminiGroup:
+    """One Gemini synthesis call: whole story, or a paragraph-boundary group."""
+
+    segment_indices: tuple[int, ...]
+    text: str
+
+
+def gemini_groups(
+    segment_texts: list[str] | tuple[str, ...], max_chars: int = 6000
+) -> list[GeminiGroup]:
+    """Group segments for whole-story Gemini synthesis (specs/42).
+
+    The whole story is one call when it fits ``max_chars``; longer stories
+    split only at segment (paragraph) boundaries into the fewest large
+    groups. A single segment longer than the limit is split sentence-aware
+    at the same large limit -- never into ~500-char Azure chunks, which
+    measurably drift in voice/loudness when spliced. Segment indices may
+    repeat only for such an oversize single segment.
+    """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+    groups: list[GeminiGroup] = []
+    current: list[int] = []
+    current_len = 0
+
+    def flush() -> None:
+        nonlocal current, current_len
+        if current:
+            groups.append(
+                GeminiGroup(
+                    tuple(current),
+                    "\n\n".join(segment_texts[index] for index in current),
+                )
+            )
+            current = []
+            current_len = 0
+
+    for index, text in enumerate(segment_texts):
+        if len(text) > max_chars:
+            flush()
+            request = TTSRequest(
+                text=text, voice_id="Achernar", provider=TTSProvider.GEMINI
+            )
+            for chunk in split_tts_request(request, max_chars=max_chars):
+                groups.append(GeminiGroup((index,), chunk.text))
+            continue
+        added = len(text) if not current else current_len + 2 + len(text)
+        if current and added > max_chars:
+            flush()
+            added = len(text)
+        current.append(index)
+        current_len = added
+    flush()
+    return groups
+
+
+def estimate_gemini_calls(text: str, max_chars: int = 6000) -> int:
+    """Estimate Gemini calls for confirmation dialogs from editor text."""
+    paragraphs = [part for part in text.split("\n\n") if part.strip()]
+    if not paragraphs:
+        return 1
+    return max(1, len(gemini_groups(paragraphs, max_chars=max_chars)))

@@ -107,8 +107,17 @@ class TTSService:
         redoes its own chunk; chunk WAVs are concatenated into the segment
         artifact.  ``progress(done_chunks, total_chunks)`` fires after each
         chunk completes.
+
+        Gemini requests are never split into ~500-char chunks (specs/42):
+        the caller already grouped the text at paragraph boundaries, and
+        spliced small pieces drift in voice/loudness.
         """
         target = Path(output_path)
+        if request.provider is TTSProvider.GEMINI:
+            result = self._synthesize_one(request, target)
+            if progress is not None:
+                progress(1, 1)
+            return result
         chunks = split_tts_request(request)
         if len(chunks) == 1:
             result = self._synthesize_one(request, target)
@@ -147,7 +156,10 @@ class TTSService:
         target.parent.mkdir(parents=True, exist_ok=True)
         last_error: TTSError | None = None
         transient_attempt = 0
-        while transient_attempt < self.max_attempts:
+        # Gemini is paid and a timeout/5xx may already have billed: never
+        # auto-retry it (specs/42); manual re-synthesis re-confirms cost.
+        attempts = 1 if request.provider is TTSProvider.GEMINI else self.max_attempts
+        while transient_attempt < attempts:
             transient_attempt += 1
             attempt = transient_attempt
             staged = target.with_name(f".{target.stem}.{threading.get_ident()}.{attempt}.tmp.wav")
@@ -164,7 +176,7 @@ class TTSService:
                     staged.unlink(missing_ok=True)
                 except OSError:
                     pass
-                if not error.retryable or transient_attempt >= self.max_attempts:
+                if not error.retryable or transient_attempt >= attempts:
                     raise error from exc
                 self.sleep(self.retry_delay(transient_attempt))
         assert last_error is not None

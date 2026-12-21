@@ -111,12 +111,21 @@ class TTSSettings:
     # A+ listening test (2026-12-20): 0.8 felt right, 0.9 still fast.
     # New-settings default only; a stored rate is never rewritten.
     rate: float = 0.8
+    # Gemini 3.8 Flash TTS (specs/42): independent voice/key-env fields so
+    # switching providers never pollutes the Azure voice or key settings.
+    # The key itself lives only in the named environment variable.
+    gemini_voice_id: str = "Achernar"
+    gemini_api_key_env_var: str = "GEMINI_API_KEY"
 
     def __post_init__(self) -> None:
-        if self.provider not in {"mock", "azure"}:
+        if self.provider not in {"mock", "azure", "gemini"}:
             raise SettingsError("unsupported TTS provider")
         if not self.voice_id.strip():
             raise SettingsError("voice_id is required")
+        if not isinstance(self.gemini_voice_id, str) or not self.gemini_voice_id.strip():
+            raise SettingsError("gemini_voice_id is required")
+        object.__setattr__(self, "gemini_voice_id", self.gemini_voice_id.strip())
+        validate_environment_variable_name(self.gemini_api_key_env_var)
         validate_environment_variable_name(self.api_key_env_var)
         if not isinstance(self.voice_candidates, (list, tuple)) or any(
             not isinstance(item, str) or not item.strip() for item in self.voice_candidates
@@ -265,7 +274,7 @@ class AppSettings:
                 story_section["duration_min"] = 15 if 15 in options else options[0]
         for group in ("llm", "tts", "story", "audio", "budget"):
             section = {"llm": llm_section, "tts": tts_section, "story": story_section}.get(group, value.get(group, {}))
-            if any(key.lower() in {"api_key", "azure_key", "secret", "password"} for key in section):
+            if any(key.lower() in {"api_key", "azure_key", "gemini_key", "gemini_api_key", "secret", "password"} for key in section):
                 raise SettingsError("secrets must not be stored in settings.json")
         try:
             return cls(

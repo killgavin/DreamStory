@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -21,8 +23,10 @@ from app.tts.errors import (
     TTSAuthError,
     TTSInvalidRequestError,
     TTSProcessError,
+    TTSQuotaError,
     TTSRateLimitError,
     TTSUnavailableError,
+    TTSUnsupportedError,
     TTSValidationError,
     network_error_category,
 )
@@ -34,6 +38,36 @@ MOCK_SAMPLE_RATE = 44_100
 AZURE_HTTP_TIMEOUT_SEC = 120.0
 ADAPTER_VERSION = "1"
 SSML_VERSION = "1"
+
+# Gemini 3.8 Flash TTS (specs/42). Whole-story synthesis can take minutes,
+# so the HTTP budget is larger than Azure's per-500-char-chunk allowance.
+GEMINI_MODEL = "gemini-3.8-flash-tts"
+GEMINI_HTTP_TIMEOUT_SEC = 300.0
+#: One Gemini call carries the whole story when it fits; longer stories are
+#: split only at paragraph (segment) boundaries into groups of at most this
+#: many characters (input limit is 8,192 tokens; 6,000 chars stays clear).
+GEMINI_MAX_GROUP_CHARS = 6000
+#: Fixed short style, reused verbatim for every call (official guidance:
+#: long persona text is the main voice-drift cause). Versioned so a style
+#: change can never reuse audio synthesized with the previous wording.
+GEMINI_STYLE_VERSION = "gemini-style-v1"
+GEMINI_STYLE = (
+    "臺灣華語，溫暖柔和的睡前故事朗讀：咬字輕、詞組連讀、不逐字朗誦，"
+    "語速舒緩，結尾漸漸安靜。"
+)
+GEMINI_DEFAULT_VOICE = "Achernar"
+#: Prebuilt voices from the official Gemini TTS documentation (2026-12-22).
+GEMINI_VOICES = (
+    "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede",
+    "Autonoe", "Callirrhoe", "Charon", "Despina", "Enceladus", "Erinome",
+    "Fenrir", "Gacrux", "Iapetus", "Kore", "Laomedeia", "Leda", "Orus",
+    "Puck", "Pulcherrima", "Sadachbia", "Sadaltager", "Schedar", "Sulafat",
+    "Umbriel", "Vindemiatrix", "Zephyr", "Zubenelgenubi",
+)
+GEMINI_OVERRIDES_BLOCKED_MESSAGE = (
+    "Gemini 不支援發音校正（pronunciation overrides），已停止且未送出 "
+    "Gemini 請求；請改用 Azure，或停用發音校正後再試。"
+)
 
 
 class TTSAdapter(Protocol):
@@ -71,6 +105,11 @@ def tts_cache_key(request: TTSRequest, adapter_version: str = ADAPTER_VERSION) -
     pronunciation_digest = canonical_pronunciation_digest(
         request.pronunciation_overrides, request.pronunciation_transform_version
     )
+    if request.provider is TTSProvider.GEMINI:
+        # Model + style version are part of Gemini audio identity; legacy
+        # mock/Azure keys stay byte-for-byte identical without them.
+        payload["gemini_model"] = GEMINI_MODEL
+        payload["gemini_style_version"] = GEMINI_STYLE_VERSION
     # Keep requests without active overrides byte-for-byte compatible with the
     # existing cache key payload. Active pronunciation edits are part of audio
     # identity and must not reuse audio synthesized with another reading.
@@ -90,6 +129,11 @@ def _validate_wav(path: Path) -> float:
             compression = source.getcomptype()
             if channels < 1 or rate < 1 or width not in (1, 2, 3, 4) or frames <= 0 or compression != "NONE":
                 raise TTSValidationError("TTS adapter returned empty or unsupported PCM WAV data")
+            # Declared length must match actual data: a truncated body
+            # (valid base64, header intact) must not pass as playable.
+            actual = source.readframes(frames)
+            if len(actual) != frames * channels * width:
+                raise TTSValidationError("TTS adapter returned truncated PCM WAV data")
             return frames / rate
     except (wave.Error, EOFError, OSError) as exc:
         raise TTSValidationError("TTS adapter returned an unreadable WAV file") from exc
@@ -473,3 +517,203 @@ def _raise_for_azure_status(status: int) -> None:
     if 500 <= status <= 599:
         raise TTSUnavailableError(f"Azure Speech server error (HTTP {status})")
     raise TTSProcessError(f"Azure Speech request failed (HTTP {status})")
+
+
+
+def build_gemini_payload(request: TTSRequest) -> dict:
+    """Build the generateContent body; performs no I/O.
+
+    Shape follows the official Gemini TTS REST documentation: verbatim text
+    plus turn-level ``speech_metadata.style``, voice in
+    ``speechConfig.voiceConfig.voice``, unary WAV returned as base64
+    ``inlineData``. The same fixed style string is reused for every call.
+    """
+    if request.provider is not TTSProvider.GEMINI:
+        raise TTSValidationError("Gemini payload requires provider=gemini")
+    return {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": request.text,
+                        "speech_metadata": {"style": GEMINI_STYLE},
+                    }
+                ],
+            }
+        ],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"voice": request.voice_id}},
+        },
+    }
+
+
+class GeminiTTSAdapter:
+    """Explicit requests to the fixed Gemini generateContent endpoint.
+
+    Standard-library urllib only (no new package; Google is a US company,
+    so the non-red supply-chain rule holds). The transport is injectable
+    and tests mock it -- no test may call the paid API. The API key travels
+    only in the ``x-goog-api-key`` header and never appears in errors,
+    cache keys, manifests or logs.
+    """
+
+    ENDPOINT = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
+
+    def __init__(
+        self,
+        *,
+        key_provider: Callable[[], str | None] | None = None,
+        transport: Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]] | None = None,
+        timeout_sec: float = GEMINI_HTTP_TIMEOUT_SEC,
+    ) -> None:
+        self._key_provider = key_provider or (lambda: None)
+        self._transport = transport or _gemini_https_transport
+        self.timeout_sec = timeout_sec
+
+    def __repr__(self) -> str:
+        return f"GeminiTTSAdapter(model={GEMINI_MODEL!r}, api_key=<redacted>)"
+
+    def synthesize(self, request: TTSRequest, output_path: Path) -> TTSResult:
+        if request.provider is not TTSProvider.GEMINI:
+            raise TTSValidationError("GeminiTTSAdapter requires provider=gemini")
+        if request.output_format.lower() != "wav":
+            raise TTSValidationError("GeminiTTSAdapter only writes WAV")
+        if any(item.active for item in request.pronunciation_overrides):
+            # Gemini has no phoneme markup; never silently drop a confirmed
+            # reading (specs/42 option A).
+            raise TTSUnsupportedError(GEMINI_OVERRIDES_BLOCKED_MESSAGE)
+        api_key = self._get_key()
+        body = json.dumps(build_gemini_payload(request), ensure_ascii=False).encode("utf-8")
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": "DreamStory",
+        }
+        status, payload = self._request(headers, body)
+        _raise_for_gemini_status(status)
+        wav_bytes = _decode_gemini_wav(payload, api_key)
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.with_name(f".{target.name}.gemini.tmp")
+        try:
+            staged.write_bytes(wav_bytes)
+            duration = _validate_wav(staged)
+            staged.replace(target)
+        except OSError:
+            staged.unlink(missing_ok=True)
+            raise TTSProcessError("Gemini TTS output could not be written") from None
+        except TTSValidationError:
+            staged.unlink(missing_ok=True)
+            raise
+        return TTSResult(str(target), duration, tts_cache_key(request, "gemini-rest-v1"))
+
+    def _get_key(self) -> str:
+        try:
+            key = self._key_provider()
+        except Exception:
+            raise TTSAuthError("Gemini API credential is unavailable") from None
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or any(ord(character) < 32 or ord(character) == 127 for character in key)
+        ):
+            raise TTSAuthError("Gemini API credential is unavailable")
+        return key.strip()
+
+    def _request(
+        self, headers: dict[str, str], body: bytes
+    ) -> tuple[int, bytes]:
+        try:
+            status, payload = self._transport(
+                "POST", self.ENDPOINT, headers, body, self.timeout_sec
+            )
+        except TTSError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TTSUnavailableError(
+                f"Gemini TTS network error ({network_error_category(exc)})"
+            ) from None
+        except Exception:
+            raise TTSUnavailableError("Gemini TTS network error (unknown)") from None
+        return int(status), bytes(payload)
+
+
+def _decode_gemini_wav(payload: bytes, api_key: str) -> bytes:
+    """Extract base64 WAV from candidates[0].content.parts[].inlineData.
+
+    Only fixed error strings leave this function; the response body (which
+    could echo request data) is never recorded or shown.
+    """
+    if api_key.encode("utf-8") in payload:
+        raise TTSValidationError("Gemini TTS response contained credential data")
+    try:
+        document = json.loads(payload.decode("utf-8"))
+        candidate = document["candidates"][0]
+        finish = candidate.get("finishReason")
+        if finish not in (None, "STOP"):
+            raise ValueError("non-normal finish")
+        parts = candidate["content"]["parts"]
+        inline = next(
+            part["inlineData"]
+            for part in parts
+            if isinstance(part, dict)
+            and isinstance(part.get("inlineData"), dict)
+            and isinstance(part["inlineData"].get("data"), str)
+        )
+        mime = str(inline.get("mimeType", "")).split(";")[0].strip().lower()
+        if mime not in {"audio/wav", "audio/x-wav", "audio/wave"}:
+            raise ValueError("unexpected mime")
+        decoded = base64.b64decode(inline["data"], validate=True)
+        if not decoded:
+            raise ValueError("empty audio")
+        return decoded
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, IndexError,
+            TypeError, StopIteration, binascii.Error, ValueError):
+        raise TTSValidationError(
+            "Gemini TTS returned an invalid audio response"
+        ) from None
+
+
+def _gemini_https_transport(
+    method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+) -> tuple[int, bytes]:
+    if url != GeminiTTSAdapter.ENDPOINT:
+        raise TTSValidationError("Gemini TTS endpoint is invalid")
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        # Discard the body: provider error payloads must never cross this boundary.
+        return exc.code, b""
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise TTSUnavailableError(
+            f"Gemini TTS network error ({network_error_category(exc)})"
+        ) from None
+
+
+def _raise_for_gemini_status(status: int) -> None:
+    """Map a Gemini HTTP status to a stable error carrying only the code.
+
+    429 is a non-retryable quota error (unlike Azure throttling): Gemini is
+    a paid API, so automatic retries must not risk duplicate billing. Network
+    failures, timeouts and 5xx may already have billed, so the service
+    layer never auto-retries Gemini; manual re-synthesis re-confirms.
+    """
+    if status == 200:
+        return
+    if status in (401, 403):
+        raise TTSAuthError(f"Gemini TTS authentication failed (HTTP {status})")
+    if status == 429:
+        raise TTSQuotaError(f"Gemini TTS quota or rate limit reached (HTTP {status})")
+    if status == 400:
+        raise TTSInvalidRequestError(f"Gemini TTS rejected the request (HTTP {status})")
+    if 500 <= status <= 599:
+        raise TTSUnavailableError(f"Gemini TTS server error (HTTP {status})")
+    raise TTSProcessError(f"Gemini TTS request failed (HTTP {status})")
