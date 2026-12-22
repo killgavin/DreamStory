@@ -48,7 +48,7 @@
 ## 6. 資料與快取相容
 
 - 規劃快照存進 manifest 的可選欄位 `plan`（`JobStore.save_plan`）；舊 manifest 無此欄位照常載入。編輯草稿保留規劃快照作為歷史，只失效審查狀態與分鏡。
-- `prompt_version="v3"` 的 pacing 語意不變。生成流程版本（現行 `plan-review-v8`；v2 為直接寓意、v3 為四階段比例調整、v4 為開頭不提 meta、v5 為正向創作指引與編輯式審查、v6 為段落格式契約與 Phase 1 合併、v7 為聽覺敘事寫作與聽感快篩審查、v8 為本機查核分級與「的」密度退場，見 `specs/38-listening-narrative-prompts.md` 與 `specs/39-local-check-levels.md`，避免新舊草稿快取混用） 與規劃摘要另外加入故事快取鍵；未帶流程版本／規劃摘要時，快取鍵與舊版逐位元相同，舊快取不清除、不失效。
+- `prompt_version="v3"` 的 pacing 語意不變。生成流程版本（現行 `plan-review-v9`；v2 為直接寓意、v3 為四階段比例調整、v4 為開頭不提 meta、v5 為正向創作指引與編輯式審查、v6 為段落格式契約與 Phase 1 合併、v7 為聽覺敘事寫作與聽感快篩審查、v8 為本機查核分級與「的」密度退場、v9 為設定時長改參考值（不灌水不截短）與 Gemini 跳過句級韻律標註，見 `specs/38-listening-narrative-prompts.md` 與 `specs/39-local-check-levels.md`，避免新舊草稿快取混用） 與規劃摘要另外加入故事快取鍵；未帶流程版本／規劃摘要時，快取鍵與舊版逐位元相同，舊快取不清除、不失效。
 - 規劃已保存的工作在明確重試時沿用原規劃，不重複付規劃呼叫。
 
 ## 7. 遠端呼叫次數與零成本政策

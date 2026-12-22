@@ -10,14 +10,14 @@ from app.audio.processor import AudioOutput
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
 from app.gui.job_runner import JobRunner
-from app.llm.adapter import LLMError, LLMErrorCode, LLMGenerationService
+from app.llm.adapter import LLMError, LLMErrorCode, LLMGenerationService, RemoteAuthorization
 from app.llm.fake import FakeLLMAdapter
 from app.models import JobRequest, JobState, ProcessingMode, SourceType
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
 
-def _runner(tmp_path: Path, fake: FakeLLMAdapter, requests: list, *, enabled: bool = True):
+def _runner(tmp_path: Path, fake: FakeLLMAdapter, requests: list, *, enabled: bool = True, provider: str = "mock"):
     output = tmp_path / "audio"
     paths = DreamStoryPaths(
         local_root=tmp_path / "state",
@@ -28,7 +28,7 @@ def _runner(tmp_path: Path, fake: FakeLLMAdapter, requests: list, *, enabled: bo
     )
     settings = replace(
         AppSettings(),
-        tts=replace(AppSettings().tts, provider="mock"),
+        tts=replace(AppSettings().tts, provider=provider),
         audio=replace(
             AppSettings().audio,
             background_music_enabled=False,
@@ -192,3 +192,39 @@ def test_prosody_version_mismatch_falls_back_in_runner(tmp_path: Path) -> None:
     outcome = runner.synthesize_draft(draft.job_id, text, voice_id="voice-a", rate=0.9)
     assert outcome.state is JobState.COMPLETED
     assert requests and all(not request.prosody_spans for request in requests)
+
+
+def test_prosody_skipped_for_gemini_provider(tmp_path: Path) -> None:
+    fake = FakeLLMAdapter()
+    requests: list = []
+    runner = _runner(tmp_path, fake, requests, provider="gemini")
+    draft = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑")
+    )
+    assert draft.state is JobState.DRAFT_READY
+    assert fake.prosody_calls == []
+    assert runner.jobs.load(draft.job_id).prosody is None
+
+
+def test_prosody_authorization_snapshot_survives_provider_switch(tmp_path: Path) -> None:
+    """Confirm-time snapshot wins over settings changed mid-generation.
+
+    Confirmed as Gemini (budget excludes annotation) then switched to
+    Azure: no extra call beyond the authorized budget. Confirmed as
+    Azure then switched to Gemini: the authorized call still happens.
+    """
+    for name, authorized, provider, expected in (
+        ("gemini-then-azure", False, "azure", 0),
+        ("azure-then-gemini", True, "gemini", 1),
+    ):
+        fake = FakeLLMAdapter()
+        runner = _runner(tmp_path / name, fake, [], enabled=True, provider=provider)
+        auth = RemoteAuthorization(
+            True, "llm-share.duotify.com", True, 0,
+            sentence_prosody_authorized=authorized,
+        )
+        runner.generate_draft(
+            JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑"),
+            authorization=auth,
+        )
+        assert len(fake.prosody_calls) == expected

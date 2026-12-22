@@ -82,6 +82,10 @@ class RemoteAuthorization:
     quota_policy_verified: bool
     estimated_cost_twd: float | None
     per_story_budget_twd: float = 0.0
+    # Snapshot taken when the user confirms the call budget: whether the
+    # sentence-prosody annotation call was included. None = not recorded
+    # (direct API callers); runner then falls back to current settings.
+    sentence_prosody_authorized: bool | None = None
 
     def permits(self, settings: LLMSettings) -> bool:
         """Allow a request only when all remote and NT$0 checks are explicit."""

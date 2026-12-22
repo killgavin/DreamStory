@@ -40,10 +40,11 @@ from app.tts.duration import (
     PacingPolicy,
     count_speech_chars,
     duration_gap,
+    effective_rate_for_provider,
     pacing_policy_for_prompt_version,
 )
 from app.imports.text_source import read_txt
-from app.story.planning import max_remote_llm_calls, remote_call_breakdown
+from app.story.planning import max_remote_llm_calls, remote_call_breakdown, sentence_prosody_applies
 from app.story.prosody import DRAGON_VOICE_WARNING, is_dragon_voice
 from app.story.storyboard import storyboard_is_current, storyboard_to_markdown
 from app.story.validation import StoryValidationError, validate_topic
@@ -788,7 +789,9 @@ class MainWindow:
             self.estimate_label.configure(foreground="#555555")
             return
         try:
-            rate = float(self.rate_var.get())
+            rate = effective_rate_for_provider(
+                self.settings.tts.provider, float(self.rate_var.get())
+            )
             target_sec = int(self.duration_var.get()) * 60
         except (ValueError, TypeError):
             self.estimate_var.set(f"字數 {chars}｜預估朗讀 {self._format_mmss(policy.seconds_for(text))}")
@@ -799,16 +802,14 @@ class MainWindow:
         summary = f"字數 {chars}｜預估朗讀 {self._format_mmss(estimate)}"
         gap = duration_gap(estimate, target_sec)
         if gap is None:
-            self.estimate_var.set(f"{summary}｜與目標 {target_min} 分鐘相符（±15%）")
+            self.estimate_var.set(f"{summary}｜與參考時長 {target_min} 分鐘相符（±15%）")
             self.estimate_label.configure(foreground="#555555")
             return
         kind, gap_sec = gap
         if kind == "short":
-            extra = max(1, policy.chars_for(target_sec, rate) - chars)
-            detail = f"比目標 {target_min} 分鐘短約 {round(gap_sec)} 秒，建議補足約 {extra} 字"
+            detail = f"比參考時長 {target_min} 分鐘短約 {round(gap_sec)} 秒（參考值，不需為湊時長補字）"
         else:
-            excess = max(1, chars - policy.chars_for(target_sec, rate))
-            detail = f"比目標 {target_min} 分鐘長約 {round(gap_sec)} 秒，建議刪減約 {excess} 字"
+            detail = f"比參考時長 {target_min} 分鐘長約 {round(gap_sec)} 秒（參考值，不需為湊時長刪減）"
         self.estimate_var.set(f"{summary}｜{detail}")
         self.estimate_label.configure(foreground="#8a1c1c")
 
@@ -824,7 +825,9 @@ class MainWindow:
         if chars == 0:
             return True  # Blank input is reported by the existing required-field errors.
         try:
-            rate = float(self.rate_var.get())
+            rate = effective_rate_for_provider(
+                self.settings.tts.provider, float(self.rate_var.get())
+            )
             target_sec = int(self.duration_var.get()) * 60
         except (ValueError, TypeError):
             return True
@@ -836,17 +839,15 @@ class MainWindow:
         kind, gap_sec = gap
         target_min = target_sec // 60
         if kind == "short":
-            extra = max(1, policy.chars_for(target_sec, rate) - chars)
             message = (
-                f"目前文字預估朗讀 {self._format_mmss(estimate)}，比目標 {target_min} 分鐘短約 {round(gap_sec)} 秒；"
-                f"建議補足約 {extra} 字。\n"
+                f"目前文字預估朗讀 {self._format_mmss(estimate)}，比參考時長 {target_min} 分鐘短約 {round(gap_sec)} 秒。\n"
+                "設定時長只是參考值，內容完整與自然收尾優先，不需為湊時長補字。\n"
                 "此時長差異提醒不會阻擋有效 MP3 輸出。\n仍要繼續產生語音嗎？"
             )
         else:
-            excess = max(1, chars - policy.chars_for(target_sec, rate))
             message = (
-                f"目前文字預估朗讀 {self._format_mmss(estimate)}，比目標 {target_min} 分鐘長約 {round(gap_sec)} 秒；"
-                f"建議刪減約 {excess} 字。\n"
+                f"目前文字預估朗讀 {self._format_mmss(estimate)}，比參考時長 {target_min} 分鐘長約 {round(gap_sec)} 秒。\n"
+                "設定時長只是參考值，內容完整與自然收尾優先，不需為湊時長刪減。\n"
                 "此時長差異提醒不會阻擋有效 MP3 輸出。\n仍要繼續產生語音嗎？"
             )
         return bool(messagebox.askyesno("預估朗讀時長提醒", message, parent=self.root))
@@ -965,6 +966,12 @@ class MainWindow:
             self.status_var.set("LLM Base URL 無效；沒有送出請求。請先檢查設定。")
             return None
         host = parsed.hostname or ""
+        # One snapshot for both the dialog budget and the runner: settings
+        # may change while generation runs, and the authorized call count
+        # must not drift with them.
+        prosody_authorized = sentence_prosody_applies(
+            self.settings.audio.sentence_prosody_enabled, self.settings.tts.provider
+        )
         is_loopback = host.lower() in {"localhost", "127.0.0.1", "::1"}
         if not is_loopback and parsed.scheme != "https":
             self.status_var.set("遠端 LLM 必須使用 HTTPS；沒有送出請求。")
@@ -972,8 +979,8 @@ class MainWindow:
         if not is_loopback and not messagebox.askyesno(
             "確認遠端 LLM 故事生成",
             f"這次會將主題文字與生成要求送到 {host}，並使用設定的 LLM API Key。\n\n"
-            f"本次操作最多送出 {max_remote_llm_calls(story_kind, narrative_style, sentence_prosody_enabled=self.settings.audio.sentence_prosody_enabled)} 次 LLM 呼叫"
-            f"（{remote_call_breakdown(story_kind, narrative_style, sentence_prosody_enabled=self.settings.audio.sentence_prosody_enabled)}）；提早通過審查或命中快取時會更少。"
+            f"本次操作最多送出 {max_remote_llm_calls(story_kind, narrative_style, sentence_prosody_enabled=prosody_authorized)} 次 LLM 呼叫"
+            f"（{remote_call_breakdown(story_kind, narrative_style, sentence_prosody_enabled=prosody_authorized)}）；提早通過審查或命中快取時會更少。"
             "每次呼叫遇暫時性錯誤時，最多再重試 2 次。\n\n"
             "只有在你已核實此服務符合 NT$0 費用與額度政策時才繼續；費用或額度未知時請取消。\n"
             "是否繼續？",
@@ -988,6 +995,7 @@ class MainWindow:
             quota_policy_verified=True,
             estimated_cost_twd=0,
             per_story_budget_twd=0,
+            sentence_prosody_authorized=prosody_authorized,
         )
 
     def _choose_txt(self) -> None:

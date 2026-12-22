@@ -92,6 +92,7 @@ from app.story.planning import (
     parse_structure_review,
     planning_system_prompt,
     planning_user_prompt,
+    sentence_prosody_applies,
     structure_review_system_prompt,
     structure_review_user_prompt,
     substantive_text_reasons,
@@ -973,7 +974,12 @@ class JobRunner:
         propagates as JobCancelled so the job ends CANCELLED, not
         DRAFT_READY.
         """
-        if not self.settings.audio.sentence_prosody_enabled:
+        authorized = getattr(authorization, "sentence_prosody_authorized", None)
+        if authorized is None:
+            authorized = sentence_prosody_applies(
+                self.settings.audio.sentence_prosody_enabled, self.settings.tts.provider
+            )
+        if not authorized:
             return
         manifest = self.jobs.load(job_id)
         if manifest.story is None or manifest.prosody is not None:

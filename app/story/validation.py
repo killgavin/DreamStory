@@ -307,7 +307,7 @@ def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str
         )
         length_guidance = (
             f"\n目標字數：約 {target_chars} 字；建議範圍 {lower_chars}–{upper_chars} 字（含上下界）。"
-            "此字數僅為創作參考，請優先維持故事自然、完整與內容品質；不需為符合字數而犧牲內容，"
+            "設定時長與字數只是參考值：內容完整與自然收尾優先，達不到不要灌水、超過不要刻意截短造成虎頭蛇尾；"
             "偏離此範圍仍是有效故事，不得以字數不足或超出為由拒絕輸出或要求額外重寫。"
         )
     hints = tuple(hint for hint in duplicate_hints if hint)
@@ -330,7 +330,7 @@ def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str
         plan_block = f"\n{writing_guidance_prompt()}{plan_prompt_block(request.plan)}"
     schema = json.dumps(story_json_schema(), ensure_ascii=False, separators=(",", ":"))
     return (
-        f"{base}\n\n故事主題：{request.topic}\n目標時長：{request.duration_min} 分鐘"
+        f"{base}\n\n故事主題：{request.topic}\n目標時長（參考值）：約 {request.duration_min} 分鐘"
         f"{length_guidance}"
         f"\n語言：{request.locale}{plan_block}{suffix}\n\n輸出 JSON Schema：\n{schema}"
     )
@@ -405,9 +405,9 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
     )
     length_guidance = (
         f"\n目標字數：約 {target_chars} 字；建議範圍 {lower_chars}–{upper_chars} 字（含上下界）。"
-        + ("字數僅為軟性指引；偏離此範圍仍是有效故事，不得因此拒絕輸出或要求額外重寫。"
+        + ("設定時長與字數只是參考值：內容完整與自然收尾優先，達不到不要灌水、超過不要刻意截短造成虎頭蛇尾；偏離此範圍仍是有效故事，不得因此拒絕輸出或要求額外重寫。"
            if bedtime else
-           "字數僅為軟性指引：史實完整優先於字數，不得為了達到字數而虛構重要歷史事件；"
+           "設定時長與字數只是參考值：史實完整與自然收尾優先，達不到不要灌水、超過不要刻意截短造成虎頭蛇尾，不得為了達到字數而虛構重要歷史事件；"
            "偏離此範圍仍是有效故事，不得因此拒絕輸出或要求額外重寫。")
     )
     hints = tuple(hint for hint in duplicate_hints if hint)
@@ -429,7 +429,7 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
         plan_block = f"\n{writing_guidance_prompt()}{plan_prompt_block(request.plan)}"
     schema = json.dumps(idiom_json_schema(require_phases=bedtime), ensure_ascii=False, separators=(",", ":"))
     return (
-        f"{base}\n\n成語：{request.topic}\n目標時長：{request.duration_min} 分鐘"
+        f"{base}\n\n成語：{request.topic}\n目標時長（參考值）：約 {request.duration_min} 分鐘"
         f"{length_guidance}"
         f"\n語言：{request.locale}{'' if bedtime else _research_evidence_block(request.research)}{plan_block}{suffix}"
         f"\n\n輸出 JSON Schema：\n{schema}"

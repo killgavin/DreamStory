@@ -51,6 +51,7 @@ from app.story.planning import (
     parse_story_plan,
     parse_structure_review,
     remote_call_breakdown,
+    sentence_prosody_applies,
     text_statistics_reasons,
 )
 from app.story.prompts import load_prompt
@@ -757,7 +758,7 @@ def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
 
 
 def test_bedtime_opening_premise_prompts_have_no_meta_disclaimer() -> None:
-    assert GENERATION_FLOW_VERSION == "plan-review-v8"
+    assert GENERATION_FLOW_VERSION == "plan-review-v9"
     for name in (
         "story_plan_v1.txt",
         "story_writing_v1.txt",
@@ -1435,7 +1436,7 @@ def test_flow_version_v5_changes_new_keys_but_keeps_legacy_contracts(tmp_path: P
     """B3-AC4: new generation identity differs; legacy shapes are untouched."""
     from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 
-    assert GENERATION_FLOW_VERSION == "plan-review-v8"
+    assert GENERATION_FLOW_VERSION == "plan-review-v9"
     assert IDIOM_BEDTIME_PROMPT_VERSION == "idiom-bedtime-v2"
 
     request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
@@ -1726,7 +1727,7 @@ def _story_ref(runner: JobRunner, job_id: str) -> str:
 
 
 def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
-    """Seed v7/v6 and unversioned legacy entries; return the expected v8 key."""
+    """Seed v8/v7/v6 and unversioned legacy entries; return the expected v9 key."""
     from app.core.cache import canonical_hash
 
     plan = manifest.plan
@@ -1743,7 +1744,7 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
         "research_digest": research_digest,
     }
     plan_digest = canonical_hash(plan.to_dict()) if plan is not None else None
-    for old_version in ("plan-review-v7", "plan-review-v6"):
+    for old_version in ("plan-review-v8", "plan-review-v7", "plan-review-v6"):
         runner.cache._put(
             "story",
             CrossJobCache.story_key_for_manifest(
@@ -1759,17 +1760,17 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
     )
     return CrossJobCache.story_key_for_manifest(
         manifest, **common,
-        generation_flow_version="plan-review-v8", plan_digest=plan_digest,
+        generation_flow_version="plan-review-v9", plan_digest=plan_digest,
     )
 
 
-def test_actual_generation_paths_use_v8_and_miss_old_cache(tmp_path: Path) -> None:
-    """P1: original/idiom-bedtime/idiom-standard resume paths carry v8.
+def test_actual_generation_paths_use_v9_and_miss_old_cache(tmp_path: Path) -> None:
+    """P1: original/idiom-bedtime/idiom-standard resume paths carry v9.
 
     Each job has a saved plan (and research for standard idiom) plus seeded
     v7/v6 and unversioned legacy cache entries; the actual generation path
     must regenerate instead of serving either old draft, and the recorded
-    story cache reference must be the v8 key.
+    story cache reference must be the v9 key.
     """
     cases = (
         (
@@ -1837,8 +1838,8 @@ def test_actual_generation_paths_use_v8_and_miss_old_cache(tmp_path: Path) -> No
         assert _story_ref(runner, manifest.job_id) == expected_key, name
 
 
-def test_fresh_generation_records_v8_story_key(tmp_path: Path) -> None:
-    """A brand-new job (plan created inside the run) also records v8."""
+def test_fresh_generation_records_v9_story_key(tmp_path: Path) -> None:
+    """A brand-new job (plan created inside the run) also records v9."""
     fake = FakeLLMAdapter()
     runner = make_runner(tmp_path, fake)
     outcome = runner.generate_draft(
@@ -1852,7 +1853,7 @@ def test_fresh_generation_records_v8_story_key(tmp_path: Path) -> None:
     assert _story_ref(runner, outcome.job_id) == expected_key
 
 
-def test_no_plan_generate_path_still_carries_v8(tmp_path: Path) -> None:
+def test_no_plan_generate_path_still_carries_v9(tmp_path: Path) -> None:
     """P1: reaching story resolution without a plan must not hit legacy cache."""
     import threading
 
@@ -1979,7 +1980,7 @@ def test_assembled_prompts_carry_mode_unique_clauses() -> None:
     assert "核心事件：農夫看見兔子撞樹而死" in standard
     assert "寓意橋接：寓意橋接。" in standard
     assert "不得因此新增或改寫原典史實" in standard
-    assert "史實完整優先於字數" in standard
+    assert "史實完整與自然收尾優先" in standard
     assert "成語睡前直接寓意" not in standard
 
 
@@ -1988,3 +1989,27 @@ def test_listening_only_minor_issues_pass_with_empty_reasons_clause() -> None:
     review = load_prompt("story_structure_review_v1.txt")
     assert "若全文只有這類輕微聽感問題，仍判 PASS 且 reasons 為空" in review
     assert "沒有問題時回傳空陣列" in review
+
+
+def test_sentence_prosody_skips_gemini_and_duration_is_reference() -> None:
+    assert sentence_prosody_applies(True, "azure") is True
+    assert sentence_prosody_applies(True, "mock") is True
+    assert sentence_prosody_applies(True, "gemini") is False
+    assert sentence_prosody_applies(False, "azure") is False
+    assert sentence_prosody_applies(False, "gemini") is False
+    # Disabled + Gemini deducts the annotation call only once (7, not 6).
+    assert max_remote_llm_calls(
+        StoryKind.ORIGINAL,
+        sentence_prosody_enabled=sentence_prosody_applies(False, "gemini"),
+    ) == 7
+    # Call budget drops the annotation call when prosody does not apply.
+    assert max_remote_llm_calls(
+        StoryKind.ORIGINAL,
+        sentence_prosody_enabled=sentence_prosody_applies(True, "gemini"),
+    ) == 7
+    from app.story.planning import planning_user_prompt
+    prompt = planning_user_prompt(
+        topic="星空", duration_min=5,
+        story_kind=StoryKind.ORIGINAL, narrative_style=NarrativeStyle.BEDTIME,
+    )
+    assert "參考值" in prompt and "不要灌水" in prompt and "虎頭蛇尾" in prompt

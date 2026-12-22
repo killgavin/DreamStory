@@ -45,7 +45,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v8"
+GENERATION_FLOW_VERSION = "plan-review-v9"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -140,6 +140,12 @@ def is_idiom_bedtime(story_kind: StoryKind | str, narrative_style: NarrativeStyl
     return StoryKind(story_kind) is StoryKind.IDIOM and NarrativeStyle(narrative_style) is NarrativeStyle.BEDTIME
 
 
+def sentence_prosody_applies(enabled: bool, tts_provider: str) -> bool:
+    """Sentence prosody annotations only feed Azure SSML; Gemini ignores
+    them, so annotating for Gemini wastes one LLM call."""
+    return bool(enabled) and str(tts_provider).strip().lower() != "gemini"
+
+
 def max_remote_llm_calls(
     story_kind: StoryKind | str,
     narrative_style: NarrativeStyle | str = NarrativeStyle.STANDARD,
@@ -201,7 +207,7 @@ def planning_user_prompt(
     lines = [
         f"【模式】{mode_key(kind, style)}",
         f"主題：{topic}",
-        f"目標時長：{duration_min} 分鐘",
+        f"目標時長（參考值）：約 {duration_min} 分鐘；內容完整與自然收尾優先，達不到不要灌水、超過不要刻意截短造成虎頭蛇尾。",
         "語言：zh-TW",
     ]
     if is_idiom_bedtime(kind, style):
@@ -843,6 +849,7 @@ __all__ = [
     "planning_system_prompt",
     "planning_user_prompt",
     "remote_call_breakdown",
+    "sentence_prosody_applies",
     "structure_review_system_prompt",
     "structure_review_user_prompt",
     "substantive_text_reasons",

@@ -17,6 +17,7 @@ from app.tts.duration import (
     chars_for_seconds,
     count_speech_chars,
     duration_gap,
+    effective_rate_for_provider,
     estimate_speech_seconds,
     is_new_work_prompt_version,
     pacing_policy_for_prompt_version,
@@ -174,3 +175,10 @@ def test_story_generation_rounding_boundaries_are_outward() -> None:
     assert story_generation_char_targets(1, 1.0, chars_per_minute=2.5) == (3, 2, 4)
     # Integral bounds stay exactly on the tolerance edges.
     assert story_generation_char_targets(1, 1.0, chars_per_minute=100) == (100, 85, 115)
+
+
+def test_effective_rate_for_provider_gemini_ignores_ui_rate() -> None:
+    # Gemini synthesis is fixed at rate 1.0; Azure/mock use the UI rate.
+    assert effective_rate_for_provider("gemini", 0.8) == 1.0
+    assert effective_rate_for_provider("azure", 0.8) == 0.8
+    assert effective_rate_for_provider("mock", 0.9) == 0.9

@@ -129,6 +129,17 @@ def pacing_policy_for_prompt_version(prompt_version: str, *, story_kind: str = "
     )
 
 
+def effective_rate_for_provider(provider: str, rate: float) -> float:
+    """Coarse provider rate for duration estimates.
+
+    Gemini synthesis ignores the Azure rate setting (fixed 1.0 in the
+    adapter path), so estimates for Gemini must not apply the UI rate;
+    Azure/mock keep the selected rate. This is a rough correction only:
+    the configured duration is a reference value, not a target to hit.
+    """
+    return 1.0 if str(provider).strip().lower() == "gemini" else rate
+
+
 def count_speech_chars(text: str) -> int:
     """Count characters that contribute to speech (whitespace excluded)."""
     return sum(1 for char in text if not char.isspace())
