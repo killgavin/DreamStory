@@ -189,28 +189,59 @@ def _poll_revision_plan(monkeypatch, estimated_cost_ntd, *, answer=True):
     dialog.status_var = SimpleNamespace(set=lambda _value: None)
     dialog.azure_prepare = lambda: True
     dialog._azure_active = False
-    response = [False]
+    response = [False, False]
     dialog._revision_waiter = (threading.Event(), response)
     dialog._poll()
     return dialog, response, prompts
 
 
 def test_azure_revision_unknown_cost_asks_user_to_verify_zero(monkeypatch) -> None:
-    """estimated_cost_ntd=None (program cannot price Azure) must reach the
-    NT$0 confirmation instead of being blocked before the user can verify."""
+    """None is unknown, not NT$0: explicit F0-headroom confirmation gates it."""
     dialog, response, prompts = _poll_revision_plan(monkeypatch, None)
 
-    assert response == [True]
+    assert response == [True, True]
     assert dialog._revision_azure_verified is True
     assert len(prompts) == 1
-    assert "NT$0" in prompts[0][1]
-    assert "未知" in prompts[0][1]
+    assert "無法估算" in prompts[0][1]
+    assert "不等於 NT$0" in prompts[0][1]
+    assert "F0 免費層" in prompts[0][1]
+    assert "剩餘免費額度" in prompts[0][1]
+
+
+def test_azure_revision_unknown_cost_cancel_does_not_authorize(monkeypatch) -> None:
+    dialog, response, prompts = _poll_revision_plan(monkeypatch, None, answer=False)
+    assert response == [False, False]
+    assert dialog._revision_azure_verified is False
+    assert len(prompts) == 1
+
+
+def test_azure_revision_known_zero_cost_uses_zero_wording(monkeypatch) -> None:
+    dialog, response, prompts = _poll_revision_plan(monkeypatch, 0)
+    assert response == [True, True]
+    assert "預估費用：NT$0.00" in prompts[0][1]
+    assert "無法估算" not in prompts[0][1]
 
 
 def test_azure_revision_known_positive_cost_still_blocked(monkeypatch) -> None:
     """A known non-zero estimate blocks without prompting."""
     dialog, response, prompts = _poll_revision_plan(monkeypatch, 12.5)
 
-    assert response == [False]
+    assert response == [False, False]
     assert dialog._revision_azure_verified is False
     assert prompts == []
+
+
+def test_revision_cancel_clears_stale_azure_authorization() -> None:
+    """A rerun/cancel never inherits the previous run's Azure verification."""
+    dialog = object.__new__(PronunciationReviewDialog)
+    dialog.operation_id = 0
+    dialog.cancel_event = threading.Event()
+    dialog._authorization_waiters = {}
+    dialog._revision_azure_verified = True
+    response = [True, True]
+    dialog._revision_waiter = (threading.Event(), response)
+    dialog.audio_stopper = lambda: None
+    dialog.status_var = SimpleNamespace(set=lambda _value: None)
+    dialog.cancel()
+    assert response == [False, False]
+    assert dialog._revision_azure_verified is False

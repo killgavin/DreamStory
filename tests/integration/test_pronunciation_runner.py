@@ -26,6 +26,8 @@ from app.models import (
     TTSRequest,
     TTSResult,
 )
+from app.core.pipeline import write_manifest
+from app.tts.errors import TTSUnsupportedError
 from app.tts.providers import MockTTSAdapter
 from app.tts.service import TTSService
 
@@ -374,3 +376,53 @@ def test_revision_runs_as_child_and_leaves_completed_parent_byte_identical(tmp_p
         item.index: Path(item.file_path).read_bytes()
         for item in runner.jobs.load(parent.job_id).segments
     } == before_segments
+
+
+
+def test_revision_provider_gate_ignores_settings_switch(tmp_path: Path) -> None:
+    """Recorded parent provider governs; Gemini authorization never substitutes.
+
+    An Azure parent with settings switched to Gemini still needs Azure
+    verification, and a legacy parent without a recorded provider is
+    blocked at planning.  Neither creates a child.
+    """
+    runner = _runner(tmp_path)
+    parent = runner.prepare_pronunciation_review(_request("甲行乙。"))
+    assert runner.synthesize_prepared_job(parent.job_id).state is JobState.COMPLETED
+    manifest = runner.jobs.load(parent.job_id)
+    write_manifest(
+        replace(manifest, tts_provider="azure", tts_region="eastasia"),
+        runner.jobs.manifest_path(parent.job_id),
+    )
+    _text, digest = runner.get_pronunciation_snapshot(parent.job_id)
+    override = PronunciationOverride(
+        start=1, end=2, matched_text="行", reading_bopomofo="ㄏㄤˊ",
+        source_text_sha256=digest, source=PronunciationOverrideSource.MANUAL,
+    )
+    runner.settings = replace(
+        runner.settings, tts=replace(runner.settings.tts, provider="gemini")
+    )
+    plan = runner.plan_pronunciation_revision(parent.job_id, (override,))
+    assert plan.estimated_azure_calls > 0
+    try:
+        runner.create_pronunciation_revision(
+            parent.job_id, (override,), plan,
+            gemini_cost_verified=True, gemini_authorized_calls=99,
+        )
+    except ValueError as exc:
+        assert "verified NT$0" in str(exc)
+    else:
+        raise AssertionError("unauthorized Azure revision was not blocked")
+    assert runner.list_revisions(parent.job_id) == ()
+
+    write_manifest(
+        replace(runner.jobs.load(parent.job_id), tts_provider=None, tts_region=None),
+        runner.jobs.manifest_path(parent.job_id),
+    )
+    try:
+        runner.plan_pronunciation_revision(parent.job_id, (override,))
+    except ValueError as exc:
+        assert "does not record the TTS provider" in str(exc)
+    else:
+        raise AssertionError("legacy parent revision was not blocked")
+    assert runner.list_revisions(parent.job_id) == ()

@@ -611,7 +611,21 @@ class JobRunner:
         self, parent_job_id: str, confirmed_overrides: tuple[PronunciationOverride, ...]
     ) -> PronunciationRevisionPlan:
         """Return a read-only estimate of safe reuse and regeneration work."""
-        return self.jobs.plan_pronunciation_revision(parent_job_id, confirmed_overrides)
+        plan = self.jobs.plan_pronunciation_revision(parent_job_id, confirmed_overrides)
+        parent = self.jobs.load(parent_job_id)
+        effective_provider = parent.tts_provider or self.settings.tts.provider
+        if (
+            effective_provider == TTSProvider.AZURE.value
+            and plan.regenerate_segment_indices
+            and not plan.estimated_azure_calls
+        ):
+            # Legacy parents have no recorded provider, so the store plan
+            # reports zero Azure calls; the effective provider still sends
+            # Azure requests and must go through cost confirmation.
+            plan = replace(
+                plan, estimated_azure_calls=len(plan.regenerate_segment_indices)
+            )
+        return plan
 
     def create_pronunciation_revision(
         self,
@@ -629,17 +643,18 @@ class JobRunner:
         cancel_event: threading.Event | None = None,
     ) -> JobOutcome:
         """Create and execute a child revision, enforcing explicit full/paid-work gates."""
-        current = self.jobs.plan_pronunciation_revision(parent_job_id, confirmed_overrides)
+        current = self.plan_pronunciation_revision(parent_job_id, confirmed_overrides)
         if current != plan:
             raise ValueError("revision preview is stale; review the updated plan")
         if plan.requires_full_regeneration and not confirm_full_regeneration:
             raise ValueError("full pronunciation regeneration requires explicit confirmation")
         parent = self.jobs.load(parent_job_id)
-        if parent.tts_provider == TTSProvider.GEMINI.value:
+        effective_provider = parent.tts_provider or self.settings.tts.provider
+        if effective_provider == TTSProvider.GEMINI.value:
             # A pronunciation revision exists to apply overrides, which
             # Gemini cannot honour; block before creating any child job.
             raise TTSUnsupportedError(GEMINI_OVERRIDES_BLOCKED_MESSAGE)
-        if parent.tts_provider == TTSProvider.AZURE.value and plan.estimated_azure_calls > 0:
+        if effective_provider == TTSProvider.AZURE.value and plan.estimated_azure_calls > 0:
             if not azure_cost_verified or azure_key_provider is None:
                 raise ValueError("Azure revision requires verified NT$0 authorization and credentials")
         child = self.jobs.create_pronunciation_revision_job(parent_job_id, confirmed_overrides, plan)

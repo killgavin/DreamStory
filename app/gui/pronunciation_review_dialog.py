@@ -558,11 +558,12 @@ class PronunciationReviewDialog:
             )
             return
         overrides = self.overrides
+        self._revision_azure_verified = False
         def plan_and_run(cancel: threading.Event) -> object:
             """Wait for the UI decision before starting a revision child job."""
             plan = self.runner.plan_pronunciation_revision(self.job_id, overrides)
             decision = threading.Event()
-            response: list[bool] = [False]
+            response: list[bool] = [False, False]
             self._revision_waiter = decision, response
             self.events.put(("plan", (self.operation_id, plan)))
             decision.wait()
@@ -571,7 +572,7 @@ class PronunciationReviewDialog:
             return self.runner.create_pronunciation_revision(
                 self.job_id, overrides, plan,
                 confirm_full_regeneration=plan.requires_full_regeneration,
-                azure_cost_verified=getattr(self, "_revision_azure_verified", False),
+                azure_cost_verified=response[1],
                 azure_key_provider=self.azure_key_provider,
                 cancel_event=cancel,
             )
@@ -587,6 +588,9 @@ class PronunciationReviewDialog:
         if revision_waiter is not None:
             decision, response = revision_waiter
             response[0] = False
+            if len(response) > 1:
+                response[1] = False
+            self._revision_azure_verified = False
             decision.set()
             self._revision_waiter = None
         try:
@@ -626,22 +630,27 @@ class PronunciationReviewDialog:
                         continue
                     auth_ok = True
                     if plan.estimated_azure_calls:
-                        # estimated_cost_ntd=None means the program cannot price
-                        # Azure usage; like the preview/main flows, the user
-                        # verifies NT$0 in the confirmation below.  Only a
-                        # known non-zero estimate blocks outright.
+                        # estimated_cost_ntd=None means unknown, never NT$0:
+                        # the user must explicitly confirm F0 free-tier
+                        # headroom below.  Only a known non-zero estimate
+                        # blocks outright.
                         if plan.estimated_cost_ntd not in (None, 0):
                             self.status_var.set("修正版預估費用不是 NT$0；已停止，沒有建立 child 工作或呼叫 Azure。")
                             auth_ok = False
                         else:
-                            cost_text = (
-                                "未知（程式無法核實，須由你確認新增費用為 NT$0）"
-                                if plan.estimated_cost_ntd is None
-                                else f"NT${plan.estimated_cost_ntd:.2f}"
-                            )
+                            if plan.estimated_cost_ntd is None:
+                                cost_text = "無法估算（未知，不等於 NT$0）"
+                                lead = (
+                                    "費用無法估算。請確認目前使用 Azure F0 免費層"
+                                    "且仍有剩餘免費額度；無法確認請選否，"
+                                    "不會送出 Azure 請求。\n"
+                                )
+                            else:
+                                cost_text = f"NT${plan.estimated_cost_ntd:.2f}"
+                                lead = "開始前請確認 Azure credentials 可用，且新增費用為 NT$0；超出額度請選否。\n"
                             auth_ok = messagebox.askyesno(
                                 "Azure 修正版費用確認",
-                                "開始前請確認 Azure credentials 可用，且新增費用為 NT$0；未知或超出額度請選否。\n"
+                                lead +
                                 f"需合成片段：{plan.regenerate_segment_indices}\nAzure 呼叫數：{plan.estimated_azure_calls}\n"
                                 f"預估費用：{cost_text}\n"
                                 f"全篇重合成：{'是' if plan.requires_full_regeneration else '否'}\n\n繼續嗎？",
@@ -656,12 +665,16 @@ class PronunciationReviewDialog:
                             f"重用片段：{plan.reused_segment_indices}\n重合成片段：{plan.regenerate_segment_indices}\n建立獨立 child 工作並保留原音檔？",
                             parent=self.window,
                         )
-                    self._revision_azure_verified = auth_ok and bool(plan.estimated_azure_calls)
+                    verified = auth_ok and bool(plan.estimated_azure_calls)
+                    self._revision_azure_verified = verified
                     revision_waiter = getattr(self, "_revision_waiter", None)
                     if revision_waiter is None:
+                        self._revision_azure_verified = False
                         continue
                     event, response = revision_waiter
                     response[0] = auth_ok
+                    if len(response) > 1:
+                        response[1] = verified
                     event.set()
                     self._revision_waiter = None
                     self.status_var.set("修正版預檢完成；正在依確認的片段計畫執行。" if auth_ok else "已取消修正版，沒有建立 child 工作。")

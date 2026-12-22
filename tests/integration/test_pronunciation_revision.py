@@ -189,6 +189,8 @@ def test_revision_preparation_failure_marks_child_failed(tmp_path, monkeypatch):
         store.create_pronunciation_revision_job(parent_id, (override,), plan)
 
     (child,) = store.list_revisions(parent_id)
-    assert child.state is JobState.FAILED
-    assert child.error_code == "REVISION_PREPARATION_FAILED"
-    assert "revision preparation failed" in (child.error_detail or "")
+    # Re-read through a fresh store: persisted state/detail, not memory.
+    reloaded = JobStore(tmp_path / "jobs", segment_chars=4, reserve_bytes=0).load(child.job_id)
+    assert reloaded.state is JobState.FAILED
+    assert reloaded.error_code == "REVISION_PREPARATION_FAILED"
+    assert "revision preparation failed" in (reloaded.error_detail or "")
