@@ -1,5 +1,7 @@
 # 已確認決策（RC5）
 
+> **現況對齊（2026-12-22，HEAD `b100881`）**：下表 D-01～D-10 為早期決策歷史，多項已被後續決策取代，**以本段與較新 specs 為準**。現行決策：TTS 三 provider，Gemini 為主力（使用者確認付費例外）、Azure 為手動選用的 F0 免費／發音校正後備、mock 離線測試（取代 D-05「正式 TTS 採 Azure」、D-06 與「Azure 預設仍為 Mock」）；GUI 單頁、預設語速 0.8、背景音樂預設開（取代 D-08）；聲線 Azure 三聲線可選、Gemini 預設 Achernar（D-10 已定案方向）；設定時長為參考值；生成流程 `plan-review-v9`（取代 N-10 的 v5）；四階段比例 20/45/25/10 為創作指引。未決事項段多已解決（Azure F0 已建立、真實合成已實測），以 MEMORY／較新 specs 紀錄為準。
+
 | ID | 決策 | 狀態 |
 |---|---|---|
 | D-01 | Windows x64 / Python 3.12 / Tkinter / 私人使用 / MP3 | CONFIRMED |

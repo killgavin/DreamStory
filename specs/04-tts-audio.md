@@ -1,5 +1,7 @@
 # TTS 與音訊規格（RC5）
 
+> **現況對齊（2026-12-22，HEAD `b100881`）**：以下舊內容為 Azure 單一 provider 時期歷史，**以程式與 specs/37、40、42 為準**。現況：provider 三選一 `azure`（預設，F0 免費／發音校正後備，SSML 含 mstts:silence、phoneme、句級韻律，約 500 字切段）、`gemini`（主力，整篇一次生成、≤6,000 字大段、使用者確認付費、429/逾時不自動重試、有發音校正時阻擋改 Azure）、`mock`（離線）。睡前模式 -24 LUFS／TP ≤-3 dBTP、四階段韻律與頭尾音樂（specs/37）；標準模式 -19 LUFS。背景音樂本機合成混音（specs/33）。快取鍵實際組成以 `app/core/cache.py` 與 job_runner 為準（含 provider/model/voice/style/韻律版本等）。
+
 正式 TTS Provider 為 Azure Speech，也是 `settings.tts.provider` 的預設值；Azure Speech 只能由使用者明確觸發，真實服務、帳務與聲線驗收仍依 13-azure-deferred.md 留在階段 E。
 
 設定畫面的 Provider 欄位同時提供 `mock`，作為**離線測試用 fixture**（`MockTTSAdapter` + `TTSService` 注入）：輸出可解碼的提示音 WAV，不含故事朗讀，不需要 Azure Key／Region，也不會呼叫任何遠端服務。它用於驗證完整工作流程（分段、快取、合併、MP3 輸出），不構成語音品質或聲線驗收，也不得取代 Azure 的真實合成驗證。設定為 `mock` 時畫面會顯示對應說明。
