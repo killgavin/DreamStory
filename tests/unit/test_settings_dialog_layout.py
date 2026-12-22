@@ -9,7 +9,7 @@ import pytest
 from app.config.azure_regions import AZURE_REGION_CHOICES
 from app.config.paths import DreamStoryPaths
 from app.config.settings import AppSettings
-from app.gui.settings_dialog import SettingsDialog
+from app.gui.settings_dialog import SettingsDialog, gemini_key_verify_status
 
 
 def make_paths(tmp_path: Path) -> DreamStoryPaths:
@@ -156,3 +156,59 @@ def test_key_rows_use_independent_show_checkbuttons(tmp_path, monkeypatch):
     finally:
         dialog._close()
         root.destroy()
+
+
+def test_provider_switch_hides_irrelevant_fields(tmp_path, monkeypatch):
+    root, dialog = build_dialog(tmp_path, monkeypatch)
+    try:
+        root.update_idletasks()
+        # Default azure: Azure fields visible, Gemini fields hidden.
+        assert dialog.region_combo.winfo_ismapped()
+        assert dialog.azure_key_entry.winfo_ismapped()
+        assert not dialog.gemini_voice_combo.winfo_ismapped()
+        assert not dialog.gemini_key_entry.winfo_ismapped()
+        assert not dialog.gemini_key_verify_button.winfo_ismapped()
+
+        dialog.azure_provider.set("gemini")
+        dialog._on_provider_changed()
+        root.update_idletasks()
+        assert dialog.gemini_voice_combo.winfo_ismapped()
+        assert dialog.gemini_key_entry.winfo_ismapped()
+        assert dialog.gemini_key_verify_button.winfo_ismapped()
+        assert not dialog.region_combo.winfo_ismapped()
+        assert not dialog.azure_key_entry.winfo_ismapped()
+        # Gemini voice is a dropdown of the prebuilt voices, like Azure.
+        values = tuple(dialog.gemini_voice_combo.cget("values"))
+        assert "Achernar" in values and "Despina" in values and len(values) >= 29
+        assert dialog.llm_key_entry.winfo_ismapped()
+
+        dialog.azure_provider.set("mock")
+        dialog._on_provider_changed()
+        root.update_idletasks()
+        assert not dialog.region_combo.winfo_ismapped()
+        assert not dialog.gemini_voice_combo.winfo_ismapped()
+        assert not dialog.azure_key_entry.winfo_ismapped()
+        assert not dialog.gemini_key_entry.winfo_ismapped()
+        assert dialog.llm_key_entry.winfo_ismapped()
+
+        dialog.azure_provider.set("azure")
+        dialog._on_provider_changed()
+        root.update_idletasks()
+        assert dialog.region_combo.winfo_ismapped()
+        assert dialog.azure_key_entry.winfo_ismapped()
+        # Switching only hides/shows fields; it never writes values back
+        # into the settings object (saving is the explicit save path).
+        assert dialog.settings == AppSettings()
+        assert dialog.gemini_voice.get() == "Achernar"
+    finally:
+        dialog._close()
+        root.destroy()
+
+
+def test_gemini_key_verify_wording_boundary():
+    listed = gemini_key_verify_status("listed")
+    assert "可認證" in listed and "不保證額度／帳務或實際合成成功" in listed
+    unlisted = gemini_key_verify_status("unlisted")
+    assert "可認證" in unlisted and "尚未驗證實際合成" in unlisted
+    error = gemini_key_verify_status("error", "Gemini TTS auth error (HTTP 403)")
+    assert "無法據此判定" in error and "HTTP 403" in error

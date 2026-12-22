@@ -143,7 +143,7 @@ class PronunciationReviewDialog:
         azure_prepare: Callable[[], bool] | None = None,
         azure_key_provider: Callable[[], str | None] | None = None,
         azure_finish: Callable[[], None] | None = None,
-        gemini_prepare: Callable[[], bool] | None = None,
+        gemini_prepare: Callable[..., bool] | None = None,
         gemini_key_provider: Callable[[], str | None] | None = None,
         gemini_finish: Callable[[], None] | None = None,
         on_complete: Callable[[], None] | None = None,
@@ -158,7 +158,7 @@ class PronunciationReviewDialog:
         self.azure_key_provider = azure_key_provider
         self.azure_finish = azure_finish or (lambda: None)
         self._azure_active = False
-        self.gemini_prepare = gemini_prepare or (lambda: False)
+        self.gemini_prepare = gemini_prepare or (lambda *a, **k: False)
         self.gemini_key_provider = gemini_key_provider
         self.gemini_finish = gemini_finish or (lambda: None)
         self._gemini_active = False
@@ -508,7 +508,13 @@ class PronunciationReviewDialog:
                     "請改用 Azure，或停用發音校正後再試。"
                 )
                 return
-            if not getattr(self, "gemini_prepare", lambda: False)():
+            actual_voice, fallback_from = self.runner.resolve_gemini_voice(
+                self.manifest.request.voice_id,
+                recorded_provider=self.manifest.tts_provider,
+            )
+            if not getattr(self, "gemini_prepare", lambda *a, **k: False)(
+                1, voice_id=actual_voice, fallback_from=fallback_from
+            ):
                 return
             self._gemini_active = True
             gemini_verified = True

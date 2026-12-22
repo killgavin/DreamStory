@@ -37,7 +37,7 @@ from app.security.llm_credentials import (
 )
 from app.tts.errors import TTSError, network_error_category
 from app.security.gemini_credentials import GEMINI_ENVIRONMENT_VARIABLE
-from app.tts.providers import GEMINI_VOICES, AzureTTSAdapter, AzureVoice
+from app.tts.providers import GEMINI_VOICES, AzureTTSAdapter, AzureVoice, verify_gemini_api_key
 
 
 TTS_PROVIDER_CHOICES = ("azure", "gemini", "mock")
@@ -60,6 +60,30 @@ def provider_notice(provider: str) -> str:
         return GEMINI_PROVIDER_NOTICE
     return AZURE_PROVIDER_NOTICE
 
+def gemini_key_verify_status(result: str, value: object = None) -> str:
+    """Wording boundary for the read-only Gemini key check.
+
+    Listing models only proves the key authenticated (and whether the
+    TTS model is listed); it does not prove quota, billing, synthesis
+    permission, or voice availability, and a failure does not by itself
+    identify the cause.
+    """
+    if result == "listed":
+        return (
+            "Gemini Key 可認證，模型清單含 Gemini 3.8 Flash TTS；"
+            "此唯讀檢查不保證額度／帳務或實際合成成功。記得按憑證列「儲存」保存 Key。"
+        )
+    if result == "unlisted":
+        return (
+            "Gemini Key 可認證，但模型清單未含 Gemini 3.8 Flash TTS；"
+            "可能是專案權限或模型可用性問題，尚未驗證實際合成。"
+        )
+    detail = f"詳細：{value}。" if isinstance(value, str) and value else ""
+    return (
+        "Gemini Key 驗證未通過；無法據此判定是 Key 錯誤、API 未啟用、"
+        f"權限或網路問題。{detail}"
+    )
+
 
 def is_loopback_url(base_url: str) -> bool:
     try:
@@ -78,10 +102,13 @@ class SettingsDialog:
         on_saved,
         *,
         azure_transport=None,
+        gemini_transport=None,
     ) -> None:
         self.paths = paths
         self.settings = settings
         self.azure_transport = azure_transport
+        self.gemini_transport = gemini_transport
+        self._provider_widgets: list[tuple[object, frozenset, dict]] = []
         self.on_saved = on_saved
         self.window = Toplevel(parent)
         self.window.title("DreamStory 設定")
@@ -196,9 +223,12 @@ class SettingsDialog:
         ttk.Label(tts, textvariable=self.provider_notice, foreground="#b45309", wraplength=420).grid(
             row=0, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3
         )
-        ttk.Label(tts, text="Azure Speech Region").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        azure_region_label = ttk.Label(tts, text="Azure Speech Region")
+        azure_region_label.grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
         region_select = ttk.Frame(tts)
         region_select.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
+        self._register_provider_widget(azure_region_label, {"azure"})
+        self._register_provider_widget(region_select, {"azure"})
         region_select.columnconfigure(0, weight=1)
         self.region_combo = ttk.Combobox(
             region_select,
@@ -213,7 +243,8 @@ class SettingsDialog:
             "<<ComboboxSelected>>",
             lambda _event: self.azure_region.set(region_slug(self.region_combo.get())),
         )
-        ttk.Label(tts, text="Gemini 聲線").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        gemini_voice_label = ttk.Label(tts, text="Gemini 聲線")
+        gemini_voice_label.grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
         self.gemini_voice_combo = ttk.Combobox(
             tts,
             textvariable=self.gemini_voice,
@@ -221,10 +252,18 @@ class SettingsDialog:
             width=18,
         )
         self.gemini_voice_combo.grid(row=2, column=1, sticky="w", pady=3)
-        ttk.Label(
+        gemini_voice_note = ttk.Label(
             tts, text="預建聲線下拉；也可輸入延伸聲線 ID。與 Azure 聲線分開保存。",
             foreground="#b45309", wraplength=420,
-        ).grid(row=2, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3)
+        )
+        gemini_voice_note.grid(row=2, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3)
+        self.gemini_key_verify_button = ttk.Button(
+            tts, text="驗證 Gemini Key（唯讀查模型，不合成）", command=self._verify_gemini_key
+        )
+        self.gemini_key_verify_button.grid(row=3, column=1, sticky="w", pady=3)
+        for _widget in (gemini_voice_label, self.gemini_voice_combo, gemini_voice_note,
+                        self.gemini_key_verify_button):
+            self._register_provider_widget(_widget, {"gemini"})
 
         credentials = ttk.LabelFrame(scroll_frame, text="憑證管理（Windows 使用者環境變數）", padding=8)
         credentials.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
@@ -249,41 +288,50 @@ class SettingsDialog:
         ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("llm")).grid(
             row=1, column=5, padx=(6, 0)
         )
-        ttk.Label(credentials, text="Azure").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(credentials, textvariable=self.azure_key_env_name, width=20).grid(row=2, column=1, sticky="ew", pady=3)
+        azure_cred_label = ttk.Label(credentials, text="Azure")
+        azure_cred_label.grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        azure_cred_env = ttk.Entry(credentials, textvariable=self.azure_key_env_name, width=20)
+        azure_cred_env.grid(row=2, column=1, sticky="ew", pady=3)
         self.azure_key_entry = ttk.Entry(credentials, textvariable=self.azure_key, show="*")
         self.azure_key_entry.grid(row=2, column=2, sticky="ew", padx=(6, 0), pady=3)
-        ttk.Checkbutton(
+        azure_cred_show = ttk.Checkbutton(
             credentials,
             text="",
             variable=self.azure_key_visible,
             command=lambda: self._apply_key_visibility("azure"),
-        ).grid(row=2, column=3, padx=(6, 0))
-        ttk.Button(credentials, text="儲存", command=lambda: self._save_environment_key("azure")).grid(
-            row=2, column=4, padx=(6, 0)
         )
-        ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("azure")).grid(
-            row=2, column=5, padx=(6, 0)
-        )
-        ttk.Label(credentials, text="Gemini").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(credentials, textvariable=self.gemini_key_env_name, width=20).grid(row=3, column=1, sticky="ew", pady=3)
+        azure_cred_show.grid(row=2, column=3, padx=(6, 0))
+        azure_cred_save = ttk.Button(credentials, text="儲存", command=lambda: self._save_environment_key("azure"))
+        azure_cred_save.grid(row=2, column=4, padx=(6, 0))
+        azure_cred_clear = ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("azure"))
+        azure_cred_clear.grid(row=2, column=5, padx=(6, 0))
+        for _widget in (azure_cred_label, azure_cred_env, self.azure_key_entry,
+                        azure_cred_show, azure_cred_save, azure_cred_clear):
+            self._register_provider_widget(_widget, {"azure"})
+        gemini_cred_label = ttk.Label(credentials, text="Gemini")
+        gemini_cred_label.grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        gemini_cred_env = ttk.Entry(credentials, textvariable=self.gemini_key_env_name, width=20)
+        gemini_cred_env.grid(row=3, column=1, sticky="ew", pady=3)
         self.gemini_key_entry = ttk.Entry(credentials, textvariable=self.gemini_key, show="*")
         self.gemini_key_entry.grid(row=3, column=2, sticky="ew", padx=(6, 0), pady=3)
-        ttk.Checkbutton(
+        gemini_cred_show = ttk.Checkbutton(
             credentials,
             text="",
             variable=self.gemini_key_visible,
             command=lambda: self._apply_key_visibility("gemini"),
-        ).grid(row=3, column=3, padx=(6, 0))
-        ttk.Button(credentials, text="儲存", command=lambda: self._save_environment_key("gemini")).grid(
-            row=3, column=4, padx=(6, 0)
         )
-        ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("gemini")).grid(
-            row=3, column=5, padx=(6, 0)
-        )
+        gemini_cred_show.grid(row=3, column=3, padx=(6, 0))
+        gemini_cred_save = ttk.Button(credentials, text="儲存", command=lambda: self._save_environment_key("gemini"))
+        gemini_cred_save.grid(row=3, column=4, padx=(6, 0))
+        gemini_cred_clear = ttk.Button(credentials, text="清除", command=lambda: self._clear_environment_key("gemini"))
+        gemini_cred_clear.grid(row=3, column=5, padx=(6, 0))
+        for _widget in (gemini_cred_label, gemini_cred_env, self.gemini_key_entry,
+                        gemini_cred_show, gemini_cred_save, gemini_cred_clear):
+            self._register_provider_widget(_widget, {"gemini"})
 
-        voices = ttk.LabelFrame(scroll_frame, text="聲線管理", padding=8)
+        voices = ttk.LabelFrame(scroll_frame, text="聲線管理（Azure）", padding=8)
         voices.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self._register_provider_widget(voices, {"azure"})
         voices.columnconfigure(1, weight=1)
         ttk.Button(voices, text="取得 Azure 聲線清單（含連線測試）", command=self._get_azure_voices).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 5)
@@ -337,14 +385,18 @@ class SettingsDialog:
             row=0, column=1, sticky="w", padx=(8, 0)
         )
         self._refresh_background_music_volume_state()
-        ttk.Checkbutton(
+        prosody_check = ttk.Checkbutton(
             story, text="句級朗讀韻律（定稿後多一次 LLM 標註，句內語速起伏）",
             variable=self.sentence_prosody,
-        ).grid(row=4, column=1, sticky="w", pady=3)
-        ttk.Checkbutton(
+        )
+        prosody_check.grid(row=4, column=1, sticky="w", pady=3)
+        self._register_provider_widget(prosody_check, {"azure", "mock"})
+        contour_check = ttk.Checkbutton(
             story, text="音高輪廓 contour（實驗，預設關閉）",
             variable=self.prosody_contour,
-        ).grid(row=5, column=1, sticky="w", pady=3)
+        )
+        contour_check.grid(row=5, column=1, sticky="w", pady=3)
+        self._register_provider_widget(contour_check, {"azure"})
 
         add_scroll_binding(scroll_frame)
 
@@ -356,6 +408,7 @@ class SettingsDialog:
         buttons.grid(row=1, column=0, sticky="e")
         ttk.Button(buttons, text="儲存設定", command=self._save).grid(row=0, column=0, padx=(0, 8))
         ttk.Button(buttons, text="關閉", command=self._close).grid(row=0, column=1)
+        self._refresh_provider_visibility()
         self.window.protocol("WM_DELETE_WINDOW", self._close)
         self.window.after(100, self._poll_test_events)
 
@@ -568,6 +621,10 @@ class SettingsDialog:
                     for voice in self._available_voices:
                         self.available_voice_list.insert("end", f"{voice.short_name} — {voice.local_name}")
                     self.status.set(f"Azure Speech 連線成功；已取得 {len(self._available_voices)} 個 zh-TW 聲線，選取後加入候選。")
+                elif kind == "gemini-key-ok":
+                    self.status.set(gemini_key_verify_status("listed" if value else "unlisted"))
+                elif kind == "gemini-key-error":
+                    self.status.set(gemini_key_verify_status("error", value))
                 elif kind == "azure-voices-error":
                     detail = f"詳細：{value}。" if isinstance(value, str) and value else ""
                     self.status.set(f"Azure Speech 連線測試或聲線清單取得失敗；既有候選清單保留。{detail}")
@@ -584,9 +641,61 @@ class SettingsDialog:
         if selected:
             self.output_dir.set(selected)
 
+    def _register_provider_widget(self, widget, providers) -> None:
+        """Remember a widget's grid slot so provider switching can hide it.
+
+        Layout is intentionally untouched: irrelevant fields are only
+        grid_remove()d and restored to their original slot.
+        """
+        self._provider_widgets.append((widget, frozenset(providers), dict(widget.grid_info())))
+
+    def _refresh_provider_visibility(self) -> None:
+        provider = self.azure_provider.get()
+        for widget, providers, info in getattr(self, "_provider_widgets", []):
+            if provider in providers:
+                widget.grid(**info)
+            else:
+                widget.grid_remove()
+
     def _on_provider_changed(self, *_args: object) -> None:
-        """Explain the selected provider, especially that mock is a test fixture."""
+        """Explain the selected provider and hide irrelevant fields."""
         self.provider_notice.set(provider_notice(self.azure_provider.get()))
+        self._refresh_provider_visibility()
+
+    def _verify_gemini_key(self) -> None:
+        """Read-only key check: list models, never synthesize (no paid call)."""
+        if self.testing:
+            return
+        key = self.gemini_key.get().strip() or os.environ.get(
+            self.gemini_key_env_name.get().strip(), ""
+        ).strip()
+        if not key:
+            self.status.set("尚未輸入 Gemini Key；請先在憑證管理填入（可先驗證再儲存）。")
+            return
+        confirmed = messagebox.askyesno(
+            "確認 Gemini Key 驗證",
+            "此請求只向 generativelanguage.googleapis.com 唯讀查詢模型清單，"
+            "不會合成語音、不會產生付費 TTS 呼叫；結果只證明 Key 可認證與"
+            "模型是否列出，不保證額度／帳務或實際合成成功。是否繼續？",
+            parent=self.window,
+            default="no",
+        )
+        if not confirmed:
+            self.status.set("已取消 Gemini Key 驗證；未送出請求。")
+            return
+        self.testing = True
+        self.status.set("正在背景唯讀查詢 Gemini 模型清單…")
+
+        def check() -> None:
+            try:
+                listed = verify_gemini_api_key(key, transport=self.gemini_transport)
+                self.test_events.put(("gemini-key-ok", listed))
+            except TTSError as exc:
+                self.test_events.put(("gemini-key-error", exc.detail))
+            except Exception:
+                self.test_events.put(("gemini-key-error", None))
+
+        threading.Thread(target=check, name="dreamstory-gemini-key-verify", daemon=True).start()
 
     def _refresh_background_music_volume_label(self) -> None:
         volume_db = round(float(self.background_music_volume.get()))

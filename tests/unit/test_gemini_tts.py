@@ -42,6 +42,7 @@ from app.tts.providers import (
     GeminiTTSAdapter,
     build_gemini_payload,
     tts_cache_key,
+    verify_gemini_api_key,
 )
 from app.tts.service import TTSService
 
@@ -414,7 +415,16 @@ def test_fee_confirmation_dialog_is_fail_closed(monkeypatch):
     assert "付費 API" in seen["message"]
     assert "Cloud 抵免額" in seen["message"]
     assert "實際待呼叫 2 次" in seen["message"]
+    assert "本次 Gemini 聲線：「Achernar」" in seen["message"]
     assert seen["default"] == "no"
+
+    # A history fallback is authorized explicitly: the confirmation
+    # names both the unusable history voice and the fallback voice.
+    assert window._prepare_gemini_operation(
+        1, voice_id="Despina", fallback_from="zh-TW-YunJheNeural"
+    ) is False
+    assert "歷史聲線「zh-TW-YunJheNeural」無法沿用於 Gemini" in seen["message"]
+    assert "本次改用「Despina」" in seen["message"]
 
     # No key: fail closed before any confirmation dialog.
     window.gemini_credentials.resolve = lambda: None
@@ -586,3 +596,171 @@ def test_multi_group_success_posts_once_without_stage_gains(tmp_path):
     assert len(segments) == 2
     gains = kwargs.get("segment_gains_db") or []
     assert all(g == 0.0 for g in gains)
+
+
+def test_verify_gemini_api_key_read_only_model_list():
+    requests = []
+
+    def transport(method, url, headers, body, timeout):
+        requests.append((method, url, headers.copy(), body))
+        return 200, json.dumps(
+            {"models": [{"name": f"models/{GEMINI_MODEL}"}, {"name": "models/other"}]}
+        ).encode()
+
+    assert verify_gemini_api_key(FAKE_KEY, transport=transport) is True
+    method, url, headers, body = requests[0]
+    assert method == "GET"
+    assert url == "https://generativelanguage.googleapis.com/v1beta/models"
+    assert headers["x-goog-api-key"] == FAKE_KEY
+    assert body is None  # no synthesis payload, no paid generation
+
+
+def test_verify_gemini_api_key_auth_failure_and_unlisted_model():
+    def auth_transport(method, url, headers, body, timeout):
+        return 403, b'{"error": "secret detail"}'
+
+    with pytest.raises(TTSAuthError) as excinfo:
+        verify_gemini_api_key(FAKE_KEY, transport=auth_transport)
+    assert "403" in str(excinfo.value)
+    assert FAKE_KEY not in str(excinfo.value)
+    assert "secret detail" not in str(excinfo.value)
+
+    def unlisted(method, url, headers, body, timeout):
+        return 200, json.dumps({"models": [{"name": "models/other"}]}).encode()
+
+    assert verify_gemini_api_key(FAKE_KEY, transport=unlisted) is False
+    with pytest.raises(TTSAuthError):
+        verify_gemini_api_key("  ", transport=unlisted)
+
+
+def test_runner_gemini_voice_selection_and_azure_fallback():
+    runner = object.__new__(JobRunner)
+    base = AppSettings()
+    runner.settings = replace(
+        base, tts=replace(base.tts, provider="gemini", gemini_voice_id="Despina")
+    )
+    # Prebuilt main-window choice wins over the configured default.
+    assert runner._gemini_voice_id("Achernar") == "Achernar"
+    assert runner._gemini_voice_id(" Achernar ") == "Achernar"
+    # Azure IDs from old jobs (any locale) and unknown IDs never leak.
+    assert runner._gemini_voice_id("zh-TW-YunJheNeural") == "Despina"
+    assert runner._gemini_voice_id("en-US-AvaNeural") == "Despina"
+    assert runner._gemini_voice_id("SomeUnknownVoice") == "Despina"
+    # Blank values fall back; resolving never writes back to settings.
+    assert runner._gemini_voice_id(None) == "Despina"
+    assert runner._gemini_voice_id("") == "Despina"
+    assert runner._gemini_voice_id("   ") == "Despina"
+    assert runner.settings.tts.gemini_voice_id == "Despina"
+
+    # A custom extension ID is honored exactly when it is the configured
+    # gemini_voice_id, even if it looks Azure-shaped.
+    runner.settings = replace(
+        base,
+        tts=replace(base.tts, provider="gemini", gemini_voice_id="zh-CustomNeural"),
+    )
+    assert runner._gemini_voice_id("zh-CustomNeural") == "zh-CustomNeural"
+    assert runner._gemini_voice_id("zh-TW-YunJheNeural") == "zh-CustomNeural"
+    assert runner._gemini_voice_id(None) == "zh-CustomNeural"
+
+    # History compatibility: a Gemini manifest recording a custom
+    # extension voice reuses it after the configured default changes;
+    # an old Azure voice (even on a Gemini manifest from before the
+    # dropdown recorded the actual voice) or an Azure/unrecorded
+    # manifest falls back, and resolve() names the fallback source.
+    runner.settings = replace(
+        base, tts=replace(base.tts, provider="gemini", gemini_voice_id="Despina")
+    )
+    assert runner.resolve_gemini_voice(
+        "my-gemini-voice-v2", recorded_provider="gemini"
+    ) == ("my-gemini-voice-v2", None)
+    assert runner.resolve_gemini_voice(
+        "zh-TW-YunJheNeural", recorded_provider="gemini"
+    ) == ("Despina", "zh-TW-YunJheNeural")
+    assert runner.resolve_gemini_voice(
+        "my-gemini-voice-v2", recorded_provider="azure"
+    ) == ("Despina", "my-gemini-voice-v2")
+    assert runner.resolve_gemini_voice(
+        "my-gemini-voice-v2", recorded_provider=None
+    ) == ("Despina", "my-gemini-voice-v2")
+    assert runner.resolve_gemini_voice(
+        "Achernar", recorded_provider="azure"
+    ) == ("Achernar", None)
+
+
+def test_fee_preview_and_synthesis_share_selected_voice_cache_key(tmp_path):
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    # Configured default differs from the main-window selection.
+    runner.settings = replace(
+        runner.settings,
+        tts=replace(runner.settings.tts, gemini_voice_id="Despina"),
+    )
+    draft = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑",
+                   voice_id="Achernar"))
+    text = runner.get_draft_text(draft.job_id)
+    assert runner.gemini_paid_call_count(text, voice_id="Achernar") == 1
+    runner.synthesize_draft(
+        draft.job_id, text, voice_id="Achernar",
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    payload = calls[0][1]
+    assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == "Achernar"
+    # Fee preview hits the same cache key synthesis just wrote...
+    assert runner.gemini_paid_call_count(text, voice_id="Achernar") == 0
+    # ...while another voice (or an Azure/blank fallback to Despina) misses.
+    assert runner.gemini_paid_call_count(text, voice_id="Despina") == 1
+    assert runner.gemini_paid_call_count(text, voice_id="zh-TW-YunJheNeural") == 1
+    assert runner.gemini_paid_call_count(text, voice_id="") == 1
+    # Pronunciation preview resolves the same selected voice.
+    path = runner.preview_pronunciation(
+        draft.job_id, 0, 5, gemini_key_provider=lambda: FAKE_KEY,
+        gemini_cost_verified=True)
+    assert path.is_file()
+    preview_payload = calls[-1][1]
+    assert preview_payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == "Achernar"
+
+
+def test_recorded_custom_gemini_voice_reused_in_fee_synthesis_and_revision(tmp_path):
+    from app.core.manifest import write_manifest
+
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    runner.settings = replace(
+        runner.settings,
+        tts=replace(runner.settings.tts, gemini_voice_id="Despina"),
+    )
+    custom = "my-gemini-voice-v2"
+    draft = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑",
+                   voice_id=custom))
+    # Simulate a history manifest that recorded the actual Gemini voice.
+    manifest = runner.jobs.load(draft.job_id)
+    write_manifest(
+        replace(manifest, tts_provider="gemini"),
+        runner.jobs.manifest_path(draft.job_id),
+    )
+    text = runner.get_draft_text(draft.job_id)
+    assert runner.gemini_paid_call_count(
+        text, voice_id=custom, recorded_provider="gemini"
+    ) == 1
+    outcome = runner.synthesize_draft(
+        draft.job_id, text, voice_id=custom,
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert outcome.state is JobState.COMPLETED
+    payload = calls[-1][1]
+    assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == custom
+    assert runner.gemini_paid_call_count(
+        text, voice_id=custom, recorded_provider="gemini"
+    ) == 0
+    # Re-synthesizing the completed work creates a revision child with
+    # no recorded provider of its own; the parent's proof still applies
+    # when the same recorded voice is selected. Edit the text so the
+    # revision is a genuine cache miss and must dispatch again.
+    revised_text = text + "\n\n小熊輕輕說晚安。"
+    revision = runner.synthesize_draft(
+        draft.job_id, revised_text, voice_id=custom,
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert revision.state is JobState.COMPLETED
+    assert revision.job_id != draft.job_id
+    payload = calls[-1][1]
+    assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == custom

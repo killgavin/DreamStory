@@ -959,3 +959,81 @@ def test_main_window_is_single_page_without_notebook_tabs(tmp_path: Path) -> Non
         assert window.history_tree.winfo_height() > history_height
     finally:
         window._close()
+
+
+def test_main_voice_dropdown_follows_provider(tmp_path: Path) -> None:
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk desktop session is unavailable: {exc}")
+    paths = DreamStoryPaths(
+        local_root=tmp_path / "state",
+        jobs_dir=tmp_path / "state" / "data" / "jobs",
+        story_cache_dir=tmp_path / "state" / "data" / "cache" / "story",
+        tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
+        default_output_dir=tmp_path / "audio",
+    )
+    base = AppSettings()
+    gemini_settings = replace(
+        base, tts=replace(base.tts, provider="gemini", gemini_voice_id="Despina")
+    )
+    window = MainWindow(root, paths=paths, settings=gemini_settings)
+    try:
+        root.update_idletasks()
+        assert window.voice_label_var.get() == "Gemini 聲線"
+        assert window.voice_var.get() == "Despina"
+        values = tuple(window.voice_combo.cget("values"))
+        assert "Achernar" in values and "zh-TW-YunJheNeural" not in values
+        assert str(window.rate_combo.cget("state")) == "disabled"
+        window.voice_var.set("Achernar")
+        # Switching to Azure restores Azure candidates; back to Gemini
+        # remembers the Achernar selection.
+        azure_settings = replace(base, tts=replace(base.tts, provider="azure"))
+        window._settings_saved(azure_settings)
+        assert window.voice_label_var.get() == "Azure 聲線"
+        assert window.voice_var.get() in tuple(window.voice_combo.cget("values"))
+        assert str(window.rate_combo.cget("state")) == "readonly"
+        window._settings_saved(gemini_settings)
+        assert window.voice_label_var.get() == "Gemini 聲線"
+        assert window.voice_var.get() == "Despina"  # settings value wins on save
+        # Selecting/switching voices never writes back into settings:
+        # only the settings dialog save path persists a voice.
+        assert gemini_settings.tts.gemini_voice_id == "Despina"
+        assert azure_settings.tts.voice_id == base.tts.voice_id
+        assert window.settings.tts.gemini_voice_id == "Despina"
+
+        # History compatibility: a Gemini manifest's recorded custom
+        # voice is shown and selected, not silently replaced.
+        from types import SimpleNamespace
+
+        def history(provider, voice):
+            return SimpleNamespace(
+                job_id="history-job",
+                tts_provider=provider,
+                request=SimpleNamespace(voice_id=voice),
+            )
+
+        window._apply_history_voice(history("gemini", "my-gemini-voice-v2"))
+        assert window.voice_var.get() == "my-gemini-voice-v2"
+        assert "my-gemini-voice-v2" in tuple(window.voice_combo.cget("values"))
+        assert window.voice_warning_var.get() == ""
+        # An old Azure history voice falls back to the current Gemini
+        # selection, with the fallback named in the warning.
+        window.voice_var.set("Despina")
+        window._apply_history_voice(history("azure", "zh-TW-YunJheNeural"))
+        assert window.voice_var.get() == "Despina"
+        assert "zh-TW-YunJheNeural" in window.voice_warning_var.get()
+        assert "改用「Despina」" in window.voice_warning_var.get()
+        assert "費用確認" in window.voice_warning_var.get()
+        # Same for a Gemini manifest still carrying an Azure voice.
+        window._apply_history_voice(history("gemini", "zh-TW-YunJheNeural"))
+        assert window.voice_var.get() == "Despina"
+        assert "無法沿用於 Gemini" in window.voice_warning_var.get()
+        # A recorded custom Azure voice is likewise shown under Azure.
+        window._settings_saved(azure_settings)
+        window._apply_history_voice(history("azure", "my-azure-voice"))
+        assert window.voice_var.get() == "my-azure-voice"
+        assert "my-azure-voice" in tuple(window.voice_combo.cget("values"))
+    finally:
+        window._close()

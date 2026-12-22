@@ -48,6 +48,7 @@ from app.story.planning import max_remote_llm_calls, remote_call_breakdown, sent
 from app.story.prosody import DRAGON_VOICE_WARNING, is_dragon_voice
 from app.story.storyboard import storyboard_is_current, storyboard_to_markdown
 from app.story.validation import StoryValidationError, validate_topic
+from app.tts.providers import GEMINI_VOICES, is_azure_voice_id
 
 
 _ERROR_MESSAGES = {
@@ -262,11 +263,28 @@ class MainWindow:
         self.rate_var = StringVar(value="0.80")
         self.rate_combo = ttk.Combobox(options, textvariable=self.rate_var, state="readonly", values=("0.80", "0.85", "0.90", "0.95", "1.00"), width=8)
         self.rate_combo.grid(row=0, column=3, sticky="w", padx=(4, 0))
-        ttk.Label(options, text="聲線候選").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.voice_label_var = StringVar(value="聲線")
+        ttk.Label(options, textvariable=self.voice_label_var).grid(row=1, column=0, sticky="w", pady=(6, 0))
         voice_options = tuple(self.settings.tts.voice_candidates)
         default_voice = self.settings.tts.voice_id if self.settings.tts.voice_id in voice_options else (
             voice_options[0] if voice_options else "zh-TW-HsiaoChenNeural"
         )
+        # Voice selection is per provider: Azure candidates and Gemini
+        # prebuilt voices are separate lists, each remembered separately.
+        self._saved_voice_by_provider = {
+            "azure": default_voice,
+            "gemini": self.settings.tts.gemini_voice_id,
+            "mock": default_voice,
+        }
+        self._voice_refreshing = False
+        # History voice context for the selected job: the manifest's
+        # recorded provider/voice, plus the original voice that cannot
+        # be reused under Gemini and must be shown as an explicit
+        # fallback (dropdown warning + fee confirmation), never silent.
+        self._history_voice_job_id: str | None = None
+        self._history_recorded_provider: str | None = None
+        self._history_recorded_voice: str | None = None
+        self._gemini_fallback_from: str | None = None
         self.voice_var = StringVar(value=default_voice)
         self.voice_combo = ttk.Combobox(
             options, textvariable=self.voice_var, state="readonly", values=voice_options or (default_voice,), width=26
@@ -277,7 +295,8 @@ class MainWindow:
             options, textvariable=self.voice_warning_var, wraplength=340,
             foreground="#b45309",
         ).grid(row=2, column=1, columnspan=3, sticky="w", padx=(4, 0))
-        self.voice_var.trace_add("write", lambda *_: self._refresh_voice_warning())
+        self.voice_var.trace_add("write", lambda *_: self._on_voice_changed())
+        self._refresh_voice_options()
         self._refresh_voice_warning()
         self.duration_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
         self.rate_combo.bind("<<ComboboxSelected>>", self._refresh_duration_estimate)
@@ -451,6 +470,7 @@ class MainWindow:
             self.input_text.configure(state="normal")
             if imported:
                 self._set_story_editor_text("")
+        self._clear_history_voice_context()
         self._refresh_tts_mode_text()
         self._refresh_duration_estimate()
         self._refresh_idiom_labels()
@@ -1282,8 +1302,23 @@ class MainWindow:
                 if manifest is None or manifest.state is JobState.COMPLETED
                 else (manifest.tts_provider or self.settings.tts.provider)
             )
+            # Prompt drafts synthesize with the dropdown voice; every
+            # other resume path reuses the manifest voice, so the fee
+            # confirmation must resolve that exact voice/provider pair.
+            uses_dropdown_voice = bool(
+                manifest
+                and manifest.request.source_type is SourceType.PROMPT
+                and manifest.story is not None
+            )
             if not self._prepare_tts_operation(
-                effective_provider, self.input_text.get("1.0", "end-1c")
+                effective_provider,
+                self.input_text.get("1.0", "end-1c"),
+                voice_id=None if uses_dropdown_voice else (
+                    manifest.request.voice_id if manifest else None
+                ),
+                recorded_provider=None if uses_dropdown_voice else (
+                    manifest.tts_provider if manifest else None
+                ),
             ):
                 return
         if manifest and manifest.request.source_type is SourceType.PROMPT and manifest.story is not None:
@@ -1702,7 +1737,7 @@ class MainWindow:
             self.topic_text.delete("1.0", "end")
             self.topic_text.insert("1.0", manifest.request.content)
             self.duration_var.set(str(manifest.request.duration_min))
-            self.voice_var.set(str(manifest.request.voice_id))
+            self._apply_history_voice(manifest)
             self.rate_var.set(f"{manifest.request.rate:.2f}")
             if manifest.story is not None:
                 already_loaded = self._current_draft_job_id == manifest.job_id
@@ -1943,10 +1978,7 @@ class MainWindow:
         self.duration_combo.configure(values=duration_options)
         if self.duration_var.get() not in duration_options:
             self.duration_var.set("15" if "15" in duration_options else duration_options[0])
-        voice_options = tuple(settings.tts.voice_candidates)
-        self.voice_combo.configure(values=voice_options)
-        if self.voice_var.get() not in voice_options and voice_options:
-            self.voice_var.set(voice_options[0])
+        self._refresh_voice_options(settings, from_settings=True)
         self._refresh_tts_mode_text()
 
     def _refresh_tts_mode_text(self) -> None:
@@ -1956,7 +1988,7 @@ class MainWindow:
             if getattr(getattr(self, "settings", None), "tts", None) is not None and self.settings.tts.provider == "gemini":
                 self.mock_warning.set(
                     "主題故事使用設定的 LLM；語音選用 Gemini 付費 TTS（整篇生成），"
-                    "產生語音前會跳費用確認。Azure 聲線／語速選擇不適用於 Gemini。"
+                    "產生語音前會跳費用確認。語速不適用於 Gemini（固定）。"
                 )
             else:
                 self.mock_warning.set("主題故事使用設定的 LLM；遠端服務每次生成前都會確認 NT$0 費用與額度政策。")
@@ -1997,7 +2029,7 @@ class MainWindow:
                 self.start_button.configure(text="開始 Gemini TTS 工作")
                 self.mock_warning.set(
                     "目前選用 Gemini 付費 TTS（整篇生成）；開始工作前會跳費用確認，"
-                    "不會自動改用 Azure／Mock。Azure 聲線／語速選擇不適用。"
+                    "不會自動改用 Azure／Mock。語速不適用於 Gemini（固定）。"
                 )
             else:
                 self.start_button.configure(text="開始 Mock 工作")
@@ -2008,9 +2040,152 @@ class MainWindow:
             self.save_draft_button.configure(state="disabled")
         self._refresh_idiom_labels()
 
+    def _on_voice_changed(self) -> None:
+        if not getattr(self, "_voice_refreshing", False):
+            provider = getattr(getattr(self, "settings", None), "tts", None)
+            provider = provider.provider if provider is not None else "azure"
+            saved = getattr(self, "_saved_voice_by_provider", None)
+            if saved is not None and self.voice_var.get():
+                saved[provider] = self.voice_var.get()
+        self._refresh_voice_warning()
+
+    def _refresh_voice_options(self, settings=None, *, from_settings: bool = False) -> None:
+        """Show the current provider's voice list on the main window."""
+        settings = settings or self.settings
+        provider = settings.tts.provider
+        saved = getattr(self, "_saved_voice_by_provider", None)
+        if saved is None:
+            saved = self._saved_voice_by_provider = {}
+        if provider == "gemini":
+            options = GEMINI_VOICES
+            # Configured custom ID and a history job's recorded actual
+            # Gemini custom voice both stay selectable; neither is
+            # silently replaced by the prebuilt list.
+            for extra in (
+                getattr(self, "_history_recorded_voice", None)
+                if getattr(self, "_history_recorded_provider", None) == "gemini"
+                else None,
+                settings.tts.gemini_voice_id,
+            ):
+                if extra and extra not in options:
+                    options = (extra, *options)
+            selected = settings.tts.gemini_voice_id if from_settings else saved.get("gemini", settings.tts.gemini_voice_id)
+            if selected not in options:
+                selected = settings.tts.gemini_voice_id
+            label, state, rate_state = "Gemini 聲線", "readonly", "disabled"
+        elif provider == "mock":
+            options = tuple(settings.tts.voice_candidates) or (settings.tts.voice_id,)
+            selected = saved.get("azure", options[0])
+            if selected not in options:
+                selected = options[0]
+            label, state, rate_state = "聲線（Mock 不使用）", "disabled", "disabled"
+        else:
+            options = tuple(settings.tts.voice_candidates) or (settings.tts.voice_id,)
+            recorded = (
+                getattr(self, "_history_recorded_voice", None)
+                if getattr(self, "_history_recorded_provider", None) == "azure"
+                else None
+            )
+            if recorded and recorded not in options:
+                options = (recorded, *options)
+            selected = saved.get("azure", settings.tts.voice_id)
+            if selected not in options:
+                selected = settings.tts.voice_id if settings.tts.voice_id in options else options[0]
+            label, state, rate_state = "Azure 聲線", "readonly", "readonly"
+        saved[provider] = selected
+        self._voice_refreshing = True
+        try:
+            self.voice_label_var.set(label)
+            self.voice_combo.configure(values=options, state=state)
+            self.voice_var.set(selected)
+            if getattr(self, "rate_combo", None) is not None:
+                self.rate_combo.configure(state=rate_state)
+        finally:
+            self._voice_refreshing = False
+        self._refresh_voice_warning()
+
+    def _apply_history_voice(self, manifest) -> None:
+        voice = str(manifest.request.voice_id).strip()
+        recorded_provider = manifest.tts_provider
+        current_provider = self.settings.tts.provider
+        saved = getattr(self, "_saved_voice_by_provider", None)
+        self._history_voice_job_id = getattr(manifest, "job_id", None)
+        self._history_recorded_provider = recorded_provider
+        self._history_recorded_voice = voice or None
+        self._gemini_fallback_from = None
+        # A Gemini manifest proves its custom voice was actually used
+        # only when the ID is not an old Azure voice (see JobRunner).
+        recorded_gemini = bool(
+            recorded_provider == "gemini"
+            and voice
+            and (
+                voice in GEMINI_VOICES
+                or voice == self.settings.tts.gemini_voice_id
+                or not (
+                    is_azure_voice_id(voice)
+                    or voice == self.settings.tts.voice_id
+                    or voice in self.settings.tts.voice_candidates
+                )
+            )
+        )
+        if recorded_gemini:
+            if saved is not None:
+                saved["gemini"] = voice
+        elif recorded_provider == "azure" and voice:
+            if saved is not None:
+                saved["azure"] = voice
+            if current_provider == "gemini" and voice not in GEMINI_VOICES \
+                    and voice != self.settings.tts.gemini_voice_id:
+                self._gemini_fallback_from = voice
+        elif current_provider == "gemini" and voice not in GEMINI_VOICES \
+                and voice != self.settings.tts.gemini_voice_id:
+            # No recorded Gemini proof (old Azure/mock/unrecorded job,
+            # or a Gemini manifest still carrying an Azure voice):
+            # keep the current Gemini selection and name the fallback.
+            self._gemini_fallback_from = voice
+        # Refresh whenever the shown provider is affected: recorded
+        # voice for this provider, or an explicit Gemini fallback.
+        if current_provider in {"gemini", "azure"}:
+            self._refresh_voice_options()
+        self._refresh_voice_warning()
+
+    def _history_gemini_fallback_from(self) -> str | None:
+        """Original history voice that Gemini cannot reuse, if any."""
+        voice = getattr(self, "_history_recorded_voice", None)
+        if not voice:
+            return getattr(self, "_gemini_fallback_from", None)
+        if voice in GEMINI_VOICES or voice == self.settings.tts.gemini_voice_id:
+            return None
+        if getattr(self, "_history_recorded_provider", None) == "gemini" and not (
+            is_azure_voice_id(voice)
+            or voice == self.settings.tts.voice_id
+            or voice in self.settings.tts.voice_candidates
+        ):
+            return None
+        return voice
+
+    def _clear_history_voice_context(self) -> None:
+        self._history_voice_job_id = None
+        self._history_recorded_provider = None
+        self._history_recorded_voice = None
+        self._gemini_fallback_from = None
+        if getattr(self, "voice_warning_var", None) is not None:
+            self._refresh_voice_warning()
+
     def _refresh_voice_warning(self) -> None:
+        provider = getattr(getattr(self, "settings", None), "tts", None)
+        provider_name = provider.provider if provider is not None else "azure"
+        warning = ""
+        if provider_name == "gemini":
+            fallback_from = self._history_gemini_fallback_from()
+            if fallback_from:
+                warning = (
+                    f"歷史聲線「{fallback_from}」無法沿用於 Gemini，"
+                    f"將改用「{self.voice_var.get()}」；費用確認會再次顯示。"
+                )
         # Dragon 聲線不吃 SSML prosody：只警告不阻擋，使用者仍可選用。
-        warning = DRAGON_VOICE_WARNING if is_dragon_voice(self.voice_var.get()) else ""
+        if not warning and provider_name == "azure" and is_dragon_voice(self.voice_var.get()):
+            warning = DRAGON_VOICE_WARNING
         if self.voice_warning_var.get() != warning:
             self.voice_warning_var.set(warning)
 
@@ -2050,18 +2225,34 @@ class MainWindow:
         self.azure_credentials.begin_operation(resolved)
         return True
 
-    def _prepare_gemini_operation(self, estimated_calls: int = 1) -> bool:
+    def _prepare_gemini_operation(
+        self,
+        estimated_calls: int = 1,
+        *,
+        voice_id: str | None = None,
+        fallback_from: str | None = None,
+    ) -> bool:
         """Fail-closed paid-API confirmation for Gemini TTS (specs/42).
 
         Order: key validation first, then confirmation of the actual
-        cache-miss call count; 0 misses needs no confirmation. Overrides
-        are blocked earlier in the runner/adapter shared entry points.
+        cache-miss call count and the exact voice that will be used;
+        0 misses needs no confirmation. A history voice that cannot be
+        reused is named here with its fallback voice, so authorizing
+        the paid calls also authorizes that explicit voice change.
+        Overrides are blocked earlier in the runner/adapter entry points.
         """
         calls = max(0, int(estimated_calls))
+        actual_voice = (voice_id or self.settings.tts.gemini_voice_id).strip()
         self._gemini_authorized_calls = 0
         resolved = self.gemini_credentials.resolve()
         if calls == 0:
             # Pure cache hit: no paid call, no key or confirmation needed.
+            # Still surface a fallback in the status bar, never silently.
+            if fallback_from:
+                self.status_var.set(
+                    f"歷史聲線「{fallback_from}」無法沿用於 Gemini，"
+                    f"本次改用「{actual_voice}」（快取命中，無付費呼叫）。"
+                )
             if resolved is not None:
                 self.gemini_credentials.begin_operation(resolved)
             self._gemini_authorized_calls = 0
@@ -2072,10 +2263,17 @@ class MainWindow:
                 "請在設定頁儲存 Gemini Key。沒有送出 Gemini 請求。"
             )
             return False
+        voice_notice = f"本次 Gemini 聲線：「{actual_voice}」。\n"
+        if fallback_from:
+            voice_notice = (
+                f"歷史聲線「{fallback_from}」無法沿用於 Gemini，"
+                f"本次改用「{actual_voice}」。\n"
+            )
         if not messagebox.askyesno(
             "Gemini TTS 費用確認",
             "Gemini 3.8 Flash TTS 是付費 API，不適用 NT$0 政策。\n\n"
-            f"本次實際待呼叫 {calls} 次（已扣除快取命中；整篇一次生成，"
+            + voice_notice
+            + f"本次實際待呼叫 {calls} 次（已扣除快取命中；整篇一次生成，"
             "超長才依段落切大段）。金額未確定，Cloud 抵免額是否適用"
             "或足夠不保證。失敗不自動重試；人工重產會重新確認。\n\n"
             "Gemini 不支援發音校正（overrides）：若有啟用中的發音校正，"
@@ -2090,11 +2288,48 @@ class MainWindow:
         self._gemini_authorized_calls = calls
         return True
 
-    def _prepare_tts_operation(self, provider: str, text: str = "") -> bool:
+    def _prepare_tts_operation(
+        self,
+        provider: str,
+        text: str = "",
+        *,
+        voice_id: str | None = None,
+        recorded_provider: str | None = None,
+    ) -> bool:
         if provider == "azure":
             return self._prepare_azure_operation()
         if provider == "gemini":
-            return self._prepare_gemini_operation(self.runner.gemini_paid_call_count(text))
+            requested_voice = voice_id if voice_id is not None else self.voice_var.get()
+            # History proof applies only to the job it came from; a new
+            # import/topic must not inherit a stale recorded voice.
+            if recorded_provider is None and getattr(
+                self, "_current_draft_job_id", None
+            ) and self._current_draft_job_id == getattr(
+                self, "_history_voice_job_id", None
+            ):
+                recorded_provider = getattr(
+                    self, "_history_recorded_provider", None
+                )
+            actual_voice, fallback_from = self.runner.resolve_gemini_voice(
+                requested_voice, recorded_provider=recorded_provider
+            )
+            # When the dropdown already shows the fallback selection,
+            # resolve() sees a valid Gemini voice; the history context
+            # still names the original voice that is being replaced.
+            if fallback_from is None and recorded_provider is not None and getattr(
+                self, "_current_draft_job_id", None
+            ) == getattr(self, "_history_voice_job_id", None):
+                history_fallback = self._history_gemini_fallback_from()
+                if history_fallback and history_fallback != actual_voice:
+                    fallback_from = history_fallback
+            calls = self.runner.gemini_paid_call_count(
+                text,
+                voice_id=requested_voice,
+                recorded_provider=recorded_provider,
+            )
+            return self._prepare_gemini_operation(
+                calls, voice_id=actual_voice, fallback_from=fallback_from
+            )
         return True
 
     def _assert_ui_thread(self) -> None:

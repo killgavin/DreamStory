@@ -118,10 +118,12 @@ from app.tts.providers import (
     GEMINI_MODEL,
     GEMINI_OVERRIDES_BLOCKED_MESSAGE,
     GEMINI_STYLE_VERSION,
+    GEMINI_VOICES,
     AzureTTSAdapter,
     GeminiTTSAdapter,
     MOCK_SAMPLE_RATE,
     MockTTSAdapter,
+    is_azure_voice_id,
 )
 from app.tts.chunking import gemini_groups, merge_wav_files, split_tts_request
 from app.tts.service import TTSService, make_tts_request
@@ -218,7 +220,75 @@ class JobRunner:
         self.pronunciation_analyzer = pronunciation_analyzer
         self.idiom_researcher = idiom_researcher
 
-    def gemini_paid_call_count(self, text: str) -> int:
+    def _is_recorded_gemini_voice(
+        self, voice: str, recorded_provider: str | None
+    ) -> bool:
+        """Whether a manifest proves ``voice`` was its actual Gemini voice.
+
+        A Gemini manifest carrying a prebuilt/configured voice, or a
+        custom extension ID that is not Azure-shaped and is not one of
+        the configured Azure candidates, records the actual voice and
+        is reused even after the configured default changes. Older
+        Gemini manifests could still carry the Azure UI voice (synthesis
+        then used the configured Gemini voice), so Azure-shaped or
+        Azure-candidate IDs are never treated as recorded Gemini voices.
+        """
+        if recorded_provider != TTSProvider.GEMINI.value or not voice:
+            return False
+        if voice in GEMINI_VOICES or voice == self.settings.tts.gemini_voice_id:
+            return True
+        return not (
+            is_azure_voice_id(voice)
+            or voice == self.settings.tts.voice_id
+            or voice in self.settings.tts.voice_candidates
+        )
+
+    def resolve_gemini_voice(
+        self,
+        request_voice_id: str | None = None,
+        *,
+        recorded_provider: str | None = None,
+    ) -> tuple[str, str | None]:
+        """Resolve the Gemini voice and report any explicit fallback.
+
+        Returns ``(voice_to_use, fallback_from)``. Honored voices are a
+        Gemini prebuilt voice, the configured ``gemini_voice_id``
+        (including an Azure-shaped custom extension ID entered in
+        settings), or a custom voice proven by a Gemini manifest (see
+        ``_is_recorded_gemini_voice``). Anything else -- an old Azure
+        voice, an unrecorded unknown ID, or a blank value -- falls back
+        to the configured Gemini voice; ``fallback_from`` carries the
+        original ID (or ``""`` for blank) so the UI can show the change
+        in the fee confirmation instead of falling back silently.
+        Resolving never writes back to settings.
+        """
+        configured = self.settings.tts.gemini_voice_id
+        voice = (request_voice_id or "").strip()
+        if (
+            voice in GEMINI_VOICES
+            or voice == configured
+            or self._is_recorded_gemini_voice(voice, recorded_provider)
+        ):
+            return voice, None
+        return configured, voice
+
+    def _gemini_voice_id(
+        self,
+        request_voice_id: str | None = None,
+        *,
+        recorded_provider: str | None = None,
+    ) -> str:
+        return self.resolve_gemini_voice(
+            request_voice_id, recorded_provider=recorded_provider
+        )[0]
+
+    def gemini_paid_call_count(
+        self,
+        text: str,
+        voice_id: str | None = None,
+        *,
+        recorded_provider: str | None = None,
+    ) -> int:
         """Actual cache-miss calls for editor text (fee dialog, specs/42).
 
         Paragraphs mirror segment texts for generated/imported stories;
@@ -231,7 +301,11 @@ class JobRunner:
         misses = 0
         for group in gemini_groups(paragraphs, max_chars=GEMINI_MAX_GROUP_CHARS):
             key = self.cache.tts_key(
-                group.text, voice_id=self.settings.tts.gemini_voice_id, rate=1.0,
+                group.text,
+                voice_id=self._gemini_voice_id(
+                    voice_id, recorded_provider=recorded_provider
+                ),
+                rate=1.0,
                 provider=TTSProvider.GEMINI.value,
                 parameters={"model": GEMINI_MODEL, "style_version": GEMINI_STYLE_VERSION,
                             "output_format": "wav-24khz",
@@ -570,7 +644,11 @@ class JobRunner:
             if gemini_key_provider is None:
                 raise ValueError("Gemini credentials were not prepared")
             request = replace(
-                request, voice_id=self.settings.tts.gemini_voice_id, rate=1.0
+                request,
+                voice_id=self._gemini_voice_id(
+                    request.voice_id, recorded_provider=manifest.tts_provider
+                ),
+                rate=1.0,
             )
             service = TTSService(
                 GeminiTTSAdapter(
@@ -819,6 +897,14 @@ class JobRunner:
                     "state": child.state.value,
                     "message": f"建立修正版 #{child.revision_number} 重新產生語音",
                 })
+            # The revision child starts with no recorded provider; carry
+            # the parent's proof only when the selected voice is exactly
+            # the parent's recorded actual Gemini voice.
+            recorded_provider = (
+                manifest.tts_provider
+                if request.voice_id == manifest.request.voice_id
+                else None
+            )
             outcome = self._execute(
                 child.job_id,
                 progress=progress,
@@ -826,6 +912,7 @@ class JobRunner:
                 azure_key_provider=azure_key_provider,
                 gemini_key_provider=gemini_key_provider,
                 gemini_authorized_calls=gemini_authorized_calls,
+                gemini_recorded_provider=recorded_provider,
             )
             if dropped:
                 outcome = replace(
@@ -1323,6 +1410,7 @@ class JobRunner:
         azure_key_provider: AzureKeyProvider | None,
         gemini_key_provider: GeminiKeyProvider | None = None,
         gemini_authorized_calls: int = 0,
+        gemini_recorded_provider: str | None = None,
     ) -> JobOutcome:
         emit = progress or (lambda _event: None)
         cancelled = cancel_event or threading.Event()
@@ -1383,6 +1471,10 @@ class JobRunner:
                 self.jobs.transition(job_id, JobState.SYNTHESIZING)
 
             manifest = self.jobs.load(job_id)
+            # Capture the recorded provider before _execute stamps the
+            # selected provider onto the manifest: only the recorded
+            # value can prove a custom voice was actually Gemini's.
+            recorded_provider = gemini_recorded_provider or manifest.tts_provider
             selected_provider = TTSProvider(manifest.tts_provider or self.settings.tts.provider)
             if selected_provider is TTSProvider.GEMINI and any(
                 item.active for item in manifest.pronunciation_overrides
@@ -1455,6 +1547,7 @@ class JobRunner:
                     cancelled=cancelled,
                     set_current_segment=_set_current_segment,
                     gemini_authorized_calls=gemini_authorized_calls,
+                    recorded_provider=recorded_provider,
                 )
             else:
                 segment_gains_db: list[float] = []
@@ -1815,6 +1908,7 @@ class JobRunner:
         cancelled: threading.Event,
         set_current_segment: Callable[[int | None], None],
         gemini_authorized_calls: int = 0,
+        recorded_provider: str | None = None,
     ) -> tuple[list[Path], list[float]]:
         """Synthesize the whole story per Gemini group (specs/42).
 
@@ -1826,7 +1920,7 @@ class JobRunner:
         paragraph. Per-segment bedtime gains are disabled on this path
         (the fixed style plus ending fade carry the settling); BGM phase
         fractions and loudness/EQ post-processing are unchanged. The UI
-        Azure voice/rate do not apply: voice is ``gemini_voice_id`` and
+        Azure voice/rate do not apply: voice is ``_gemini_voice_id``-resolved and
         rate is fixed at 1.0 so a rate change never re-bills.
         """
         segment_texts = [
@@ -1834,7 +1928,10 @@ class JobRunner:
             for index in range(segment_count)
         ]
         groups = gemini_groups(segment_texts, max_chars=GEMINI_MAX_GROUP_CHARS)
-        voice_id = self.settings.tts.gemini_voice_id
+        voice_id = self._gemini_voice_id(
+            self.jobs.load(job_id).request.voice_id,
+            recorded_provider=recorded_provider,
+        )
         # An oversize single segment split into pieces shares one segment
         # record/file; those groups stage the distinct cache artifacts so
         # a later piece cannot overwrite an earlier staged piece.

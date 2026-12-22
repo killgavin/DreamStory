@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import json
 import math
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -63,10 +64,23 @@ GEMINI_VOICES = (
     "Puck", "Pulcherrima", "Sadachbia", "Sadaltager", "Schedar", "Sulafat",
     "Umbriel", "Vindemiatrix", "Zephyr", "Zubenelgenubi",
 )
+#: Read-only model-list endpoint used to verify a Gemini API key without
+#: synthesizing audio (no generation, so no paid TTS call).
+GEMINI_MODELS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_OVERRIDES_BLOCKED_MESSAGE = (
     "Gemini 不支援發音校正（pronunciation overrides），已停止且未送出 "
     "Gemini 請求；請改用 Azure，或停用發音校正後再試。"
 )
+#: Azure voice IDs are locale-prefixed and Neural-suffixed (including
+#: Dragon HD variants such as ``...:DragonHDLatestNeural``). This only
+#: classifies legacy manifest voices; a configured Gemini extension ID
+#: that happens to match is still honored via exact configuration match.
+_AZURE_VOICE_ID_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-.+Neural$")
+
+
+def is_azure_voice_id(voice_id: str | None) -> bool:
+    """Return whether an ID has the canonical Azure Speech voice shape."""
+    return bool(_AZURE_VOICE_ID_RE.match((voice_id or "").strip()))
 
 
 class TTSAdapter(Protocol):
@@ -681,7 +695,7 @@ def _decode_gemini_wav(payload: bytes, api_key: str) -> bytes:
 def _gemini_https_transport(
     method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
 ) -> tuple[int, bytes]:
-    if url != GeminiTTSAdapter.ENDPOINT:
+    if url not in {GeminiTTSAdapter.ENDPOINT, GEMINI_MODELS_ENDPOINT}:
         raise TTSValidationError("Gemini TTS endpoint is invalid")
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     opener = urllib.request.build_opener(_NoRedirect())
@@ -716,3 +730,46 @@ def _raise_for_gemini_status(status: int) -> None:
     if 500 <= status <= 599:
         raise TTSUnavailableError(f"Gemini TTS server error (HTTP {status})")
     raise TTSProcessError(f"Gemini TTS request failed (HTTP {status})")
+
+def verify_gemini_api_key(
+    api_key: str,
+    *,
+    transport: Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]] | None = None,
+    timeout_sec: float = 30.0,
+) -> bool:
+    """Verify a Gemini key via the read-only model list; never synthesizes.
+
+    Returns True when the TTS model is listed for this key, False when the
+    key authenticated but the model is not listed. Raises TTSError with a
+    fixed safe detail (status/category only) on auth/network/server
+    failure. The key travels only in the header and never appears in
+    errors or return values.
+    """
+    key = api_key.strip() if isinstance(api_key, str) else ""
+    if not key or any(ord(c) < 32 or ord(c) == 127 for c in key):
+        raise TTSAuthError("Gemini API credential is unavailable")
+    send = transport or _gemini_https_transport
+    headers = {"x-goog-api-key": key, "User-Agent": "DreamStory"}
+    try:
+        status, payload = send("GET", GEMINI_MODELS_ENDPOINT, headers, None, timeout_sec)
+    except TTSError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise TTSUnavailableError(
+            f"Gemini TTS network error ({network_error_category(exc)})"
+        ) from None
+    except Exception:
+        raise TTSUnavailableError("Gemini TTS network error (unknown)") from None
+    _raise_for_gemini_status(int(status))
+    if key.encode("utf-8") in payload:
+        raise TTSValidationError("Gemini TTS response contained credential data")
+    try:
+        document = json.loads(payload.decode("utf-8"))
+        names = {
+            str(item.get("name", ""))
+            for item in document.get("models", [])
+            if isinstance(item, dict)
+        }
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, TypeError):
+        raise TTSValidationError("Gemini TTS returned an invalid model list") from None
+    return f"models/{GEMINI_MODEL}" in names or GEMINI_MODEL in names
