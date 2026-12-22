@@ -6,14 +6,9 @@ import wave
 from pathlib import Path
 
 from app.audio.bgm import (
-    ALPHA_TREMOLO_DEPTH,
-    ALPHA_TREMOLO_HZ,
     BGM_VERSION,
-    CHORD_SECONDS,
     PHASE_RHYTHM_DEPTH,
     PHASE_RHYTHM_HZ,
-    TEMPO_BPM,
-    alpha_tremolo_gain,
     cue_from_text,
     normalize_phase_fractions,
     phase_music_params,
@@ -21,7 +16,7 @@ from app.audio.bgm import (
     rhythm_at,
     synthesize_bgm_wav,
 )
-from app.audio.processor import BGM_LEVEL_DB, BGM_VOLUME, bgm_volume_for_db
+from app.audio.processor import BGM_LEVEL_DB, bgm_volume_for_db
 from app.config.settings import AppSettings, AudioSettings, SettingsError
 from app.models import JobManifest, MusicCue, MusicMood, MusicTexture
 
@@ -86,25 +81,17 @@ def test_manifest_background_music_fields_legacy_compat() -> None:
     assert restored_legacy.background_music_volume_db is None
 
 
-def test_alpha_style_parameters_are_slow_and_shallow() -> None:
+def test_bgm_version_is_pinned() -> None:
+    # Exact pin: the version joins cache/manifest identity, so a silent
+    # change would orphan previously synthesized beds.
     assert BGM_VERSION == "local-bgm-content-v2"
-    assert 8.0 <= ALPHA_TREMOLO_HZ <= 12.0
-    assert 0 < ALPHA_TREMOLO_DEPTH <= 0.10
-    assert TEMPO_BPM <= 50
-    assert CHORD_SECONDS >= 4.0
-    gains = [alpha_tremolo_gain(t / 1000) for t in range(1000)]
-    assert max(gains) <= 1.0
-    assert min(gains) >= 1.0 - ALPHA_TREMOLO_DEPTH - 1e-9
-    # One full modulation period is 1/Hz seconds: gain repeats there.
-    period = 1.0 / ALPHA_TREMOLO_HZ
-    assert abs(alpha_tremolo_gain(0.013) - alpha_tremolo_gain(0.013 + period)) < 1e-9
 
 
 def test_bgm_mix_level_defaults_to_minus_12_db() -> None:
     import math
 
     assert BGM_LEVEL_DB == -15.0
-    assert abs(20 * math.log10(BGM_VOLUME) - BGM_LEVEL_DB) < 0.1
+    assert abs(20 * math.log10(bgm_volume_for_db(BGM_LEVEL_DB)) - BGM_LEVEL_DB) < 0.1
     for level_db in (-24.0, -18.0, -15.0, -12.0, -9.0, -6.0):
         assert abs(20 * math.log10(bgm_volume_for_db(level_db)) - level_db) < 1e-9
     # Louder setting means a larger linear factor.
@@ -144,7 +131,6 @@ def test_phase_params_follow_story_curve() -> None:
     assert winding.brightness > exploration.brightness  # resolution warms back up
     assert ending.melody_density < opening.melody_density  # sparse landing
     assert ending.tempo_factor < opening.tempo_factor  # slower landing
-    assert [p.rhythm_hz for p in (opening, exploration, winding, ending)] == [10.0, 8.0, 6.0, 4.0]
 
 
 def test_keyword_fallback_cue_and_plan_preference() -> None:

@@ -1,7 +1,8 @@
 # 42 Gemini 3.8 Flash TTS 接入最小計劃（計劃先審）
 
-狀態：2026-12-22 已實作最小接入（本機未 commit、未 push，待 Gavin 核准）；
+狀態：2026-12-22 已實作最小接入並經 Gavin 核准推送（commit `36360a1`）；
 自動測試全 mock transport，未呼叫付費 API，真實試聽待 Gavin 在 Windows 執行。
+費用政策以 specs/09「Gemini TTS 使用者確認付費例外」為準。
 依據：specs/41 A/B 已勝出（Achernar 整篇 B 版最佳，Gavin 試聽）、
 `~/workspace/gemini-tts-test/Gemini-3.8-TTS-參數盤點.md`（官方文件盤點）。
 
@@ -46,15 +47,19 @@
 - 不做多角色、voice design/remixing/replication、延伸聲線庫。
 - 不做串流、不做句級韻律轉 style、不新增 LLM 呼叫。
 - 不改 Azure 路徑行為、不改預設 provider。
-- 不 commit、不 push（等 Gavin 核准）。
+- 實作當時不 commit、不 push（等 Gavin 核准）；已於核准後推送 `36360a1`（見狀態欄）。
 
 ## 費用與確認
 
-- Gemini TTS 付費層，成本由 Gavin 每月 US$10 Cloud 抵免額覆蓋
-  （2026-12-22 查核，12 月 API 費用已全額折抵）。
-- 比照 Azure F0 確認：選 Gemini 時，產生語音前跳確認對話框，
-  明示「付費 API、費用由 Cloud 抵免額折抵、估計呼叫次數」，
-  未確認不呼叫（fail closed）。不宣稱 NT$0。
+- Gemini TTS 付費層，為 specs/09 明定的使用者確認付費例外。
+  Gavin 每月 US$10 Cloud 抵免額為 2026-12-22 查核到的帳務背景
+  （當月 API 費用已全額折抵），但抵免額是否適用或足夠不保證，
+  實際金額與折抵以供應商帳單為準。
+- 選 Gemini 時，產生語音前跳費用確認對話框（預設「否」），
+  明示「付費 API、不適用 NT$0、實際 cache-miss 呼叫次數、
+  金額未確定、抵免額不保證、失敗不自動重試」，
+  未確認不呼叫（fail closed）；確認次數即單次操作授權上限，
+  超過即停止、不送出額外請求。不宣稱 NT$0。
 - 第一輪複審定案：Gemini 不自動重試（429/timeout/5xx/斷線皆可能已計費），人工重產重新確認。
 
 ## 發音校正（overrides）取捨——不可靜默忽略

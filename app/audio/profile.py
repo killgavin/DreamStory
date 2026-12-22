@@ -62,8 +62,6 @@ NARRATION_EQ_BACK_FILTERS = (
     "equalizer=f=3200:width_type=o:width=1:g=-2.5,"
     "highshelf=f=6000:g=-2.5"
 )
-#: Legacy single-chain alias (front values) for any external reference.
-NARRATION_EQ_FILTERS = NARRATION_EQ_FRONT_FILTERS
 EQ_FRONT_FRACTION = 0.70
 EQ_CROSSFADE_SECONDS = 5.0
 #: Final narration seconds ease down by this much (voice only, music bed

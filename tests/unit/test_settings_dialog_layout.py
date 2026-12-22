@@ -140,15 +140,16 @@ def test_key_rows_use_independent_show_checkbuttons(tmp_path, monkeypatch):
         assert dialog.llm_key_entry.cget("show") == "*"
         assert dialog.azure_key_entry.cget("show") == ""
 
-        # The legacy toggle helper flips the current state and stays consistent
-        # with the checkbox state (used by integration tests and programmatic
-        # callers).
+        # The visibility checkbox flips the BooleanVar and its command applies
+        # the new state to the entry; simulate that pair directly.
         dialog.azure_key_visible.set(False)
         dialog._apply_key_visibility("azure")
-        dialog._toggle_key_visibility("azure")
+        dialog.azure_key_visible.set(not dialog.azure_key_visible.get())
+        dialog._apply_key_visibility("azure")
         assert dialog.azure_key_visible.get() is True
         assert dialog.azure_key_entry.cget("show") == ""
-        dialog._toggle_key_visibility("azure")
+        dialog.azure_key_visible.set(not dialog.azure_key_visible.get())
+        dialog._apply_key_visibility("azure")
         assert dialog.azure_key_visible.get() is False
         assert dialog.azure_key_entry.cget("show") == "*"
 

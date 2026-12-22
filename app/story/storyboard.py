@@ -55,13 +55,6 @@ from app.tts.duration import NEW_WORK_PACING_POLICY, PacingPolicy
 #: contiguous sequences and exact text concatenation — never by the version.
 STORYBOARD_VERSION = "v2"
 
-# Advisory pacing only: at the new-work pacing baseline a single shot of ~8
-# seconds holds roughly one long sentence. The public default of
-# ``chars_per_shot=120`` intentionally groups several sentences per shot for
-# animation purposes; UI or future pacing code may combine this constant with
-# chars_per_shot freely.
-SHOT_TARGET_SECONDS = 8.0
-
 _VISUAL_SNIPPET_CHARS = 24
 _ACTION_EXCERPT_CHARS = 60
 _MAX_SOUND_EFFECTS = 3

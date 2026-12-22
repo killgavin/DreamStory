@@ -161,3 +161,56 @@ def test_revision_override_edits_are_local_and_support_removal() -> None:
     assert parent_overrides == (original,)
     assert override_signature(revised) != override_signature((original,))
     assert remove_confirmed_override(revised, 2, 3) == ()
+
+
+def _poll_revision_plan(monkeypatch, estimated_cost_ntd, *, answer=True):
+    """Drive the dialog's plan event with a fake Azure revision plan."""
+    prompts: list[tuple[object, ...]] = []
+
+    def askyesno(*args, **kwargs):
+        prompts.append(args)
+        return answer
+
+    monkeypatch.setattr(
+        "app.gui.pronunciation_review_dialog.messagebox.askyesno", askyesno
+    )
+    plan = SimpleNamespace(
+        estimated_azure_calls=1,
+        estimated_cost_ntd=estimated_cost_ntd,
+        regenerate_segment_indices=(0,),
+        reused_segment_indices=(),
+        requires_full_regeneration=False,
+    )
+    dialog = object.__new__(PronunciationReviewDialog)
+    dialog.events = queue.Queue()
+    dialog.events.put(("plan", (0, plan)))
+    dialog.operation_id = 0
+    dialog.window = SimpleNamespace(winfo_exists=lambda: False)
+    dialog.status_var = SimpleNamespace(set=lambda _value: None)
+    dialog.azure_prepare = lambda: True
+    dialog._azure_active = False
+    response = [False]
+    dialog._revision_waiter = (threading.Event(), response)
+    dialog._poll()
+    return dialog, response, prompts
+
+
+def test_azure_revision_unknown_cost_asks_user_to_verify_zero(monkeypatch) -> None:
+    """estimated_cost_ntd=None (program cannot price Azure) must reach the
+    NT$0 confirmation instead of being blocked before the user can verify."""
+    dialog, response, prompts = _poll_revision_plan(monkeypatch, None)
+
+    assert response == [True]
+    assert dialog._revision_azure_verified is True
+    assert len(prompts) == 1
+    assert "NT$0" in prompts[0][1]
+    assert "未知" in prompts[0][1]
+
+
+def test_azure_revision_known_positive_cost_still_blocked(monkeypatch) -> None:
+    """A known non-zero estimate blocks without prompting."""
+    dialog, response, prompts = _poll_revision_plan(monkeypatch, 12.5)
+
+    assert response == [False]
+    assert dialog._revision_azure_verified is False
+    assert prompts == []

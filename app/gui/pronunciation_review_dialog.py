@@ -626,15 +626,24 @@ class PronunciationReviewDialog:
                         continue
                     auth_ok = True
                     if plan.estimated_azure_calls:
-                        if plan.estimated_cost_ntd != 0:
-                            self.status_var.set("修正版預估費用不是可核實的 NT$0；已停止，沒有建立 child 工作或呼叫 Azure。")
+                        # estimated_cost_ntd=None means the program cannot price
+                        # Azure usage; like the preview/main flows, the user
+                        # verifies NT$0 in the confirmation below.  Only a
+                        # known non-zero estimate blocks outright.
+                        if plan.estimated_cost_ntd not in (None, 0):
+                            self.status_var.set("修正版預估費用不是 NT$0；已停止，沒有建立 child 工作或呼叫 Azure。")
                             auth_ok = False
                         else:
+                            cost_text = (
+                                "未知（程式無法核實，須由你確認新增費用為 NT$0）"
+                                if plan.estimated_cost_ntd is None
+                                else f"NT${plan.estimated_cost_ntd:.2f}"
+                            )
                             auth_ok = messagebox.askyesno(
                                 "Azure 修正版費用確認",
-                                "開始前請確認 Azure credentials 可用，且預估新增費用為 NT$0。\n"
+                                "開始前請確認 Azure credentials 可用，且新增費用為 NT$0；未知或超出額度請選否。\n"
                                 f"需合成片段：{plan.regenerate_segment_indices}\nAzure 呼叫數：{plan.estimated_azure_calls}\n"
-                                f"預估費用：NT${plan.estimated_cost_ntd:.2f}\n"
+                                f"預估費用：{cost_text}\n"
                                 f"全篇重合成：{'是' if plan.requires_full_regeneration else '否'}\n\n繼續嗎？",
                                 parent=self.window,
                             )

@@ -56,7 +56,6 @@ from app.models import (
     PronunciationOverride,
     PronunciationRevisionPlan,
     ProcessingMode,
-    ResearchVerificationStatus,
     ReviewStatus,
     SegmentState,
     SourceType,
@@ -77,14 +76,12 @@ from app.models import (
 from app.story.idiom_research import IdiomResearchService
 from app.story.storyboard import (
     generate_storyboard,
-    story_snapshot_sha256,
     storyboard_to_markdown,
     validate_storyboard,
 )
 from app.story.validation import (
     IdiomStoryValidator,
     StoryValidator,
-    idiom_story_generation_prompt,
     previous_draft_payload,
     validate_topic,
 )
@@ -191,7 +188,6 @@ class JobRunner:
     # At most two automatic correction rounds for every generated mode
     # (specification 27 §9 for idiom; the same bound now covers original).
     MAX_STORY_REVISIONS = 2
-    MAX_IDIOM_REVISIONS = MAX_STORY_REVISIONS
 
     def __init__(
         self,

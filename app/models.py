@@ -574,7 +574,6 @@ class StoryRequest:
     duration_min: int = 15
     locale: str = "zh-TW"
     prompt_version: str = _NEW_WORK_PROMPT_VERSION
-    seed: int | None = None
     rate: float = 1.0
     story_kind: str = StoryKind.ORIGINAL
     research: IdiomResearch | None = None
@@ -1542,17 +1541,4 @@ class JobManifest:
         )
 
 
-@dataclass(frozen=True)
-class PipelineResult:
-    job_id: str
-    state: JobState
-    output_path: str | None = None
-    error_code: str | None = None
-
-    def __post_init__(self) -> None:
-        try:
-            UUID(self.job_id)
-            object.__setattr__(self, "state", JobState(self.state))
-        except (ValueError, TypeError) as exc:
-            raise ContractError("pipeline result job_id or state is invalid") from exc
 

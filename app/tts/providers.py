@@ -55,7 +55,6 @@ GEMINI_STYLE = (
     "臺灣華語，溫暖柔和的睡前故事朗讀：咬字輕、詞組連讀、不逐字朗誦，"
     "語速舒緩，結尾漸漸安靜。"
 )
-GEMINI_DEFAULT_VOICE = "Achernar"
 #: Prebuilt voices from the official Gemini TTS documentation (2026-12-22).
 GEMINI_VOICES = (
     "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede",

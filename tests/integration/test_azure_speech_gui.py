@@ -200,9 +200,11 @@ def test_settings_dialog_manages_environment_key_and_voice_candidates(tmp_path, 
     ui_thread = threading.get_ident()
     try:
         assert dialog.azure_key_entry.cget("show") == "*"
-        dialog._toggle_key_visibility("azure")
+        dialog.azure_key_visible.set(True)
+        dialog._apply_key_visibility("azure")
         assert dialog.azure_key_entry.cget("show") == ""
-        dialog._toggle_key_visibility("azure")
+        dialog.azure_key_visible.set(False)
+        dialog._apply_key_visibility("azure")
         assert dialog.azure_key_entry.cget("show") == "*"
 
         dialog.azure_key.set(sentinel)

@@ -2,6 +2,8 @@ import wave
 from pathlib import Path
 from dataclasses import replace
 
+import pytest
+
 from app.core.manifest import write_manifest
 from app.core.pipeline import JobStore
 from app.models import (
@@ -169,3 +171,24 @@ def test_revision_rejects_parent_without_tts_provenance_and_does_not_mutate_it(t
     else:
         raise AssertionError("revision plan accepted a parent without provider provenance")
     assert store.manifest_path(parent_id).read_bytes() == parent_bytes
+
+
+def test_revision_preparation_failure_marks_child_failed(tmp_path, monkeypatch):
+    """A failure after the child manifest exists must persist FAILED, not mask it."""
+    store, parent_id = _completed_imported_job(tmp_path)
+    _text, digest = store.pronunciation_snapshot(parent_id)
+    override = PronunciationOverride(0, 2, "銀行", "ㄧㄣˊ ㄏㄤˊ", digest)
+    plan = store.plan_pronunciation_revision(parent_id, (override,))
+    assert plan.reused_segment_indices == (1,)
+
+    def fail_replace(_source, _target):
+        raise OSError("simulated copy failure")
+
+    monkeypatch.setattr("app.core.pipeline.replace_atomically", fail_replace)
+    with pytest.raises(OSError, match="simulated copy failure"):
+        store.create_pronunciation_revision_job(parent_id, (override,), plan)
+
+    (child,) = store.list_revisions(parent_id)
+    assert child.state is JobState.FAILED
+    assert child.error_code == "REVISION_PREPARATION_FAILED"
+    assert "revision preparation failed" in (child.error_detail or "")

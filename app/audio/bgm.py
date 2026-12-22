@@ -46,12 +46,6 @@ BGM_VERSION = "local-bgm-content-v2"
 #: depth shrinking with it so the slower rhythm never pulses.
 PHASE_RHYTHM_HZ = (10.0, 8.0, 6.0, 4.0)
 PHASE_RHYTHM_DEPTH = (0.06, 0.045, 0.03, 0.018)
-#: Back-compat names for the opening (alpha) values.
-ALPHA_TREMOLO_HZ = PHASE_RHYTHM_HZ[0]
-ALPHA_TREMOLO_DEPTH = PHASE_RHYTHM_DEPTH[0]
-#: Nominal chord length at the default 40 BPM feel (one chord per bar).
-CHORD_SECONDS = 6.0
-TEMPO_BPM = 40
 DEFAULT_PHASE_FRACTIONS = (0.20, 0.45, 0.25, 0.10)
 _PHASE_LOOP_SECONDS = (24.0, 48.0, 24.0, 24.0)
 _CROSSFADE_SECONDS = 8.0
@@ -81,18 +75,10 @@ class PhaseMusicParams:
     melody_density: float
     tempo_factor: float
     darkness: float
-    rhythm_hz: float
-    rhythm_depth: float
 
 
 def _seed_int(seed: str) -> int:
     return int.from_bytes(hashlib.sha256(seed.encode("utf-8")).digest()[:8], "big")
-
-
-def alpha_tremolo_gain(time_sec: float) -> float:
-    """Opening-phase rhythm gain (between 1-depth and 1); kept for compat."""
-    phase = 2.0 * math.pi * ALPHA_TREMOLO_HZ * time_sec
-    return 1.0 - ALPHA_TREMOLO_DEPTH * (0.5 - 0.5 * math.cos(phase))
 
 
 def normalize_phase_fractions(fractions: Sequence[float] | None) -> tuple[float, float, float, float]:
@@ -167,8 +153,6 @@ def phase_music_params(cue: MusicCue, phase_index: int) -> PhaseMusicParams:
         melody_density=min(1.0, cue.melody_density * density_factor),
         tempo_factor=tempo_factor,
         darkness=darkness,
-        rhythm_hz=PHASE_RHYTHM_HZ[index],
-        rhythm_depth=PHASE_RHYTHM_DEPTH[index],
     )
 
 

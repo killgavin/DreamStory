@@ -34,7 +34,6 @@ from app.models import (
     PronunciationRevisionPlan,
     ProcessingMode,
     ProsodyPlan,
-    ResearchVerificationStatus,
     ReviewStatus,
     SegmentRecord,
     SegmentState,
@@ -46,6 +45,7 @@ from app.models import (
     Storyboard,
     TTSRequest,
     canonical_pronunciation_digest,
+    safe_error_detail,
     utc_now,
 )
 

@@ -7,7 +7,6 @@ import pytest
 from app.imports.text_source import sha256_text
 from app.models import Storyboard, StoryboardShot, StoryResult, StorySegment
 from app.story.storyboard import (
-    SHOT_TARGET_SECONDS,
     STORYBOARD_VERSION,
     StoryboardError,
     generate_storyboard,
@@ -49,7 +48,6 @@ _STORY = _story(
 
 def test_constants_are_advisory_and_versioned() -> None:
     assert STORYBOARD_VERSION == "v2"
-    assert SHOT_TARGET_SECONDS == 8.0
 
 
 def test_story_snapshot_hash_is_concatenated_segment_text() -> None:

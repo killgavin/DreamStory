@@ -450,7 +450,7 @@ def test_revision_loop_is_bounded_and_keeps_the_best_available_draft(tmp_path: P
 
     manifest = runner.jobs.load(outcome.job_id)
     assert outcome.state is JobState.DRAFT_READY
-    assert provider.calls == 1 + JobRunner.MAX_IDIOM_REVISIONS
+    assert provider.calls == 1 + JobRunner.MAX_STORY_REVISIONS
     assert manifest.review_status is ReviewStatus.NEEDS_REVISION
     assert any("已達自動修正上限" in reason for reason in manifest.review_reasons)
     assert manifest.story is not None

@@ -90,10 +90,6 @@ class TTSUnavailableError(TTSError):
     retryable = True
 
 
-class TTSNotEnabledError(TTSError):
-    error_code = "TTS_PROVIDER_DISABLED"
-
-
 class TTSUnsupportedError(TTSError):
     """The selected provider cannot honour a requested feature (e.g. Gemini
     has no phoneme markup for pronunciation overrides). Never retryable and

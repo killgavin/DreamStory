@@ -38,9 +38,6 @@ from app.tts.providers import _validate_wav
 
 SAMPLE_RATE = 44_100
 BITRATE = "128k"
-#: Historical standard-mode target; bedtime uses the quieter profile target.
-TARGET_LUFS = STANDARD_TARGET_LUFS
-MAX_TRUE_PEAK_DBTP = STANDARD_MAX_TRUE_PEAK_DBTP
 FADE_SECONDS = 4.0
 #: Default music bed level under narration: -15 dB.  It was -12 dB after
 #: "too quiet" feedback, but the 2026-12-18 finished file measured loud and
@@ -64,7 +61,6 @@ def bgm_volume_for_db(level_db: float) -> float:
     return 10 ** (float(level_db) / 20.0)
 
 
-BGM_VOLUME = bgm_volume_for_db(BGM_LEVEL_DB)
 LONG_SILENCE_SECONDS = 8.0
 MERGE_BATCH_SIZE = 100
 

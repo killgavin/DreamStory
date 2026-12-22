@@ -40,9 +40,6 @@ LEGACY_PACING_POLICY_VERSION = "pacing-v1"
 #: discriminator that keeps the 250 fallback away from legacy 180 drafts.
 NEW_WORK_PROMPT_VERSION = "v3"
 
-#: Legacy idiom prompt identity, kept for documentation and callers that need to
-#: name the historical version explicitly.
-LEGACY_IDIOM_PROMPT_VERSION = "idiom-v1"
 
 
 @dataclass(frozen=True)

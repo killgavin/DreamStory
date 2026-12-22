@@ -34,7 +34,6 @@ from app.models import (
 )
 from app.security.azure_speech_credentials import AzureSpeechCredentialResolver, resolve_azure_region
 from app.security.gemini_credentials import GeminiCredentialResolver
-from app.tts.chunking import estimate_gemini_calls
 from app.llm.adapter import RemoteAuthorization
 from app.tts.duration import (
     NEW_WORK_PACING_POLICY,
@@ -111,18 +110,10 @@ def _window_pacing_policy(window: object) -> PacingPolicy:
 class MainWindow:
     """Keep all slow work in a worker and apply queue events on the Tk thread."""
 
-    _STORY_KIND_LABELS = {
-        StoryKind.ORIGINAL: "原創睡前故事",
-        StoryKind.IDIOM: "成語典故故事",
-    }
     _STORY_OPTION_LABELS = {
         (StoryKind.ORIGINAL, NarrativeStyle.BEDTIME): "原創睡前故事",
         (StoryKind.IDIOM, NarrativeStyle.STANDARD): "成語典故故事",
         (StoryKind.IDIOM, NarrativeStyle.BEDTIME): "成語睡前故事",
-    }
-    _STORY_KIND_TREE_LABELS = {
-        StoryKind.ORIGINAL: "原創",
-        StoryKind.IDIOM: "成語",
     }
     _STORY_OPTION_TREE_LABELS = {
         (StoryKind.ORIGINAL, NarrativeStyle.BEDTIME): "原創睡前",
@@ -515,13 +506,6 @@ class MainWindow:
         return self._selected_story_option()[1]
 
     @classmethod
-    def _story_kind_label(cls, kind: StoryKind | str | None) -> str:
-        try:
-            return cls._STORY_KIND_LABELS[StoryKind(kind or StoryKind.ORIGINAL)]
-        except ValueError:
-            return cls._STORY_KIND_LABELS[StoryKind.ORIGINAL]
-
-    @classmethod
     def _story_option_label(
         cls,
         kind: StoryKind | str | None,
@@ -536,14 +520,6 @@ class MainWindow:
             (selected_kind, selected_style),
             cls._STORY_OPTION_LABELS[(StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)],
         )
-
-    @classmethod
-    def _story_kind_tree_label(cls, kind: StoryKind | str | None) -> str:
-        """Short history-column label; a missing legacy value means ORIGINAL."""
-        try:
-            return cls._STORY_KIND_TREE_LABELS[StoryKind(kind or StoryKind.ORIGINAL)]
-        except ValueError:
-            return cls._STORY_KIND_TREE_LABELS[StoryKind.ORIGINAL]
 
     @classmethod
     def _story_option_tree_label(

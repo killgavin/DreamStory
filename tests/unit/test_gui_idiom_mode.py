@@ -154,12 +154,12 @@ def _wait_for_worker(root, window: MainWindow, timeout: float = 30.0) -> None:
     assert window._worker is None
 
 
-def test_story_kind_labels_default_to_original() -> None:
-    assert MainWindow._story_kind_label(None) == "原創睡前故事"
-    assert MainWindow._story_kind_label(StoryKind.ORIGINAL) == "原創睡前故事"
-    assert MainWindow._story_kind_label(StoryKind.IDIOM) == "成語典故故事"
-    assert MainWindow._story_kind_tree_label(None) == "原創"
-    assert MainWindow._story_kind_tree_label(StoryKind.IDIOM) == "成語"
+def test_story_option_labels_default_to_original() -> None:
+    assert MainWindow._story_option_label(None) == "原創睡前故事"
+    assert MainWindow._story_option_label(StoryKind.ORIGINAL) == "原創睡前故事"
+    assert MainWindow._story_option_label(StoryKind.IDIOM) == "成語典故故事"
+    assert MainWindow._story_option_tree_label(None) == "原創睡前"
+    assert MainWindow._story_option_tree_label(StoryKind.IDIOM) == "成語"
     assert MainWindow._story_option_label(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == "成語睡前故事"
     assert MainWindow._story_option_tree_label(StoryKind.IDIOM, NarrativeStyle.BEDTIME) == "成語睡前"
 

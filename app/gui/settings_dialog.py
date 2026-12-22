@@ -16,7 +16,6 @@ from app.config.settings import (
     BACKGROUND_MUSIC_VOLUME_DB_MIN,
     AppSettings,
     SettingsError,
-    load_settings,
     parse_duration_options,
     save_settings,
     validate_environment_variable_name,
@@ -36,7 +35,7 @@ from app.security.llm_credentials import (
     LLM_ENVIRONMENT_VARIABLE,
     LLMCredentialResolver,
 )
-from app.tts.errors import TTSAuthError, TTSError, network_error_category
+from app.tts.errors import TTSError, network_error_category
 from app.security.gemini_credentials import GEMINI_ENVIRONMENT_VARIABLE
 from app.tts.providers import GEMINI_VOICES, AzureTTSAdapter, AzureVoice
 
@@ -374,16 +373,6 @@ class SettingsDialog:
             key_var.set("")
             return
         key_var.set(os.environ.get(name, ""))
-
-    def _toggle_key_visibility(self, service: str) -> None:
-        """Toggle one key's visibility; kept for tests and programmatic use."""
-        if service == "llm":
-            self.llm_key_visible.set(not self.llm_key_visible.get())
-        elif service == "gemini":
-            self.gemini_key_visible.set(not self.gemini_key_visible.get())
-        else:
-            self.azure_key_visible.set(not self.azure_key_visible.get())
-        self._apply_key_visibility(service)
 
     def _apply_key_visibility(self, service: str) -> None:
         if service == "llm":
