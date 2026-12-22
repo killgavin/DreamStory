@@ -2,7 +2,7 @@
 
 日期：2026-10-22  
 規格：`specs/09-zero-cost-policy.md`、`specs/10-llm-api-contract.md`  
-計畫：`specs/16-implementation-plan-draft.md` 第 8 節
+計畫：`specs/archive/16-implementation-plan-draft.md` 第 8 節
 
 ## 變更範圍
 

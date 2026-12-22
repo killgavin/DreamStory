@@ -102,7 +102,7 @@ plan（防禦性路徑）也不得命中未帶版本的 legacy 快取；只有 p
 數字縮寫僅明顯誤讀才退件／多音字僅正確發音仍誤解才退件／必要助詞
 允許；flow v7 快取鍵與 v6／v5／v4／legacy 互不相同；實際生成路徑
 （原創睡前／成語睡前／成語一般 resume、全新生成、無 plan 防禦路徑）
-預置 v6 與 legacy 快取後仍重新生成且 cache-refs 記錄 v7 鍵；polish
+預置 v6 與 legacy 快取後仍重新生成且新鍵入快取（sidecar 已退役，不再寫 cache-refs）；polish
 實際 `run()` 路徑不命中預置 polish-v2 快取、記錄 polish-v3 鍵且重跑
 命中 v3；組裝提示詞各模式獨有條文、輕微聽感問題 PASS 且 reasons
 為空條文；Fake 故事無阿拉伯數字。

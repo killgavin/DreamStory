@@ -51,8 +51,7 @@ DreamStory 是依據 SDD v1.0-RC6 建置的 Windows x64 / Python 3.12 繁體中�
 - 舊工作維持原語意：`v1`／`v2` 原創與舊成語（`idiom-v1`）仍使用 180 字/分鐘生成基準。新工作以 `prompt_version="v3"` 作為政策與快取識別，舊快取鍵與舊 prompt 位元級不變，不清除任何既有資料。
 - 字數只是 ±15% **軟性**建議：偏離不拒收、不阻擋輸出、不自動重生；實際播放時間一律以 `ffprobe` 量測為準。
 - 分鏡版本為 `v2:<pacing policy>`（`v2:pacing-v2` 為新工作 250、`v2:pacing-v1` 為 180 基準），如實記錄計時基準。舊 `v1` 分鏡仍可依故事 SHA-256 驗證，不會只因版本字串失效；草稿修改仍使分鏡失效。
-- 音訊處理器偵測到的長靜音警告會持久化為工作目錄下的 `audio-metadata.json`，離線校準據此排除受影響樣本；此檔為觀測紀錄，不改變 MP3、manifest 狀態或快取。
-- 離線校準為**只讀、觀測優先**：`scripts/calibrate_duration.py --jobs-dir <工作目錄>` 會篩選可驗證的文字／音訊配對，依 `voice_id + rate` 分組統計實際 effective CPM、中位數、離散度與相對 250 的誤差。每組不足 10 筆獨立可信樣本或未涵蓋兩個時長區間時回報 `INSUFFICIENT_DATA`，且 `candidate_applied` 恆為 `false`；去重以文字與音訊 SHA-256 為準，不以資料夾數量計數。報告不含故事全文、金鑰或私人絕對路徑。
+- 離線 TTS 校準已於 2026-12-22 退役（時長為參考值）；新工作不再寫 `audio-metadata.json`／`cache-refs.json`／`story-identity.json` sidecar，舊工作目錄的既有檔案保留不動、讀取相容層仍在。
 
 ## 本機執行
 

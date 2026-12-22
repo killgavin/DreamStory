@@ -3,7 +3,7 @@
 > 日期：2026-10-22  
 > 分類：S2  
 > 狀態：APPROVED（Gate #1；使用者於 2026-10-22 指示採納本文件全部建議）  
-> 來源：specs/21-pronunciation-review-discussion-draft.md  
+> 來源：specs/archive/21-pronunciation-review-discussion-draft.md  
 > Workflow State：Specification APPROVED；Plan APPROVED；Implementation IMPLEMENTED（隔離工作區離線驗證完成；待使用者驗收）
 
 本文件定義使用者可觀察的需求（WHAT）。第 10 節所列產品建議已由使用者指示採納；技術方案、受影響檔案與實作步驟仍須另提計畫並通過 Gate #2。本文不授權程式修改、真實 LLM／Azure 呼叫、費用、commit 或發布。
@@ -181,4 +181,4 @@ AI 分析、試聽及正式合成只可在使用者明確觸發後提出請求�
 
 ## 11. 核准後實作與交付狀態
 
-Gate #1 已通過；Gate #2 已於 2026-10-22 核准 specs/23-pronunciation-review-implementation-plan.md。實作已在 `codex/pronunciation-review` 隔離工作樹完成，Python 3.12 完整測試為 195 passed、1 skipped，且 Azure region GUI 回歸案例單獨執行通過。目前等待使用者驗收；真實 LLM／Azure 呼叫、費用、Git 提交與發布仍不在授權範圍。
+Gate #1 已通過；Gate #2 已於 2026-10-22 核准 specs/archive/23-pronunciation-review-implementation-plan.md。實作已在 `codex/pronunciation-review` 隔離工作樹完成，Python 3.12 完整測試為 195 passed、1 skipped，且 Azure region GUI 回歸案例單獨執行通過。目前等待使用者驗收；真實 LLM／Azure 呼叫、費用、Git 提交與發布仍不在授權範圍。

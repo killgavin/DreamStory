@@ -85,7 +85,7 @@ class PacingPolicy:
 
 
 #: Provisional unified fallback for newly created work. 250 is explicitly not a
-#: verified optimum; only an offline calibration report may propose a candidate.
+#: verified optimum; duration is a reference value, not a hard target.
 NEW_WORK_PACING_POLICY = PacingPolicy(
     version=PACING_POLICY_VERSION,
     chars_per_minute=STORY_GENERATION_CHARS_PER_MINUTE,
@@ -201,7 +201,7 @@ def story_generation_char_targets(
     Core logic: reuse ``chars_for_seconds`` at the configured generation
     baseline (250 for new work through :func:`pacing_policy_for_prompt_version`,
     180 for legacy work), then round advisory tolerance bounds outward. The
-    explicit pace parameter leaves room for future voice calibration.
+    explicit pace parameter leaves room for future voice tuning.
     Key risk: these values guide generation only; they are not a story length
     limit or an output validation rule.
     """

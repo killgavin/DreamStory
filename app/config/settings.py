@@ -196,20 +196,6 @@ class AudioSettings:
         object.__setattr__(self, "background_music_volume_db", float(volume_db))
 
 
-@dataclass(frozen=True)
-class BudgetSettings:
-    paid_api_budget_twd: float = 0.0
-    block_unknown_billing: bool = True
-    allow_paid_fallback: bool = False
-
-    def __post_init__(self) -> None:
-        if self.paid_api_budget_twd != 0:
-            raise SettingsError("the approved per-story additional API budget is NT$0")
-        if not self.block_unknown_billing:
-            raise SettingsError("unknown billing must be blocked")
-        if self.allow_paid_fallback:
-            raise SettingsError("paid provider fallback is disabled")
-
 
 @dataclass(frozen=True)
 class AppSettings:
@@ -217,7 +203,6 @@ class AppSettings:
     tts: TTSSettings = TTSSettings()
     story: StorySettings = StorySettings()
     audio: AudioSettings = AudioSettings()
-    budget: BudgetSettings = BudgetSettings()
     output_dir: str = ""
     schema_version: int = 3
 
@@ -233,11 +218,12 @@ class AppSettings:
         schema_version = value.get("schema_version", 1)
         if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version not in {1, 2, 3}:
             raise SettingsError("unsupported settings schema_version")
-        for group in ("llm", "tts", "story", "audio", "budget"):
+        for group in ("llm", "tts", "story", "audio"):
             if not isinstance(value.get(group, {}), Mapping):
                 raise SettingsError(f"{group} settings must be an object")
         # v1 used Credential Manager. The legacy selector is discarded while
         # all other non-secret preferences are migrated to environment names.
+        # Legacy "budget" section (removed BudgetSettings) is ignored.
         llm_section = dict(value.get("llm", {}))
         tts_section = dict(value.get("tts", {}))
         story_section = dict(value.get("story", {}))
@@ -272,7 +258,7 @@ class AppSettings:
                 raise SettingsError("duration_options_min must contain positive integers")
             if story_section.get("duration_min", 15) not in options:
                 story_section["duration_min"] = 15 if 15 in options else options[0]
-        for group in ("llm", "tts", "story", "audio", "budget"):
+        for group in ("llm", "tts", "story", "audio"):
             section = {"llm": llm_section, "tts": tts_section, "story": story_section}.get(group, value.get(group, {}))
             if any(key.lower() in {"api_key", "azure_key", "gemini_key", "gemini_api_key", "secret", "password"} for key in section):
                 raise SettingsError("secrets must not be stored in settings.json")
@@ -282,7 +268,6 @@ class AppSettings:
                 tts=TTSSettings(**tts_section),
                 story=StorySettings(**story_section),
                 audio=AudioSettings(**value.get("audio", {})),
-                budget=BudgetSettings(**value.get("budget", {})),
                 output_dir=value.get("output_dir", ""),
                 schema_version=3,
             )

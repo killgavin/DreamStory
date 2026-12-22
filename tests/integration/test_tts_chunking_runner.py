@@ -29,10 +29,7 @@ def test_long_segment_chunks_cache_and_progress(tmp_path: Path) -> None:
     assert chunk_events
     assert chunk_events[-1]["chunk"] == chunk_events[-1]["chunk_total"]
     assert "段完成" in str(chunk_events[-1]["message"])
-    refs = json.loads(
-        (runner.jobs.job_dir(draft.job_id) / "cache-refs.json").read_text(encoding="utf-8")
-    )
-    assert refs["tts_chunks"]
+    assert not (runner.jobs.job_dir(draft.job_id) / "cache-refs.json").exists()  # sidecar retired
 
     # Re-synthesizing the same text hits the per-chunk cache: no new calls.
     calls_after_first = len(calls)

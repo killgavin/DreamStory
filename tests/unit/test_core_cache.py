@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 
 from app.core.cache import CrossJobCache, canonical_hash, revision_story_key
@@ -53,6 +54,8 @@ def test_cross_job_story_cache_hit_skips_factory_and_ignores_voice(tmp_path):
     assert reused.hit is True
     assert created.path == reused.path
     assert calls == ["called"]
+    assert not (tmp_path / "jobs" / second.job_id / "cache-refs.json").exists()  # sidecar retired
+    cache.record_reference(second.job_id, "story", reused.cache_key)  # legacy dirs still readable
     assert cache.get_for_job(second.job_id, "story").path == reused.path
 
 
@@ -180,6 +183,7 @@ def test_voice_change_reuses_story_but_misses_tts_then_hits_for_same_voice(tmp_p
     reused_audio = cache.resolve_tts(second.job_id, 0, tts_two, synthesize("should-not-run"))
     assert [first_audio.hit, changed_voice_audio.hit, reused_audio.hit] == [False, False, True]
     assert calls == ["one", "two"]
+    cache.record_reference(second.job_id, "tts", reused_audio.cache_key, segment_index=0)
     assert cache.get_for_job(second.job_id, "tts", segment_index=0).path == reused_audio.path
 
 
@@ -305,3 +309,25 @@ def test_revision_story_key_keeps_legacy_shape_and_adds_previous_digest() -> Non
     assert first != legacy
     # The un-revised (first draft) identity is untouched by the helper.
     assert revision_story_key("k", attempt=0, notes=()) != legacy
+
+
+def test_legacy_job_dir_with_sidecars_loads_and_reads(tmp_path):
+    """Old job dirs keep sidecars; manifest load + legacy readers still work,
+    and resolving again neither needs nor rewrites them (audit item 6)."""
+    jobs = JobStore(tmp_path / "jobs", reserve_bytes=0)
+    manifest = jobs.create_job(prompt_request())
+    cache = CrossJobCache(tmp_path / "cache", tmp_path / "jobs")
+    key = cache.story_key_for_manifest(manifest)
+    created = cache.resolve_story(manifest.job_id, key, lambda: b'{"title":"Old"}')
+    job_dir = tmp_path / "jobs" / manifest.job_id
+    (job_dir / "cache-refs.json").write_text(
+        json.dumps({"schema_version": 1, "story": key, "tts_segments": {}}), encoding="utf-8"
+    )
+    identity = jobs.record_story_identity(manifest.job_id, "Old", "text")
+    assert jobs.load(manifest.job_id).job_id == manifest.job_id
+    assert cache.get_for_job(manifest.job_id, "story").path == created.path
+    assert jobs.story_identity(manifest.job_id) == identity
+    refs_before = (job_dir / "cache-refs.json").read_bytes()
+    hit = cache.resolve_story(manifest.job_id, key, lambda: b"must-not-run")
+    assert hit.hit is True and hit.path == created.path
+    assert (job_dir / "cache-refs.json").read_bytes() == refs_before  # untouched

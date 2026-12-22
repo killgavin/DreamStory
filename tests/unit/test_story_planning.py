@@ -1719,11 +1719,8 @@ def _old_story_bytes() -> bytes:
     ).encode("utf-8")
 
 
-def _story_ref(runner: JobRunner, job_id: str) -> str:
-    refs = json.loads(
-        (runner.jobs.job_dir(job_id) / "cache-refs.json").read_text(encoding="utf-8")
-    )
-    return refs["story"]
+def _story_cached(runner: JobRunner, key: str) -> bool:
+    return runner.cache.get("story", key) is not None
 
 
 def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
@@ -1835,7 +1832,7 @@ def test_actual_generation_paths_use_v9_and_miss_old_cache(tmp_path: Path) -> No
         assert outcome.state is JobState.DRAFT_READY, name
         assert len(fake.calls) == 1, name  # Neither old entry was served.
         assert runner.jobs.load(manifest.job_id).story.title != "舊版草稿", name
-        assert _story_ref(runner, manifest.job_id) == expected_key, name
+        assert _story_cached(runner, expected_key), name
 
 
 def test_fresh_generation_records_v9_story_key(tmp_path: Path) -> None:
@@ -1850,7 +1847,7 @@ def test_fresh_generation_records_v9_story_key(tmp_path: Path) -> None:
     expected_key = _seed_old_generation_keys(
         runner, manifest, processor_version="story-validation-v1:pacing-v2"
     )
-    assert _story_ref(runner, outcome.job_id) == expected_key
+    assert _story_cached(runner, expected_key)
 
 
 def test_no_plan_generate_path_still_carries_v9(tmp_path: Path) -> None:
@@ -1876,7 +1873,7 @@ def test_no_plan_generate_path_still_carries_v9(tmp_path: Path) -> None:
     )
     assert len(fake.calls) == 1
     assert story.title != "舊版草稿"
-    assert _story_ref(runner, manifest.job_id) == expected_key
+    assert _story_cached(runner, expected_key)
 
 
 def test_polish_v2_cache_is_not_served_by_actual_polish_path(tmp_path: Path) -> None:
@@ -1916,12 +1913,12 @@ def test_polish_v2_cache_is_not_served_by_actual_polish_path(tmp_path: Path) -> 
     assert outcome.state is JobState.COMPLETED
     assert fake.polish_calls == [source]  # v2 entry was not served.
     assert runner.jobs.load(outcome.job_id).story.title != "舊版草稿"
-    assert _story_ref(runner, outcome.job_id) == v3_key
+    assert _story_cached(runner, v3_key)
 
     repeat = runner.run(request)
     assert repeat.state is JobState.COMPLETED
     assert fake.polish_calls == [source]  # Second run hits the v3 entry.
-    assert _story_ref(runner, repeat.job_id) == v3_key
+    assert _story_cached(runner, v3_key)
 
 
 def test_assembled_prompts_carry_mode_unique_clauses() -> None:

@@ -3,7 +3,7 @@
 日期：2026-10-22  
 範圍：Gate #2 核准的 A–D 離線 Mock 原型與本機 M5 onedir 建置。  
 原始規格：`archive/specifications/2026-10-22/DreamStory_SDD_v1.0_RC6.zip`  
-計畫：`specs/16-implementation-plan-draft.md`
+計畫：`specs/archive/16-implementation-plan-draft.md`
 
 ## 環境
 

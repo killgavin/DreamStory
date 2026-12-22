@@ -2,7 +2,7 @@
 
 - 日期：2026-10-23
 - 規格：[22-pronunciation-review.md](../../specs/22-pronunciation-review.md)
-- 實作計畫：[23-pronunciation-review-implementation-plan.md](../../specs/23-pronunciation-review-implementation-plan.md)
+- 實作計畫：[23-pronunciation-review-implementation-plan.md](../../specs/archive/23-pronunciation-review-implementation-plan.md)
 - 分支：`codex/pronunciation-review`
 - 工作區：`E:\CodexWorktrees\pronunciation-review\DreamStory`
 - Gate：Gate #2 已於 2026-10-22 核准；目前等待使用者驗收。

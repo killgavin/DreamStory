@@ -349,40 +349,19 @@ def test_storyboard_timing_follows_the_job_pacing_policy(tmp_path: Path) -> None
     assert legacy_shot.estimated_sec > new_shot.estimated_sec
 
 
-def test_audio_probe_silence_warning_is_persisted_for_calibration(tmp_path: Path) -> None:
-    """The processor's long-silence warning must reach a file calibration reads.
-
-    Core logic: ``AudioOutput.warnings`` was previously dropped, so the offline
-    calibration could never exclude a long-silence product even though the
-    processor detected it. The job now writes ``audio-metadata.json``.
-    Key risk: this is observation only; it must not alter the MP3, the manifest
-    state or the cache, and must not fire when there is no warning.
-    """
+def test_audio_probe_warning_writes_no_metadata_sidecar(tmp_path: Path) -> None:
+    """Calibration retired (audit item 4): no audio-metadata.json sidecar."""
     silence_warning = "Audio contains a silence interval longer than 8 seconds; no content was removed."
-    fake = FakeLLMAdapter()
-    runner, _ = make_runner(tmp_path, fake)
+    runner, _ = make_runner(tmp_path, FakeLLMAdapter())
     runner.audio = StubAudioProcessor((silence_warning,))
-
     draft = runner.generate_draft(
         JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "狐狸和月亮", duration_min=1)
     )
     outcome = runner.synthesize_draft(draft.job_id, runner.get_draft_text(draft.job_id))
-
-    metadata_path = runner.jobs.job_dir(outcome.job_id) / "audio-metadata.json"
-    assert metadata_path.is_file()
-    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    assert payload["long_silence_sec"] >= 8.0
-
-    quiet_runner, _ = make_runner(tmp_path / "quiet", FakeLLMAdapter())
-    quiet_runner.audio = StubAudioProcessor(())
-    quiet_draft = quiet_runner.generate_draft(
-        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "狐狸和月亮", duration_min=1)
-    )
-    quiet_outcome = quiet_runner.synthesize_draft(
-        quiet_draft.job_id, quiet_runner.get_draft_text(quiet_draft.job_id)
-    )
-    assert not (quiet_runner.jobs.job_dir(quiet_outcome.job_id) / "audio-metadata.json").exists()
-
+    assert outcome.state is JobState.COMPLETED
+    assert not (runner.jobs.job_dir(outcome.job_id) / "audio-metadata.json").exists()
+    assert not (runner.jobs.job_dir(outcome.job_id) / "story-identity.json").exists()
+    assert not (runner.jobs.job_dir(outcome.job_id) / "cache-refs.json").exists()
 
 def test_original_bedtime_request_still_produces_four_phases(tmp_path: Path) -> None:
     fake = FakeLLMAdapter()

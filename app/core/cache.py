@@ -335,10 +335,10 @@ class CrossJobCache:
     def _resolve(self, job_id: str, kind: str, key: str, factory: Callable[[], bytes | Path],
                  *, segment_index: int | None = None, chunk_index: int | None = None) -> CacheResolution:
         with self._lock:
+            # Sidecar cache-refs are no longer written (audit item 6);
+            # record_reference/get_for_job remain for legacy job dirs.
             hit = self.get(kind, key)
             if hit:
-                self.record_reference(job_id, kind, key, segment_index=segment_index, chunk_index=chunk_index)
                 return hit
             artifact = self._put(kind, key, factory())
-            self.record_reference(job_id, kind, key, segment_index=segment_index, chunk_index=chunk_index)
             return CacheResolution(key, artifact, False)

@@ -102,8 +102,8 @@ def test_switching_voice_and_rate_applies_and_revision_numbers_increment(tmp_pat
     parent_id, text = completed_story(runner)
     first = runner.synthesize_draft(parent_id, text, voice_id="voice-b", rate=0.8)
     # Bedtime stage factor applies on top of the user rate (ending segment:
-    # 0.8 x 0.88 clamped to the 0.75 artefact floor).
-    assert calls and calls[-1][0] == "voice-b" and calls[-1][1] == 0.75
+    # 0.8 x 0.94 = 0.752, A+ factors).
+    assert calls and calls[-1][0] == "voice-b" and calls[-1][1] == 0.752
     child = runner.jobs.load(first.job_id)
     assert child.request.voice_id == "voice-b" and child.request.rate == 0.8
     assert first.output_path is not None and "-r1" in first.output_path.name
@@ -114,7 +114,7 @@ def test_switching_voice_and_rate_applies_and_revision_numbers_increment(tmp_pat
     assert grandchild.parent_job_id == parent_id
     assert grandchild.revision_number == 2
     assert second.output_path is not None and "-r2" in second.output_path.name
-    assert calls[-1][0] == "voice-c" and calls[-1][1] == 0.88  # 1.0 x ending factor
+    assert calls[-1][0] == "voice-c" and calls[-1][1] == 0.94  # 1.0 x ending factor
     assert [item.revision_number for item in runner.list_revisions(parent_id)] == [1, 2]
 
 
@@ -192,7 +192,7 @@ def test_bedtime_cache_key_carries_rate_silences_and_digest(tmp_path: Path) -> N
     assert captured
     for entry in captured:
         params = entry["parameters"]
-        assert params["audio_profile"] == "bedtime-audio-v2"
+        assert params["audio_profile"] == "bedtime-audio-v3"
         # Sentence pauses ride explicit prosody-span breaks now, so the
         # Sentenceboundary silence is zeroed to avoid stacking.
         assert params["sentence_silence_ms"] == 0

@@ -25,9 +25,9 @@ def test_defaults_match_approved_mock_profile():
     assert settings.tts.rate == 0.8  # A+ new-settings default; stored rate untouched
     assert settings.story.duration_min == 15
     assert settings.story.duration_options_min == (10, 15, 20)
-    assert settings.budget.paid_api_budget_twd == 0
-    assert settings.budget.block_unknown_billing is True
-    assert settings.budget.allow_paid_fallback is False
+    assert "budget" not in settings.to_dict()  # BudgetSettings removed (audit item 7)
+    legacy = AppSettings.from_dict({"schema_version": 3, "budget": {"paid_api_budget_twd": 0}})
+    assert "budget" not in legacy.to_dict()
 
 
 def test_v1_settings_migrate_non_secret_preferences_and_drop_credential_manager_selector(monkeypatch):
@@ -150,10 +150,10 @@ def test_settings_save_load_is_utf8_atomic_and_contains_no_secret(tmp_path):
 def test_settings_reject_secret_and_nonzero_cost():
     with pytest.raises(SettingsError):
         AppSettings.from_dict({"llm": {"api_key": "must-not-persist"}})
+    # Legacy budget section is ignored, not a fee gate (audit item 7).
     value = AppSettings().to_dict()
-    value["budget"]["paid_api_budget_twd"] = 1
-    with pytest.raises(SettingsError):
-        AppSettings.from_dict(value)
+    value["budget"] = {"paid_api_budget_twd": 1}
+    assert "budget" not in AppSettings.from_dict(value).to_dict()
 
 
 def test_settings_reject_edge_provider_and_non_loopback_http():

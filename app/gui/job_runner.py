@@ -30,7 +30,6 @@ from app.core.manifest import write_manifest
 from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
 from app.core.request_router import RequestRouter
 from app.core.state import transition_job
-from app.tts.calibration import AUDIO_METADATA_FILENAME, LONG_SILENCE_THRESHOLD_SEC
 from app.llm.adapter import (
     LLMError,
     LLMErrorCode,
@@ -1788,7 +1787,6 @@ class JobRunner:
             )
             write_manifest(updated, self.jobs.manifest_path(job_id))
             completed = self.jobs.transition(job_id, JobState.COMPLETED)
-            self._record_audio_probe_metadata(job_id, audio_output)
             emit({"job_id": job_id, "state": JobState.COMPLETED.value, "message": "Mock 音檔已完成"})
             return JobOutcome(
                 job_id,
@@ -2098,39 +2096,6 @@ class JobRunner:
 
     def _make_mock_tts(self, duration_sec: float) -> TTSService:
         return TTSService(MockTTSAdapter(duration_sec=max(duration_sec, 0.05)))
-
-    def _record_audio_probe_metadata(self, job_id: str, audio_output) -> None:
-        """Persist the audio probe warnings next to the job manifest.
-
-        Core logic: ``AudioProcessor`` detects a silence interval longer than 8
-        seconds and returns it in ``AudioOutput.warnings``, but nothing used to
-        persist it, so the offline calibration could never exclude a
-        long-silence product. This writes a small side file that calibration
-        reads (``AUDIO_METADATA_FILENAME``); it never touches the MP3, the
-        manifest or any cache.
-        Key risk: this is observational metadata only. A write failure must
-        never fail a completed job, and the file must not claim more than the
-        probe actually reported.
-        """
-        warnings = tuple(getattr(audio_output, "warnings", ()) or ())
-        silence_sec: float | None = None
-        for warning in warnings:
-            if "silence" in warning.lower():
-                silence_sec = LONG_SILENCE_THRESHOLD_SEC
-                break
-        if silence_sec is None:
-            return
-        payload = {"long_silence_sec": silence_sec, "source": "AudioProcessor._silence_warnings"}
-        target = self.jobs.job_dir(job_id) / AUDIO_METADATA_FILENAME
-        temp = target.with_name(f".{target.name}.tmp")
-        try:
-            temp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-            replace_atomically(temp, target)
-        except OSError:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def _move_to_generation(self, manifest: JobManifest) -> JobManifest:
         state = manifest.state

@@ -2,7 +2,7 @@
 
 - 日期：2026-10-22
 - 規格：[`19-main-workflow-settings-history.md`](../../specs/19-main-workflow-settings-history.md)
-- 實作計畫：[`20-main-workflow-settings-history-plan.md`](../../specs/20-main-workflow-settings-history-plan.md)
+- 實作計畫：[`20-main-workflow-settings-history-plan.md`](../../specs/archive/20-main-workflow-settings-history-plan.md)
 - 驗證狀態：程式碼與可在目前沙盒執行的自動測試通過；LLM localhost HTTP 整合及 Azure GUI 整合仍受執行環境限制。
 
 ## 已完成驗證

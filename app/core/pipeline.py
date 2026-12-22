@@ -369,7 +369,6 @@ class JobStore:
             updated_at=utc_now(),
         )
         write_manifest(updated, self.manifest_path(job_id))
-        self.record_story_identity(job_id, story.title, canonical)
         return updated
 
     def save_research(self, job_id: str, research: IdiomResearch) -> JobManifest:
@@ -490,7 +489,6 @@ class JobStore:
             updated_at=utc_now(),
         )
         write_manifest(updated, self.manifest_path(job_id))
-        self.record_story_identity(job_id, story.title, canonical)
         return updated
 
     def get_job_story(self, job_id: str) -> StoryResult | None:
@@ -954,7 +952,6 @@ class JobStore:
             text_format_version=version,
         )
         write_manifest(child, self.manifest_path(child_id))
-        self.record_story_identity(child_id, story.title, text)
         return self.transition(child_id, JobState.SEGMENTING)
 
     def update_request_voice_rate(

@@ -155,6 +155,7 @@ def test_chunk_cache_hit_and_refs(tmp_path):
     second = cache.resolve_tts("job2", 0, key, factory_for("山"), chunk_index=1)
     assert not first.hit and second.hit
     assert made == ["山"]
+    cache.record_reference("job2", "tts", key, segment_index=0, chunk_index=1)  # legacy sidecar
     assert cache.get_for_job("job2", "tts", segment_index=0, chunk_index=1).path == first.path
 
 
