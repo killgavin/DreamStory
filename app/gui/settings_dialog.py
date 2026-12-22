@@ -46,10 +46,13 @@ MOCK_PROVIDER_NOTICE = (
     "mock 為離線測試用提示音，不含故事朗讀，也不會呼叫 Azure、不需要 Key 與 Region；"
     "僅供流程測試，不可作為語音品質驗收。"
 )
-AZURE_PROVIDER_NOTICE = ""
+AZURE_PROVIDER_NOTICE = (
+    "azure 為 Azure Speech；產生語音前會確認 F0 免費額度，"
+    "新增費用上限 NT$0，未知或超出額度一律停止。"
+)
 GEMINI_PROVIDER_NOTICE = (
     "gemini 為付費 API（Gemini 3.8 Flash TTS，整篇一次生成）；"
-    "產生語音前會跳費用確認，費用由 Cloud 抵免額折抵，不宣稱 NT$0。"
+    "產生語音前會跳費用確認，Cloud 抵免額是否適用或足夠不保證，不宣稱 NT$0。"
 )
 
 
@@ -117,7 +120,7 @@ class SettingsDialog:
         screen_width = self.window.winfo_screenwidth()
         screen_height = self.window.winfo_screenheight()
         width = min(760, max(520, screen_width - 80))
-        height = min(850, max(420, screen_height - 80))
+        height = min(920, max(420, screen_height - 80))
         x = max(0, (screen_width - width) // 2)
         y = max(0, (screen_height - height) // 2)
         self.window.geometry(f"{width}x{height}+{x}+{y}")
@@ -220,47 +223,62 @@ class SettingsDialog:
         )
         self.provider_combo.grid(row=0, column=1, sticky="w", pady=3)
         self.provider_combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
-        ttk.Label(tts, textvariable=self.provider_notice, foreground="#b45309", wraplength=420).grid(
-            row=0, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3
+        provider_notice_label = ttk.Label(
+            tts, textvariable=self.provider_notice, foreground="#b45309", wraplength=520
+        )
+        provider_notice_label.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
+        provider_notice_label.bind(
+            "<Configure>",
+            lambda event: provider_notice_label.configure(
+                wraplength=max(160, event.width - 4)
+            ),
         )
         azure_region_label = ttk.Label(tts, text="Azure Speech Region")
-        azure_region_label.grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        azure_region_label.grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
         region_select = ttk.Frame(tts)
-        region_select.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
+        region_select.grid(row=2, column=1, columnspan=3, sticky="ew", pady=3)
         self._register_provider_widget(azure_region_label, {"azure"})
         self._register_provider_widget(region_select, {"azure"})
         region_select.columnconfigure(0, weight=1)
         self.region_combo = ttk.Combobox(
             region_select,
             state="readonly",
-            values=tuple(label for _slug, label in AZURE_REGION_CHOICES),
+            values=(region_display(""), *(label for _slug, label in AZURE_REGION_CHOICES)),
             width=34,
         )
         self.region_combo.grid(row=0, column=0, sticky="ew")
-        self.region_combo.set(region_display(self.azure_region.get()) or AZURE_REGION_CHOICES[0][1])
+        # Unset stays unset: opening settings must not silently pick
+        # eastasia and persist it on save.
+        self.region_combo.set(region_display(self.azure_region.get()))
         self.azure_region.set(region_slug(self.region_combo.get()))
         self.region_combo.bind(
             "<<ComboboxSelected>>",
             lambda _event: self.azure_region.set(region_slug(self.region_combo.get())),
         )
         gemini_voice_label = ttk.Label(tts, text="Gemini 聲線")
-        gemini_voice_label.grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        gemini_voice_label.grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
         self.gemini_voice_combo = ttk.Combobox(
             tts,
             textvariable=self.gemini_voice,
             values=GEMINI_VOICES,
             width=18,
         )
-        self.gemini_voice_combo.grid(row=2, column=1, sticky="w", pady=3)
+        self.gemini_voice_combo.grid(row=3, column=1, sticky="w", pady=3)
         gemini_voice_note = ttk.Label(
             tts, text="預建聲線下拉；也可輸入延伸聲線 ID。與 Azure 聲線分開保存。",
-            foreground="#b45309", wraplength=420,
+            foreground="#b45309", wraplength=520,
         )
-        gemini_voice_note.grid(row=2, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=3)
+        gemini_voice_note.grid(row=4, column=1, columnspan=3, sticky="ew", pady=3)
+        gemini_voice_note.bind(
+            "<Configure>",
+            lambda event: gemini_voice_note.configure(
+                wraplength=max(160, event.width - 4)
+            ),
+        )
         self.gemini_key_verify_button = ttk.Button(
             tts, text="驗證 Gemini Key（唯讀查模型，不合成）", command=self._verify_gemini_key
         )
-        self.gemini_key_verify_button.grid(row=3, column=1, sticky="w", pady=3)
+        self.gemini_key_verify_button.grid(row=5, column=1, columnspan=3, sticky="ew", pady=3)
         for _widget in (gemini_voice_label, self.gemini_voice_combo, gemini_voice_note,
                         self.gemini_key_verify_button):
             self._register_provider_widget(_widget, {"gemini"})
@@ -330,18 +348,20 @@ class SettingsDialog:
             self._register_provider_widget(_widget, {"gemini"})
 
         voices = ttk.LabelFrame(scroll_frame, text="聲線管理（Azure）", padding=8)
-        voices.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        # Story output (incl. background volume) comes before the tall Azure
+        # voice-management block so it is not pushed below the fold.
+        voices.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self._register_provider_widget(voices, {"azure"})
         voices.columnconfigure(1, weight=1)
         ttk.Button(voices, text="取得 Azure 聲線清單（含連線測試）", command=self._get_azure_voices).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 5)
         )
         ttk.Label(voices, text="Azure zh-TW 聲線").grid(row=1, column=0, sticky="nw", padx=(0, 8))
-        self.available_voice_list = Listbox(voices, selectmode="extended", height=5, exportselection=False)
+        self.available_voice_list = Listbox(voices, selectmode="extended", height=4, exportselection=False)
         self.available_voice_list.grid(row=1, column=1, sticky="ew", pady=3)
         ttk.Button(voices, text="加入候選 →", command=self._add_selected_voices).grid(row=1, column=2, padx=6)
         ttk.Label(voices, text="已儲存候選").grid(row=2, column=0, sticky="nw", padx=(0, 8))
-        self.candidate_voice_list = Listbox(voices, selectmode="extended", height=4, exportselection=False)
+        self.candidate_voice_list = Listbox(voices, selectmode="extended", height=3, exportselection=False)
         self.candidate_voice_list.grid(row=2, column=1, sticky="ew", pady=3)
         ttk.Button(voices, text="移除選取", command=self._remove_selected_voices).grid(row=2, column=2, padx=6)
         manual = ttk.Frame(voices)
@@ -354,7 +374,7 @@ class SettingsDialog:
             self.candidate_voice_list.insert("end", voice)
 
         story = ttk.LabelFrame(scroll_frame, text="故事輸出設定", padding=8)
-        story.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        story.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         story.columnconfigure(1, weight=1)
         ttk.Label(story, text="時長清單（分鐘，以 | 分隔）").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
         ttk.Entry(story, textvariable=self.duration_options).grid(row=0, column=1, sticky="ew", pady=3)
@@ -403,7 +423,12 @@ class SettingsDialog:
         footer = ttk.Frame(frame)
         footer.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         footer.columnconfigure(0, weight=1)
-        ttk.Label(footer, textvariable=self.status, wraplength=700).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        status_label = ttk.Label(footer, textvariable=self.status, wraplength=700)
+        status_label.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        status_label.bind(
+            "<Configure>",
+            lambda event: status_label.configure(wraplength=max(160, event.width - 4)),
+        )
         buttons = ttk.Frame(footer)
         buttons.grid(row=1, column=0, sticky="e")
         ttk.Button(buttons, text="儲存設定", command=self._save).grid(row=0, column=0, padx=(0, 8))

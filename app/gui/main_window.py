@@ -158,6 +158,10 @@ class MainWindow:
         self._current_draft_job_id: str | None = None
         self._current_pronunciation_job_id: str | None = None
         self._draft_dirty = False
+        # User-typed paste text has no job to persist into; guard it
+        # explicitly so switching source/history never drops it silently.
+        self._paste_dirty = False
+        self._applied_source = "主題生成"
         # (text, job_id, dirty) snapshot taken when generation starts and
         # the editor is cleared; restored if generation fails/cancels.
         self._pre_generation_backup: tuple[str, str | None, bool] | None = None
@@ -172,7 +176,7 @@ class MainWindow:
         self._pronunciation_dialog: PronunciationReviewDialog | None = None
         self._pronunciation_prepare_operation = 0
 
-        self.root.title("DreamStory｜離線 Mock 原型")
+        self.root.title("DreamStory｜睡前故事")
         self.root.geometry("1280x900")
         self.root.minsize(1000, 700)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
@@ -184,6 +188,23 @@ class MainWindow:
     def error_message(code: str) -> str:
         """Return a safe, user-readable message without exposing exception text."""
         return _ERROR_MESSAGES.get(code, f"工作失敗（{code}）；可檢查歷史工作後重試。")
+
+    @staticmethod
+    def _bind_wraplength(label) -> None:
+        """Wrap a label to its actual column width, never a fixed guess.
+
+        Fixed wraplengths wider than the column silently clipped the
+        right-hand warnings/status at 1280x900 and worse at minimum size.
+        The label must be gridded sticky="ew" so its width is the column's.
+        """
+        def _resize(event, _label=label):
+            width = max(160, event.width - 4)
+            try:
+                if abs(int(_label.cget("wraplength")) - width) > 2:
+                    _label.configure(wraplength=width)
+            except Exception:
+                pass
+        label.bind("<Configure>", _resize)
 
     def _build_ui(self) -> None:
         """Single-page layout: settings + history on the left, editor right.
@@ -245,9 +266,9 @@ class MainWindow:
         self.file_button = ttk.Button(panel, text="選擇 UTF-8 TXT…", command=self._choose_txt, state="disabled")
         self.file_button.grid(row=2, column=1, sticky="e", pady=(0, 2))
         self.file_label = StringVar(value="")
-        ttk.Label(panel, textvariable=self.file_label, foreground="#555555", wraplength=380).grid(
-            row=3, column=1, sticky="w"
-        )
+        file_label_widget = ttk.Label(panel, textvariable=self.file_label, foreground="#555555", wraplength=380)
+        file_label_widget.grid(row=3, column=1, sticky="ew")
+        self._bind_wraplength(file_label_widget)
 
         options = ttk.LabelFrame(panel, text="輸出設定", padding=8)
         options.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 10))
@@ -255,13 +276,20 @@ class MainWindow:
         options.columnconfigure(3, weight=1)
         ttk.Label(options, text="時長").grid(row=0, column=0, sticky="w")
         duration_options = tuple(str(value) for value in self.settings.story.duration_options_min)
-        default_duration = "15" if "15" in duration_options else (duration_options[0] if duration_options else "15")
+        default_duration = str(self.settings.story.duration_min)
+        if default_duration not in duration_options:
+            duration_options = (default_duration, *duration_options)
         self.duration_var = StringVar(value=default_duration)
         self.duration_combo = ttk.Combobox(options, textvariable=self.duration_var, state="readonly", values=duration_options, width=8)
         self.duration_combo.grid(row=0, column=1, sticky="w", padx=(4, 16))
         ttk.Label(options, text="語速").grid(row=0, column=2, sticky="w")
-        self.rate_var = StringVar(value="0.80")
-        self.rate_combo = ttk.Combobox(options, textvariable=self.rate_var, state="readonly", values=("0.80", "0.85", "0.90", "0.95", "1.00"), width=8)
+        rate_options = ("0.80", "0.85", "0.90", "0.95", "1.00")
+        default_rate = f"{self.settings.tts.rate:.2f}"
+        if default_rate not in rate_options:
+            rate_options = tuple(sorted({*rate_options, default_rate}, key=float))
+        self._saved_rate = default_rate
+        self.rate_var = StringVar(value=default_rate)
+        self.rate_combo = ttk.Combobox(options, textvariable=self.rate_var, state="readonly", values=rate_options, width=8)
         self.rate_combo.grid(row=0, column=3, sticky="w", padx=(4, 0))
         self.voice_label_var = StringVar(value="聲線")
         ttk.Label(options, textvariable=self.voice_label_var).grid(row=1, column=0, sticky="w", pady=(6, 0))
@@ -291,10 +319,12 @@ class MainWindow:
         )
         self.voice_combo.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(4, 0), pady=(6, 0))
         self.voice_warning_var = StringVar(value="")
-        ttk.Label(
+        voice_warning_label = ttk.Label(
             options, textvariable=self.voice_warning_var, wraplength=340,
             foreground="#b45309",
-        ).grid(row=2, column=1, columnspan=3, sticky="w", padx=(4, 0))
+        )
+        voice_warning_label.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(4, 0))
+        self._bind_wraplength(voice_warning_label)
         self.voice_var.trace_add("write", lambda *_: self._on_voice_changed())
         self._refresh_voice_options()
         self._refresh_voice_warning()
@@ -337,32 +367,39 @@ class MainWindow:
         self.estimate_label = ttk.Label(
             text_frame, textvariable=self.estimate_var, foreground="#555555", wraplength=900
         )
-        self.estimate_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self._bind_wraplength(self.estimate_label)
+        self.estimate_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.storyboard_status_var = StringVar(value=self._storyboard_status_text(None, None))
         self.storyboard_status_label = ttk.Label(
             text_frame, textvariable=self.storyboard_status_var, foreground="#555555", wraplength=900
         )
-        self.storyboard_status_label.grid(row=2, column=0, columnspan=2, sticky="w")
+        self._bind_wraplength(self.storyboard_status_label)
+        self.storyboard_status_label.grid(row=2, column=0, columnspan=2, sticky="ew")
         self.review_status_var = StringVar(value=self._review_status_text(None))
         self.review_status_label = ttk.Label(
             text_frame, textvariable=self.review_status_var, foreground="#555555", wraplength=900
         )
-        self.review_status_label.grid(row=3, column=0, columnspan=2, sticky="w")
+        self._bind_wraplength(self.review_status_label)
+        self.review_status_label.grid(row=3, column=0, columnspan=2, sticky="ew")
 
         self.mock_warning = StringVar()
-        ttk.Label(parent, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=900).grid(
-            row=1, column=0, sticky="w", pady=(2, 6)
+        mock_warning_label = ttk.Label(parent, textvariable=self.mock_warning, foreground="#8a1c1c", wraplength=600)
+        mock_warning_label.grid(row=1, column=0, sticky="ew", pady=(2, 6))
+        self._bind_wraplength(mock_warning_label)
+        self.fee_policy_var = StringVar(value="")
+        fee_policy_label = ttk.Label(
+            parent, textvariable=self.fee_policy_var, foreground="#8a1c1c", wraplength=600
         )
-        ttk.Label(parent, text="本機 API 新增費用上限：NT$0；未知或正費用一律阻擋。", foreground="#8a1c1c").grid(
-            row=2, column=0, sticky="w", pady=(0, 8)
-        )
+        fee_policy_label.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self._bind_wraplength(fee_policy_label)
 
         controls = ttk.Frame(parent)
         controls.grid(row=3, column=0, sticky="ew")
         controls.columnconfigure(4, weight=1)
         self.status_var = StringVar(value="已就緒。請輸入主題生成故事草稿，再編輯並產生語音。")
-        self.status_label = ttk.Label(controls, textvariable=self.status_var, wraplength=760)
-        self.status_label.grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 8))
+        self.status_label = ttk.Label(controls, textvariable=self.status_var, wraplength=600)
+        self.status_label.grid(row=0, column=0, columnspan=5, sticky="ew", pady=(0, 8))
+        self._bind_wraplength(self.status_label)
         self.progress = ttk.Progressbar(controls, mode="determinate", maximum=100)
         self.progress.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(0, 8))
         self.save_draft_button = ttk.Button(controls, text="儲存草稿", command=self._save_current_draft, state="disabled")
@@ -423,13 +460,43 @@ class MainWindow:
             buttons, text="校正發音／建立修正版", command=self._open_pronunciation_after, state="disabled"
         )
         self.pronunciation_history_button.grid(row=2, column=0, columnspan=3, sticky="w")
+        self.new_version_button = ttk.Button(
+            buttons, text="建立新版本（載入文字重產）", command=self._new_version_selected, state="disabled"
+        )
+        self.new_version_button.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.history_status_var = StringVar(value="")
-        ttk.Label(panel, textvariable=self.history_status_var, wraplength=400).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        history_status_label = ttk.Label(panel, textvariable=self.history_status_var, wraplength=400)
+        history_status_label.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self._bind_wraplength(history_status_label)
+
+    def _confirm_discard_paste(self) -> bool:
+        """True when no user-typed paste text would be lost, or user agrees."""
+        if not getattr(self, "_paste_dirty", False):
+            return True
+        if not self.input_text.get("1.0", "end-1c").strip():
+            self._paste_dirty = False
+            return True
+        if messagebox.askyesno(
+            "捨棄尚未儲存的貼上文字",
+            "目前貼上的文字尚未建立工作，切換後將被捨棄。\n仍要捨棄嗎？",
+            parent=self.root,
+            default="no",
+        ):
+            self._paste_dirty = False
+            return True
+        return False
 
     def _source_changed(self, _event=None) -> None:
         source = self.source_var.get()
         imported = source in {"貼上故事", "匯入 TXT"}
         is_txt = source == "匯入 TXT"
+        if (
+            getattr(self, "_applied_source", "主題生成") == "貼上故事"
+            and source != "貼上故事"
+            and not self._confirm_discard_paste()
+        ):
+            self.source_var.set("貼上故事")
+            return
         if self._current_draft_job_id and self._draft_dirty:
             if not self._persist_draft(
                 self._current_draft_job_id,
@@ -464,12 +531,19 @@ class MainWindow:
         self.file_button.configure(state="normal" if is_txt else "disabled")
         self.mode_frame.grid() if imported else self.mode_frame.grid_remove()
         self.rights_check.configure(state="normal" if imported else "disabled")
-        if not is_txt:
+        if is_txt:
+            # Never carry the previous mode's text into TXT mode: the
+            # editor stays empty (disabled) until a file is chosen.
+            self._source_file = None
+            self.file_label.set("尚未選擇 TXT 檔案")
+            self._set_story_editor_text("", editable=False)
+        else:
             self._source_file = None
             self.file_label.set("")
             self.input_text.configure(state="normal")
             if imported:
                 self._set_story_editor_text("")
+        self._applied_source = source
         self._clear_history_voice_context()
         self._refresh_tts_mode_text()
         self._refresh_duration_estimate()
@@ -731,6 +805,8 @@ class MainWindow:
                 self.input_text.configure(state="disabled")
         finally:
             self._suppress_draft_change = False
+        # Programmatic loads are the new baseline, not unsaved typing.
+        self._paste_dirty = False
         self._refresh_duration_estimate()
         if focus and editable:
             # Land the caret in the editor so the user can type at once
@@ -751,6 +827,9 @@ class MainWindow:
         if not modified or self._suppress_draft_change:
             return
         self._refresh_duration_estimate()
+        if self.source_var.get() == "貼上故事":
+            self._paste_dirty = True
+            return
         if self.source_var.get() != "主題生成":
             return
         if not self._current_draft_job_id:
@@ -1042,10 +1121,10 @@ class MainWindow:
     def _start_new(self) -> None:
         if self._worker and self._worker.is_alive():
             return
-        if not self._confirm_duration_match(self.input_text.get("1.0", "end-1c")):
-            return
         source_label = self.source_var.get()
         if source_label == "主題生成":
+            if not self._confirm_duration_match(self.input_text.get("1.0", "end-1c")):
+                return
             job_id = self._current_draft_job_id
             story_text = self.input_text.get("1.0", "end-1c")
             if not job_id:
@@ -1060,7 +1139,10 @@ class MainWindow:
                 if current is None or current.state is JobState.COMPLETED
                 else (current.tts_provider or self.settings.tts.provider)
             )
-            if not self._prepare_tts_operation(effective_provider, story_text):
+            if not self._prepare_tts_operation(
+                effective_provider, story_text,
+                job_id=job_id, draft_text=story_text,
+            ):
                 return
             voice_id = self.voice_var.get()
             try:
@@ -1103,10 +1185,21 @@ class MainWindow:
                 if self._source_file is None or not self._source_file.is_file():
                     self._show_error("SOURCE_READ_FAILED")
                     return
+                # One read snapshot feeds the duration warning, the fee
+                # preview, and job creation; the editor copy may be
+                # stale and the file may change during confirmation.
+                try:
+                    raw_text = read_txt(self._source_file)
+                except (OSError, ValueError):
+                    self._show_error("SOURCE_READ_FAILED")
+                    return
+                if not raw_text.strip():
+                    self._show_error("SOURCE_READ_FAILED")
+                    return
                 request = JobRequest(
                     source_type=SourceType.TXT,
                     processing_mode=mode,
-                    content="",
+                    content=raw_text,
                     source_path=str(self._source_file),
                     rights_confirmed=True,
                     duration_min=duration_min,
@@ -1133,29 +1226,60 @@ class MainWindow:
         except (ValueError, TypeError):
             self._show_error("REQUEST_INVALID")
             return
+        if not self._confirm_duration_match(raw_text):
+            return
         effective_provider = self.settings.tts.provider
+        prepared_job_id = None
         if self._current_pronunciation_job_id:
             try:
                 prepared_manifest = self.runner.jobs.load(self._current_pronunciation_job_id)
-                if prepared_manifest.request == request and prepared_manifest.state is JobState.DRAFT_READY:
+                if self._prepared_matches(prepared_manifest, request, raw_text):
+                    prepared_job_id = prepared_manifest.job_id
                     effective_provider = (
                         prepared_manifest.tts_provider or self.settings.tts.provider
                     )
             except (OSError, ValueError, TypeError):
                 pass
         if not self._prepare_tts_operation(
-            effective_provider, self.input_text.get("1.0", "end-1c")
+            effective_provider, raw_text,
+            job_id=prepared_job_id, processing_mode=mode,
         ):
             return
-        if self._current_pronunciation_job_id:
-            try:
-                prepared = self.runner.jobs.load(self._current_pronunciation_job_id)
-                if prepared.request == request and prepared.state is JobState.DRAFT_READY:
-                    self._launch_job(job_id=self._current_pronunciation_job_id, action="synthesize_prepared")
-                    return
-            except (OSError, ValueError, TypeError):
-                self._current_pronunciation_job_id = None
+        # The snapshot is persisted with the job now; it is no longer
+        # unsaved typing the history guard must protect.
+        self._paste_dirty = False
+        if prepared_job_id:
+            # Synthesize the exact persisted text the pronunciation
+            # review (and its overrides) was bound to.
+            self._launch_job(job_id=prepared_job_id, action="synthesize_prepared")
+            return
         self._launch_job(request=request, action="run")
+
+    @staticmethod
+    def _prepared_matches(manifest, request: JobRequest, text_snapshot: str) -> bool:
+        """Semantic prepared-job match (persisted request differs in form).
+
+        JobStore rewrites an import request to content="" plus the
+        job-local source.txt, so dataclass equality never matches the
+        GUI request; compare the fields synthesis actually uses plus
+        the source-text hash of the current snapshot.
+        """
+        if manifest.state is not JobState.DRAFT_READY:
+            return False
+        saved = manifest.request
+        return (
+            saved.source_type is request.source_type
+            and saved.processing_mode is request.processing_mode
+            and saved.duration_min == request.duration_min
+            and saved.voice_id == request.voice_id
+            and saved.rate == request.rate
+            and saved.rights_confirmed == request.rights_confirmed
+            # source_content_sha256 keeps the imported original even
+            # after a POLISH save rewrites source_text_sha256 to the
+            # polished snapshot hash.
+            and (manifest.source_content_sha256 or manifest.source_text_sha256)
+            == hashlib.sha256(text_snapshot.encode("utf-8")).hexdigest()
+        )
 
     def _open_pronunciation_before(self) -> None:
         """Open review on the exact persisted text that a later TTS job will use."""
@@ -1181,16 +1305,20 @@ class MainWindow:
             else:
                 mode = ProcessingMode(self.mode_var.get())
                 raw_text = self.input_text.get("1.0", "end-1c")
+                if self.source_var.get() == "匯入 TXT":
+                    if self._source_file is None or not self._source_file.is_file():
+                        self.status_var.set("找不到 TXT 來源，無法建立發音檢查工作。")
+                        return
+                    # Snapshot once: review, fee preview, and synthesis
+                    # all bind to this exact text.
+                    raw_text = read_txt(self._source_file)
                 if not raw_text.strip() or not self.rights_var.get():
                     self.status_var.set("請輸入故事文字並確認使用權；空白內容不會送出分析。")
                     return
                 duration_min, rate = int(self.duration_var.get()), float(self.rate_var.get())
                 if self.source_var.get() == "匯入 TXT":
-                    if self._source_file is None or not self._source_file.is_file():
-                        self.status_var.set("找不到 TXT 來源，無法建立發音檢查工作。")
-                        return
                     request = JobRequest(
-                        source_type=SourceType.TXT, processing_mode=mode, content="",
+                        source_type=SourceType.TXT, processing_mode=mode, content=raw_text,
                         source_path=str(self._source_file), rights_confirmed=True, duration_min=duration_min,
                         voice_id=self.voice_var.get(), rate=rate,
                     )
@@ -1205,6 +1333,8 @@ class MainWindow:
                     self._prepare_polished_pronunciation_review(request)
                     return
             self._current_pronunciation_job_id = job_id
+            # The typed text is persisted in the prepared job now.
+            self._paste_dirty = False
             self._open_pronunciation_dialog(job_id, revision_mode=False)
         except (OSError, ValueError, TypeError) as exc:
             self.status_var.set(f"無法開啟發音檢查：{exc}")
@@ -1310,15 +1440,22 @@ class MainWindow:
                 and manifest.request.source_type is SourceType.PROMPT
                 and manifest.story is not None
             )
+            editor_text = self.input_text.get("1.0", "end-1c")
             if not self._prepare_tts_operation(
                 effective_provider,
-                self.input_text.get("1.0", "end-1c"),
+                editor_text,
                 voice_id=None if uses_dropdown_voice else (
                     manifest.request.voice_id if manifest else None
                 ),
                 recorded_provider=None if uses_dropdown_voice else (
                     manifest.tts_provider if manifest else None
                 ),
+                # History resume synthesizes the persisted source, so
+                # the fee preview must count that -- not a blank or
+                # unrelated editor. Prompt drafts synthesize the editor
+                # text validated into story segments.
+                job_id=selected,
+                draft_text=editor_text if uses_dropdown_voice else None,
             ):
                 return
         if manifest and manifest.request.source_type is SourceType.PROMPT and manifest.story is not None:
@@ -1560,6 +1697,7 @@ class MainWindow:
                         self._finish_job()
                         continue
                     self._current_pronunciation_job_id = manifest.job_id
+                    self._paste_dirty = False
                     self._active_job_id = manifest.job_id
                     self._finish_job()
                     self._open_pronunciation_dialog(manifest.job_id, revision_mode=False)
@@ -1681,9 +1819,7 @@ class MainWindow:
         # Insert parents before children so Treeview can represent the full lineage.
         loaded.sort(key=lambda item: (item.parent_job_id is not None, item.revision_number, -item.created_at.timestamp()))
         for manifest in loaded:
-            title = manifest.story.title if manifest.story else (
-                Path(manifest.request.source_path).stem if manifest.request.source_path else manifest.request.content[:48]
-            )
+            title = self.runner._title(manifest)
             created = manifest.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
             output = manifest.output_path or ""
             revision_label = f"修正版 #{manifest.revision_number}｜{title}" if manifest.parent_job_id else (title or "匯入故事")
@@ -1693,9 +1829,16 @@ class MainWindow:
                 parent_id, "end", iid=manifest.job_id,
                 values=(
                     revision_label,
-                    self._story_option_tree_label(
-                        manifest.request.story_kind,
-                        manifest.request.narrative_style,
+                    (
+                        self._story_option_tree_label(
+                            manifest.request.story_kind,
+                            manifest.request.narrative_style,
+                        )
+                        if manifest.request.source_type is SourceType.PROMPT
+                        else (
+                            "貼上故事" if manifest.request.source_type is SourceType.PASTE
+                            else "匯入 TXT"
+                        ) + ("・修飾" if manifest.request.processing_mode is ProcessingMode.POLISH else "")
                     ),
                     manifest.state.value,
                     created,
@@ -1713,6 +1856,9 @@ class MainWindow:
             # current draft (it races with the user's first keystrokes
             # right after generation finishes).
             self._refresh_tts_mode_text()
+            return
+        if getattr(self, "_paste_dirty", False) and not self._confirm_discard_paste():
+            self.history_status_var.set("已保留編輯中的貼上文字，未載入歷史工作。")
             return
         if self._current_draft_job_id and self._current_draft_job_id != job_id and self._draft_dirty:
             old_job_id = self._current_draft_job_id
@@ -1738,7 +1884,7 @@ class MainWindow:
             self.topic_text.insert("1.0", manifest.request.content)
             self.duration_var.set(str(manifest.request.duration_min))
             self._apply_history_voice(manifest)
-            self.rate_var.set(f"{manifest.request.rate:.2f}")
+            self._set_history_rate(manifest.request.rate)
             if manifest.story is not None:
                 already_loaded = self._current_draft_job_id == manifest.job_id
                 self._current_draft_job_id = manifest.job_id
@@ -1757,6 +1903,29 @@ class MainWindow:
                 self._current_draft_job_id = None
                 self._set_story_editor_text("")
                 self._draft_dirty = False
+        elif manifest is not None:
+            # Imported history: show its persisted text (read-only for
+            # TXT, editable copy for paste) instead of a blank editor.
+            self._current_draft_job_id = None
+            self._draft_dirty = False
+            label = "匯入 TXT" if manifest.request.source_type is SourceType.TXT else "貼上故事"
+            if self.source_var.get() != label:
+                self.source_var.set(label)
+                self._source_changed()
+            self.mode_var.set(manifest.request.processing_mode.value)
+            self.duration_var.set(str(manifest.request.duration_min))
+            self._apply_history_voice(manifest)
+            self._set_history_rate(manifest.request.rate)
+            try:
+                text, _digest = self.runner.jobs.pronunciation_snapshot(manifest.job_id)
+            except Exception:
+                text = ""
+            self._set_story_editor_text(
+                text, editable=manifest.request.source_type is not SourceType.TXT
+            )
+            if manifest.request.source_type is SourceType.TXT:
+                self.file_label.set("歷史匯入 TXT（唯讀顯示；建立新版本可載入為貼上故事）")
+            self.rights_var.set(False)
         elif self.source_var.get() == "主題生成":
             self._current_draft_job_id = None
             self._draft_dirty = False
@@ -1770,6 +1939,10 @@ class MainWindow:
         self.resume_button.configure(state="normal" if can_resume else "disabled")
         can_review = bool(manifest and manifest.state is JobState.COMPLETED)
         self.pronunciation_history_button.configure(state="normal" if can_review else "disabled")
+        if getattr(self, "new_version_button", None) is not None:
+            self.new_version_button.configure(
+                state="normal" if can_review and not (self._worker and self._worker.is_alive()) else "disabled"
+            )
         if self._worker and self._worker.is_alive():
             self.resume_button.configure(state="disabled")
         if manifest:
@@ -1778,6 +1951,48 @@ class MainWindow:
                 self.history_status_var.set(f"可離線播放：{output}")
             else:
                 self.history_status_var.set(f"工作狀態：{manifest.state.value}；目前沒有已驗證的輸出 MP3。")
+        self._refresh_tts_mode_text()
+
+    def _new_version_selected(self) -> None:
+        """Load a completed job's text for re-synthesis as a new version.
+
+        Prompt drafts re-synthesize in place as a linked revision child
+        via「產生語音」; imported text loads as an editable paste copy
+        (rights must be re-confirmed) and starts a fresh job, so the
+        completed original is never overwritten.
+        """
+        manifest = self._selected_manifest()
+        if manifest is None or manifest.state is not JobState.COMPLETED:
+            self.history_status_var.set("請先選取已完成的工作，再建立新版本。")
+            return
+        if manifest.request.source_type is SourceType.PROMPT:
+            self._history_selected()
+            self.status_var.set(
+                "已載入完成版文字；可改聲線／語速／文字後按「產生語音」，"
+                "會建立修正版子工作，原版保留。"
+            )
+            return
+        if getattr(self, "_paste_dirty", False) and not self._confirm_discard_paste():
+            self.history_status_var.set("已保留編輯中的貼上文字，未載入新版本。")
+            return
+        try:
+            text, _digest = self.runner.jobs.pronunciation_snapshot(manifest.job_id)
+        except Exception:
+            self.history_status_var.set("無法讀取此工作的文字，不能建立新版本。")
+            return
+        if self.source_var.get() != "貼上故事":
+            self.source_var.set("貼上故事")
+            self._source_changed()
+        self.mode_var.set(manifest.request.processing_mode.value)
+        self.duration_var.set(str(manifest.request.duration_min))
+        self._apply_history_voice(manifest)
+        self._set_history_rate(manifest.request.rate)
+        self._set_story_editor_text(text, focus=True)
+        self.rights_var.set(False)
+        self.status_var.set(
+            "已載入歷史文字為新版本草稿；確認使用權後按「開始工作」重新產生，"
+            "原完成版保留不覆寫。"
+        )
         self._refresh_tts_mode_text()
 
     def _selected_job_id(self) -> str | None:
@@ -1966,6 +2181,14 @@ class MainWindow:
         )
 
     def _settings_saved(self, settings: AppSettings) -> None:
+        # Only a voice actually changed inside the settings dialog
+        # replaces the main-window selection; saving unrelated settings
+        # must not overwrite a Gemini/Azure voice chosen on the main
+        # window (the two providers behave symmetrically).
+        voice_changed_in_dialog = (
+            settings.tts.gemini_voice_id != self.settings.tts.gemini_voice_id
+            or settings.tts.voice_id != self.settings.tts.voice_id
+        )
         self.settings = settings
         self.runner.settings = settings
         self.azure_credentials = AzureSpeechCredentialResolver(
@@ -1977,12 +2200,21 @@ class MainWindow:
         duration_options = tuple(str(value) for value in settings.story.duration_options_min)
         self.duration_combo.configure(values=duration_options)
         if self.duration_var.get() not in duration_options:
-            self.duration_var.set("15" if "15" in duration_options else duration_options[0])
-        self._refresh_voice_options(settings, from_settings=True)
+            fallback = str(settings.story.duration_min)
+            self.duration_var.set(fallback if fallback in duration_options else duration_options[0])
+        self._refresh_voice_options(settings, from_settings=voice_changed_in_dialog)
         self._refresh_tts_mode_text()
 
     def _refresh_tts_mode_text(self) -> None:
         self._refresh_editor_state()
+        provider = getattr(getattr(self, "settings", None), "tts", None)
+        provider_name = provider.provider if provider is not None else "azure"
+        if getattr(self, "fee_policy_var", None) is not None:
+            self.fee_policy_var.set({
+                "gemini": "Gemini 為付費 API：產生前確認實際呼叫次數與授權上限，不適用 NT$0 上限。",
+                "azure": "Azure 新增費用上限：NT$0；未知或正費用一律阻擋，產生前會再次確認。",
+                "mock": "Mock 為離線測試音，不呼叫付費 API。",
+            }.get(provider_name, ""))
         if self.source_var.get() == "主題生成":
             self.start_button.configure(text="產生語音")
             if getattr(getattr(self, "settings", None), "tts", None) is not None and self.settings.tts.provider == "gemini":
@@ -2056,6 +2288,7 @@ class MainWindow:
         saved = getattr(self, "_saved_voice_by_provider", None)
         if saved is None:
             saved = self._saved_voice_by_provider = {}
+        previous_saved = saved.get(provider)
         if provider == "gemini":
             options = GEMINI_VOICES
             # Configured custom ID and a history job's recorded actual
@@ -2088,11 +2321,36 @@ class MainWindow:
             )
             if recorded and recorded not in options:
                 options = (recorded, *options)
-            selected = saved.get("azure", settings.tts.voice_id)
+            selected = (
+                settings.tts.voice_id if from_settings
+                else saved.get("azure", settings.tts.voice_id)
+            )
             if selected not in options:
                 selected = settings.tts.voice_id if settings.tts.voice_id in options else options[0]
             label, state, rate_state = "Azure 聲線", "readonly", "readonly"
+        if (
+            previous_saved
+            and previous_saved not in options
+            and previous_saved != selected
+            and not from_settings
+            and getattr(self, "status_var", None) is not None
+        ):
+            # A deleted candidate must not silently swap the voice.
+            self.status_var.set(
+                f"先前選取的聲線「{previous_saved}」已不在清單中，"
+                f"已改用「{selected}」。"
+            )
         saved[provider] = selected
+        if getattr(self, "rate_var", None) is not None:
+            previous_provider = getattr(self, "_rate_display_provider", None)
+            if provider == "gemini" and previous_provider != "gemini":
+                self._saved_rate = self.rate_var.get()
+                self.rate_var.set("1.00")
+            elif provider != "gemini" and previous_provider == "gemini":
+                # Restore the Azure/Mock rate from before Gemini forced
+                # the fixed 1.00 display.
+                self.rate_var.set(getattr(self, "_saved_rate", self.rate_var.get()))
+            self._rate_display_provider = provider
         self._voice_refreshing = True
         try:
             self.voice_label_var.set(label)
@@ -2103,6 +2361,15 @@ class MainWindow:
         finally:
             self._voice_refreshing = False
         self._refresh_voice_warning()
+
+    def _set_history_rate(self, rate: float) -> None:
+        """Show a history rate without breaking Gemini's fixed 1.00."""
+        if self.settings.tts.provider == "gemini":
+            self._saved_rate = f"{rate:.2f}"
+            self.rate_var.set("1.00")
+            self._rate_display_provider = "gemini"
+        else:
+            self.rate_var.set(f"{rate:.2f}")
 
     def _apply_history_voice(self, manifest) -> None:
         voice = str(manifest.request.voice_id).strip()
@@ -2195,6 +2462,7 @@ class MainWindow:
             "請確認此 Azure Speech resource 為 F0，且本月仍在免費額度內。\n\n"
             "若方案或剩餘額度未知，請選「否」停止工作。每篇新增 API 費用上限為 NT$0。",
             parent=self.root,
+            default="no",
         ):
             self.status_var.set("已取消 Azure TTS；沒有送出 Azure 請求。")
             return False
@@ -2295,6 +2563,10 @@ class MainWindow:
         *,
         voice_id: str | None = None,
         recorded_provider: str | None = None,
+        job_id: str | None = None,
+        segment_texts=None,
+        processing_mode: ProcessingMode | None = None,
+        draft_text: str | None = None,
     ) -> bool:
         if provider == "azure":
             return self._prepare_azure_operation()
@@ -2326,6 +2598,10 @@ class MainWindow:
                 text,
                 voice_id=requested_voice,
                 recorded_provider=recorded_provider,
+                job_id=job_id,
+                segment_texts=segment_texts,
+                processing_mode=processing_mode,
+                draft_text=draft_text,
             )
             return self._prepare_gemini_operation(
                 calls, voice_id=actual_voice, fallback_from=fallback_from

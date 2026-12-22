@@ -44,6 +44,7 @@ from app.tts.providers import (
     tts_cache_key,
     verify_gemini_api_key,
 )
+from app.story.text_format import split_paragraphs
 from app.tts.service import TTSService
 
 FAKE_KEY = "fake-gemini-key-sentinel"
@@ -489,9 +490,9 @@ def test_paid_call_count_deducts_cache_hits(tmp_path):
     draft = runner.generate_draft(
         JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑"))
     text = runner.get_draft_text(draft.job_id)
-    assert runner.gemini_paid_call_count(text) == 1
+    assert runner.gemini_paid_call_count(text, segment_texts=split_paragraphs(text)) == 1
     runner.synthesize_draft(draft.job_id, text, gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
-    assert runner.gemini_paid_call_count(text) == 0
+    assert runner.gemini_paid_call_count(text, segment_texts=split_paragraphs(text)) == 0
 
 
 def test_zero_authorization_makes_no_paid_call(tmp_path):
@@ -699,18 +700,18 @@ def test_fee_preview_and_synthesis_share_selected_voice_cache_key(tmp_path):
         JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑",
                    voice_id="Achernar"))
     text = runner.get_draft_text(draft.job_id)
-    assert runner.gemini_paid_call_count(text, voice_id="Achernar") == 1
+    assert runner.gemini_paid_call_count(text, voice_id="Achernar", segment_texts=split_paragraphs(text)) == 1
     runner.synthesize_draft(
         draft.job_id, text, voice_id="Achernar",
         gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
     payload = calls[0][1]
     assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == "Achernar"
     # Fee preview hits the same cache key synthesis just wrote...
-    assert runner.gemini_paid_call_count(text, voice_id="Achernar") == 0
+    assert runner.gemini_paid_call_count(text, voice_id="Achernar", segment_texts=split_paragraphs(text)) == 0
     # ...while another voice (or an Azure/blank fallback to Despina) misses.
-    assert runner.gemini_paid_call_count(text, voice_id="Despina") == 1
-    assert runner.gemini_paid_call_count(text, voice_id="zh-TW-YunJheNeural") == 1
-    assert runner.gemini_paid_call_count(text, voice_id="") == 1
+    assert runner.gemini_paid_call_count(text, voice_id="Despina", segment_texts=split_paragraphs(text)) == 1
+    assert runner.gemini_paid_call_count(text, voice_id="zh-TW-YunJheNeural", segment_texts=split_paragraphs(text)) == 1
+    assert runner.gemini_paid_call_count(text, voice_id="", segment_texts=split_paragraphs(text)) == 1
     # Pronunciation preview resolves the same selected voice.
     path = runner.preview_pronunciation(
         draft.job_id, 0, 5, gemini_key_provider=lambda: FAKE_KEY,
@@ -741,7 +742,8 @@ def test_recorded_custom_gemini_voice_reused_in_fee_synthesis_and_revision(tmp_p
     )
     text = runner.get_draft_text(draft.job_id)
     assert runner.gemini_paid_call_count(
-        text, voice_id=custom, recorded_provider="gemini"
+        text, voice_id=custom, recorded_provider="gemini",
+        segment_texts=split_paragraphs(text),
     ) == 1
     outcome = runner.synthesize_draft(
         draft.job_id, text, voice_id=custom,
@@ -750,7 +752,8 @@ def test_recorded_custom_gemini_voice_reused_in_fee_synthesis_and_revision(tmp_p
     payload = calls[-1][1]
     assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == custom
     assert runner.gemini_paid_call_count(
-        text, voice_id=custom, recorded_provider="gemini"
+        text, voice_id=custom, recorded_provider="gemini",
+        segment_texts=split_paragraphs(text),
     ) == 0
     # Re-synthesizing the completed work creates a revision child with
     # no recorded provider of its own; the parent's proof still applies
@@ -764,3 +767,225 @@ def test_recorded_custom_gemini_voice_reused_in_fee_synthesis_and_revision(tmp_p
     assert revision.job_id != draft.job_id
     payload = calls[-1][1]
     assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == custom
+
+
+def test_fee_preview_11000_char_single_paragraph_matches_synthesis_groups(tmp_path):
+    # P1-01 B: JobStore cuts imports at 4000 chars, so 11,000 chars is
+    # 3 segments/groups -- preview must say 3, not the paragraph-only 2.
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    text = "晚" * 11000
+    assert runner.gemini_paid_call_count(text) == 3
+    outcome = runner.run(
+        JobRequest(SourceType.PASTE, ProcessingMode.DIRECT, text,
+                   rights_confirmed=True, voice_id="Achernar"),
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=3)
+    assert outcome.state is JobState.COMPLETED
+    assert len(calls) == 3
+    # All cached now: preview deducts every group.
+    assert runner.gemini_paid_call_count(text) == 0
+
+
+def test_fee_preview_history_resume_uses_persisted_source_not_editor(tmp_path):
+    # P1-01 A: a failed PASTE job resumed with a blank editor previews
+    # from its persisted segments (1 call), never 0.
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    text = "月亮升起來了，小熊說晚安。"
+    with pytest.raises(Exception, match="確認次數上限"):
+        runner.run(
+            JobRequest(SourceType.PASTE, ProcessingMode.DIRECT, text,
+                       rights_confirmed=True, voice_id="Achernar"),
+            gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=0)
+    job_id = next(runner.paths.jobs_dir.glob("*/manifest.json")).parent.name
+    assert runner.gemini_paid_call_count("", job_id=job_id) == 1
+    outcome = runner.resume(
+        job_id, gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert outcome.state is JobState.COMPLETED
+    assert len(calls) == 1
+    assert runner.gemini_paid_call_count("", job_id=job_id) == 0
+
+
+def test_paste_title_comes_from_text_not_source_filename(tmp_path):
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    outcome = runner.run(
+        JobRequest(SourceType.PASTE, ProcessingMode.DIRECT,
+                   "小熊的晚安故事\n\n月亮升起來了。",
+                   rights_confirmed=True, voice_id="Achernar"),
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert outcome.title == "小熊的晚安故事"
+    assert outcome.output_path is not None
+    assert not outcome.output_path.name.startswith("source-")
+
+
+def test_fee_preview_oversize_single_segment_repeated_index_partial_cache(tmp_path):
+    # >6000-char single segment splits into groups sharing segment
+    # index 0. The shared DONE record must never count as a hit for
+    # every group; only per-group cross-job cache decides.
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    draft = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑",
+                   voice_id="Achernar"))
+    text = "".join(
+        f"第{i}顆星星在山谷上方輕輕閃爍，小熊抬頭數著。" for i in range(700)
+    )
+    assert len(text) > 12000  # one paragraph, three Gemini groups
+    preview = lambda: runner.gemini_paid_call_count(
+        text, voice_id="Achernar", job_id=draft.job_id, draft_text=text)
+    assert preview() == 3
+    with pytest.raises(Exception, match="確認次數上限"):
+        runner.synthesize_draft(
+            draft.job_id, text, voice_id="Achernar",
+            gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=2)
+    assert len(calls) == 2
+    # Segment record is DONE with a file, yet one group is uncached.
+    assert preview() == 1
+    outcome = runner.synthesize_draft(
+        draft.job_id, text, voice_id="Achernar",
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert outcome.state is JobState.COMPLETED
+    assert len(calls) == 3
+    assert preview() == 0
+    # Removing one group's cache artifact (segment file kept) makes
+    # exactly that group a miss again, for preview and dispatch alike.
+    artifacts = sorted(runner.paths.tts_cache_dir.rglob("*.cache"))
+    assert len(artifacts) == 3
+    artifacts[0].unlink()
+    assert preview() == 1
+    child = runner.synthesize_draft(
+        draft.job_id, text, voice_id="Achernar",
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert child.state is JobState.COMPLETED
+    assert child.job_id != draft.job_id
+    assert len(calls) == 4
+    assert preview() == 0
+
+
+def test_fee_preview_completed_draft_voice_change_and_all_hit(tmp_path):
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    draft = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑",
+                   voice_id="Achernar"))
+    text = runner.get_draft_text(draft.job_id)
+    preview = lambda voice, draft_text=text: runner.gemini_paid_call_count(
+        draft_text, voice_id=voice, job_id=draft.job_id, draft_text=draft_text)
+    assert preview("Achernar") == 1
+    outcome = runner.synthesize_draft(
+        draft.job_id, text, voice_id="Achernar",
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert outcome.state is JobState.COMPLETED
+    assert len(calls) == 1
+    # Unedited completed work: child would hit cross-job cache fully.
+    assert preview("Achernar") == 0
+    child = runner.synthesize_draft(
+        draft.job_id, text, voice_id="Achernar",
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=0)
+    assert child.state is JobState.COMPLETED
+    assert len(calls) == 1  # zero authorized, zero dispatched
+    # Voice change and text edit are genuine misses, previewed as such.
+    assert preview("Despina") == 1
+    edited = text + "\n\n小熊輕輕說晚安。"
+    assert preview("Achernar", edited) == 1
+    revised = runner.synthesize_draft(
+        draft.job_id, edited, voice_id="Despina",
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert revised.state is JobState.COMPLETED
+    assert len(calls) == 2
+    payload = calls[-1][1]
+    assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == "Despina"
+
+
+def test_fee_preview_polish_unsaved_and_prepared_match_synthesis(tmp_path):
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    text = "\n\n".join(
+        "".join(f"第{i}段第{j}句，月光落在小徑上。" for j in range(60))
+        for i in range(12)
+    )
+    assert len(text) > 6000
+    preview = runner.gemini_paid_call_count(
+        text, voice_id="Achernar", processing_mode=ProcessingMode.POLISH)
+    assert preview >= 2
+    outcome = runner.run(
+        JobRequest(SourceType.PASTE, ProcessingMode.POLISH, text,
+                   rights_confirmed=True, voice_id="Achernar"),
+        gemini_key_provider=lambda: FAKE_KEY,
+        gemini_authorized_calls=preview)
+    assert outcome.state is JobState.COMPLETED
+    assert len(calls) == preview
+    assert runner.gemini_paid_call_count(
+        text, voice_id="Achernar", processing_mode=ProcessingMode.POLISH) == 0
+    # Prepared (pronunciation review) POLISH job previews from its
+    # saved polished segments and synthesizes exactly those.
+    prepared = runner.prepare_polished_pronunciation_review(
+        JobRequest(SourceType.PASTE, ProcessingMode.POLISH, text + "\n\n尾聲。",
+                   rights_confirmed=True, voice_id="Achernar"))
+    prepared_preview = runner.gemini_paid_call_count(
+        "", voice_id="Achernar", job_id=prepared.job_id)
+    assert prepared_preview >= 1
+    before = len(calls)
+    done = runner.synthesize_prepared_job(
+        prepared.job_id, gemini_key_provider=lambda: FAKE_KEY,
+        gemini_authorized_calls=prepared_preview)
+    assert done.state is JobState.COMPLETED
+    assert len(calls) - before == prepared_preview
+
+
+def test_txt_snapshot_content_wins_over_changed_source_file(tmp_path):
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    source = tmp_path / "故事.txt"
+    source.write_text("檔案已被改掉的內容，不該被合成。", encoding="utf-8")
+    snapshot = "快照裡的小熊故事。\n\n月亮升起來了。"
+    assert runner.gemini_paid_call_count(snapshot, voice_id="Achernar") == 1
+    outcome = runner.run(
+        JobRequest(SourceType.TXT, ProcessingMode.DIRECT, snapshot,
+                   source_path=str(source), rights_confirmed=True,
+                   voice_id="Achernar"),
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert outcome.state is JobState.COMPLETED
+    assert len(calls) == 1
+    sent = calls[0][1]["contents"][0]["parts"][0]["text"]
+    assert "快照裡的小熊故事" in sent
+    assert "檔案已被改掉" not in sent
+    manifest = runner.jobs.load(outcome.job_id)
+    assert runner.jobs.restore_source(manifest) == snapshot
+
+
+def test_active_override_blocks_gemini_revision_without_child_or_call(tmp_path):
+    calls: list = []
+    runner = make_gemini_runner(tmp_path, calls)
+    draft = runner.generate_draft(
+        JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星光小徑",
+                   voice_id="Achernar"))
+    text = runner.get_draft_text(draft.job_id)
+    outcome = runner.synthesize_draft(
+        draft.job_id, text, voice_id="Achernar",
+        gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert outcome.state is JobState.COMPLETED
+    assert len(calls) == 1
+    # Attach an active override bound to the completed text, then try
+    # to re-synthesize under Gemini: blocked before any child/call.
+    from app.core.manifest import write_manifest
+
+    manifest = runner.jobs.load(draft.job_id)
+    override = PronunciationOverride(
+        start=0, end=2, matched_text=text[:2],
+        reading_bopomofo="ㄒㄧㄠˇ ㄒㄩㄥˊ",
+        source_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+        active=True,
+    )
+    write_manifest(
+        replace(manifest, pronunciation_overrides=(override,)),
+        runner.jobs.manifest_path(draft.job_id),
+    )
+    jobs_before = sorted(p.name for p in runner.paths.jobs_dir.iterdir())
+    with pytest.raises(TTSUnsupportedError, match="改用 Azure"):
+        runner.synthesize_draft(
+            draft.job_id, text, voice_id="Achernar",
+            gemini_key_provider=lambda: FAKE_KEY, gemini_authorized_calls=1)
+    assert len(calls) == 1
+    assert sorted(p.name for p in runner.paths.jobs_dir.iterdir()) == jobs_before

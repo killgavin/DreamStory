@@ -69,7 +69,9 @@ def test_static_notes_are_removed_and_request_buttons_are_merged(tmp_path, monke
 
         # The three static notes (two grey key notes and the NT$0 red note) are gone.
         assert not any("以遮罩顯示" in text for text in labels)
-        assert not any("費用上限" in text for text in labels)
+        # Provider notice is dynamic per provider (azure mentions the
+        # NT$0 cap); the old static red note stays gone.
+        assert any("NT$0" in text for text in labels)
         assert not any("Machine 層" in text for text in labels)
 
         # Region is selected directly; only the API-key rows use environment variables.
@@ -107,14 +109,13 @@ def test_region_dropdown_lists_curated_choices_and_uses_saved_value(tmp_path, mo
     try:
         assert str(dialog.region_combo.cget("state")) == "readonly"
         values = tuple(dialog.region_combo.cget("values"))
-        assert len(values) == 16
-        assert all("｜" in label for label in values)
-        assert values[0] == "eastasia｜東亞・香港"
-        # The selected value is the actual settings.json region.
-        assert dialog.region_combo.get() in values
-        assert dialog.azure_region.get() in {
-            slug for slug, _label in AZURE_REGION_CHOICES
-        }
+        assert len(values) == 17  # unset entry + 16 curated regions
+        assert values[0] == "（未設定，請選擇）"
+        assert values[1] == "eastasia｜東亞・香港"
+        # Unset stays unset: opening settings never silently picks
+        # eastasia to persist on save.
+        assert dialog.region_combo.get() == "（未設定，請選擇）"
+        assert dialog.azure_region.get() == ""
     finally:
         dialog._close()
         root.destroy()

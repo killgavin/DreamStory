@@ -28,6 +28,7 @@ from app.core.atomic import replace_atomically
 from app.core.cache import CrossJobCache, canonical_hash, revision_story_key
 from app.core.manifest import write_manifest
 from app.core.pipeline import JobStore, make_pronunciation_analysis_chunks
+from app.imports.text_source import segment_text
 from app.core.request_router import RequestRouter
 from app.core.state import transition_job
 from app.llm.adapter import (
@@ -108,6 +109,7 @@ from app.story.prosody import (
 from app.story.text_format import (
     TEXT_FORMAT_VERSION_CURRENT,
     canonical_story_text,
+    split_paragraphs,
     story_from_editor_text,
 )
 from app.tts.duration import LEGACY_PACING_POLICY_VERSION, pacing_policy_for_prompt_version
@@ -282,35 +284,126 @@ class JobRunner:
             request_voice_id, recorded_provider=recorded_provider
         )[0]
 
+    def _gemini_group_cache_key(self, group, voice_id: str) -> str:
+        """The one cache key shared by fee preview and synthesis."""
+        return self.cache.tts_key(
+            group.text,
+            voice_id=voice_id,
+            rate=1.0,
+            provider=TTSProvider.GEMINI.value,
+            parameters={"model": GEMINI_MODEL, "style_version": GEMINI_STYLE_VERSION,
+                        "output_format": "wav-24khz",
+                        "group_segments": list(group.segment_indices)},
+            version="gemini-rest-v1")
+
+    def _polished_segment_texts(self, source_texts) -> list[str]:
+        """Segment texts a POLISH import will synthesize (mock polish)."""
+        texts: list[str] = []
+        for text in source_texts:
+            texts.extend(split_paragraphs(text.strip()))
+        return texts
+
+    def _gemini_segment_texts_for_job(self, job_id: str) -> list[str]:
+        """Persisted segment texts exactly as synthesis will read them."""
+        manifest = self.jobs.load(job_id)
+        if manifest.story is not None:
+            return [segment.text for segment in manifest.story.segments]
+        texts = [
+            self.jobs.get_segment(job_id, index).text
+            for index in range(len(manifest.segments))
+        ]
+        if manifest.request.processing_mode is ProcessingMode.POLISH:
+            return self._polished_segment_texts(texts)
+        return texts
+
     def gemini_paid_call_count(
         self,
-        text: str,
+        text: str = "",
         voice_id: str | None = None,
         *,
         recorded_provider: str | None = None,
+        job_id: str | None = None,
+        segment_texts=None,
+        processing_mode: ProcessingMode | None = None,
+        draft_text: str | None = None,
     ) -> int:
-        """Actual cache-miss calls for editor text (fee dialog, specs/42).
+        """Actual cache-miss calls, grouped exactly as synthesis groups.
 
-        Paragraphs mirror segment texts for generated/imported stories;
-        each group's raw-audio cache key is checked read-only, so a pure
-        cache hit reports 0 and never prompts for a paid call.
+        The segment source must match the work that will run: a history
+        job reads its persisted segments (never the possibly blank or
+        unrelated editor), a generated draft is validated into the same
+        story segments ``synthesize_draft`` will persist (edited text
+        re-segments, unedited text keeps the manifest segments and
+        format), and a new import is cut with the same ``segment_text``
+        bounds JobStore applies at creation (4000 chars), so an
+        11,000-char single paragraph previews as the 3 groups synthesis
+        will dispatch -- not the 2 a paragraph-only split suggests.
+        Completed segment records with the same key/file also count as
+        hits, mirroring ``_synthesize_gemini_groups`` resume behaviour;
+        repeated segment indices (oversize single segment) never count
+        as manifest hits, only per-group cross-job cache hits.
         """
-        paragraphs = [part for part in text.split("\n\n") if part.strip()]
-        if not paragraphs:
+        records = None
+        if job_id is not None and draft_text is not None:
+            manifest = self.jobs.load(job_id)
+            try:
+                story = self._validated_edited_story(manifest, draft_text)
+            except (ValueError, TypeError):
+                # Synthesis will surface the validation error; preview
+                # with the typed paragraphs so the fee dialog ordering
+                # stays as before instead of crashing the GUI thread.
+                segment_texts = list(split_paragraphs(draft_text))
+            else:
+                segment_texts = [segment.text for segment in story.segments]
+                # Records align only for an unedited, not-yet-completed
+                # draft synthesizing in place. Edited text invalidates
+                # them, and a completed work spawns a child with fresh
+                # records (cross-job cache hits still count below).
+                if story == manifest.story and manifest.state is not JobState.COMPLETED:
+                    records = manifest.segments
+        elif job_id is not None:
+            manifest = self.jobs.load(job_id)
+            segment_texts = self._gemini_segment_texts_for_job(job_id)
+            records = manifest.segments
+            # Records only align with segment texts when no polish
+            # re-segmentation happened between persistence and synthesis:
+            # an unsaved POLISH job rebuilds fresh records when the
+            # polished story is saved, so old records prove nothing.
+            if manifest.story is None and (
+                manifest.request.processing_mode is ProcessingMode.POLISH
+            ):
+                records = None
+            if records is not None and len(records) != len(segment_texts):
+                records = None
+        elif segment_texts is None:
+            chunks = [chunk.text for chunk in segment_text(text, self.jobs.segment_chars)]
+            segment_texts = (
+                self._polished_segment_texts(chunks)
+                if processing_mode is ProcessingMode.POLISH
+                else chunks
+            )
+        segment_texts = list(segment_texts)
+        if not any(part.strip() for part in segment_texts):
             return 0
+        voice = self._gemini_voice_id(voice_id, recorded_provider=recorded_provider)
+        groups = gemini_groups(segment_texts, max_chars=GEMINI_MAX_GROUP_CHARS)
+        index_group_counts: dict[int, int] = {}
+        for group in groups:
+            for index in set(group.segment_indices):
+                index_group_counts[index] = index_group_counts.get(index, 0) + 1
         misses = 0
-        for group in gemini_groups(paragraphs, max_chars=GEMINI_MAX_GROUP_CHARS):
-            key = self.cache.tts_key(
-                group.text,
-                voice_id=self._gemini_voice_id(
-                    voice_id, recorded_provider=recorded_provider
-                ),
-                rate=1.0,
-                provider=TTSProvider.GEMINI.value,
-                parameters={"model": GEMINI_MODEL, "style_version": GEMINI_STYLE_VERSION,
-                            "output_format": "wav-24khz",
-                            "group_segments": list(group.segment_indices)},
-                version="gemini-rest-v1")
+        for group in groups:
+            key = self._gemini_group_cache_key(group, voice)
+            if records is not None and not any(
+                index_group_counts[index] > 1 for index in group.segment_indices
+            ) and all(
+                records[index].state is SegmentState.DONE
+                and records[index].cache_key == key
+                and records[index].file_path
+                and Path(records[index].file_path).is_file()
+                for index in group.segment_indices
+            ):
+                continue
             if self.cache.get("tts", key) is None:
                 misses += 1
         return misses
@@ -1950,20 +2043,7 @@ class JobRunner:
                 raise JobCancelled("cancel requested")
             first_index = group.segment_indices[0]
             set_current_segment(first_index)
-            parameters = {
-                "model": GEMINI_MODEL,
-                "style_version": GEMINI_STYLE_VERSION,
-                "output_format": "wav-24khz",
-                "group_segments": list(group.segment_indices),
-            }
-            cache_key = self.cache.tts_key(
-                group.text,
-                voice_id=voice_id,
-                rate=1.0,
-                provider=TTSProvider.GEMINI.value,
-                parameters=parameters,
-                version="gemini-rest-v1",
-            )
+            cache_key = self._gemini_group_cache_key(group, voice_id)
             manifest = self.jobs.load(job_id)
             records = [manifest.segments[index] for index in group.segment_indices]
             repeated = any(
@@ -2279,12 +2359,27 @@ class JobRunner:
 
     @staticmethod
     def _title(manifest: JobManifest) -> str:
-        return manifest.story.title if manifest.story else JobRunner._import_title(manifest.request)
+        if manifest.story:
+            return manifest.story.title
+        return JobRunner._import_title(manifest.request)
 
     @staticmethod
     def _import_title(request: JobRequest) -> str:
-        if request.source_path:
-            return Path(request.source_path).stem or "匯入故事"
+        # Pasted text persists as source.txt inside the job directory;
+        # its stem ("source") is an implementation detail, never a title.
+        stem = Path(request.source_path).stem if request.source_path else ""
+        if stem and stem != "source":
+            return stem
+        text = request.content or ""
+        if not text and request.source_path:
+            try:
+                text = Path(request.source_path).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+        for line in text.splitlines():
+            line = line.strip().lstrip("#").strip()
+            if line:
+                return line[:48]
         return "匯入故事"
 
     @staticmethod

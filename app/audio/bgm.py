@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import random
 import wave
 from array import array
@@ -210,6 +211,38 @@ def resolve_music_cue(plan_cue: MusicCue | None, story_text: str = "") -> MusicC
     return plan_cue or MusicCue()
 
 
+_STREAM_CHUNK_FRAMES = 256 * 172  # ~1s, multiple of the 256-frame rhythm block
+
+
+class _FloatFile:
+    """Disk-backed float sample buffer with bounded memory.
+
+    Long beds (a 100k-char import is hours of audio) must not hold the
+    whole bed, a tiled copy, and a PCM list in RAM at once. Samples live
+    in a temporary float32 file beside the target; every pass reads and
+    writes one-second chunks, so peak memory is independent of duration
+    while the sample math stays identical to the in-memory version.
+    """
+
+    def __init__(self, path: Path, frames: int) -> None:
+        self._file = path.open("w+b")
+        self.frames = frames
+        self._file.truncate(frames * 4)
+
+    def close(self) -> None:
+        self._file.close()
+
+    def read(self, start: int, end: int) -> array:
+        self._file.seek(start * 4)
+        data = array("f")
+        data.frombytes(self._file.read((end - start) * 4))
+        return data
+
+    def write(self, start: int, values: array) -> None:
+        self._file.seek(start * 4)
+        self._file.write(values.tobytes())
+
+
 def synthesize_bgm_wav(
     path: str | Path,
     duration_sec: float,
@@ -223,6 +256,8 @@ def synthesize_bgm_wav(
     Each phase loop is rendered with its own parameters, tiled across the
     phase's share of the duration and crossfaded at boundaries; the
     slowing rhythm modulation is then applied over the whole bed.
+    Assembly, rhythm, peak scan, and PCM conversion all stream through
+    a temporary float file in one-second chunks (see ``_FloatFile``).
     """
     if duration_sec <= 0:
         raise ValueError("background music duration must be positive")
@@ -231,51 +266,116 @@ def synthesize_bgm_wav(
     rng = random.Random(_seed_int(seed or "dreamstory"))
     base_midi = rng.choice((53, 55, 57, 59)) + round((cue.brightness - 0.5) * 4)
     total_frames = int(duration_sec * SAMPLE_RATE)
-    samples = array("f", bytes(4 * total_frames))
-    boundaries = [0]
-    for fraction in fractions:
-        boundaries.append(boundaries[-1] + int(fraction * total_frames))
-    boundaries[-1] = total_frames
-    crossfade = int(_CROSSFADE_SECONDS * SAMPLE_RATE)
-    for index in range(4):
-        start, end = boundaries[index], boundaries[index + 1]
-        if end <= start:
-            continue
-        loop = _render_phase_loop(cue, index, base_midi, rng, max_seconds=(end - start) / SAMPLE_RATE + _CROSSFADE_SECONDS)
-        # Tile the loop across this phase; only the crossfade windows at
-        # boundaries blend sample-by-sample, the core is slice-copied.
-        region_start = max(0, start - crossfade // 2) if index else 0
-        region_end = min(total_frames, end + crossfade // 2) if index < 3 else total_frames
-        loop_frames = len(loop)
-        core_start = start + crossfade // 2 if index else 0
-        core_end = end - crossfade // 2 if index < 3 else total_frames
-        if core_end > core_start:
-            offset = (core_start - region_start) % loop_frames
-            tiled = (loop[offset:] + loop * ((core_end - core_start) // loop_frames + 1))[: core_end - core_start]
-            samples[core_start:core_end] = tiled
-        for frame in range(region_start, min(core_start, region_end)):
-            weight = (frame - region_start) / crossfade
-            weight = weight * weight * (3 - 2 * weight)  # smoothstep, no corner
-            value = loop[(frame - region_start) % loop_frames]
-            samples[frame] = samples[frame] * (1 - weight) + value * weight
-        for frame in range(max(core_end, region_start), region_end):
-            weight = 1.0 - (frame - core_end) / crossfade
-            weight = min(1.0, max(0.0, weight))
-            weight = weight * weight * (3 - 2 * weight)
-            value = loop[(frame - region_start) % loop_frames]
-            samples[frame] = samples[frame] * (1 - weight) + value * weight
-    _apply_rhythm(samples, fractions)
-    peak = max(1e-9, max(samples), -min(samples))
-    scale = 0.7 / peak * 32767
-    pcm = array("h", [max(-32767, min(32767, int(value * scale))) for value in samples]).tobytes()
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(target), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(SAMPLE_RATE)
-        out.writeframes(pcm)
+    temp_path = target.with_name(target.name + ".float-tmp")
+    wav_temp_path = target.with_name(target.name + ".wav-tmp")
+    samples: _FloatFile | None = None
+    try:
+        samples = _FloatFile(temp_path, total_frames)
+        boundaries = [0]
+        for fraction in fractions:
+            boundaries.append(boundaries[-1] + int(fraction * total_frames))
+        boundaries[-1] = total_frames
+        crossfade = int(_CROSSFADE_SECONDS * SAMPLE_RATE)
+        for index in range(4):
+            start, end = boundaries[index], boundaries[index + 1]
+            if end <= start:
+                continue
+            loop = _render_phase_loop(cue, index, base_midi, rng, max_seconds=(end - start) / SAMPLE_RATE + _CROSSFADE_SECONDS)
+            loop_frames = len(loop)
+            region_start = max(0, start - crossfade // 2) if index else 0
+            region_end = min(total_frames, end + crossfade // 2) if index < 3 else total_frames
+            core_start = start + crossfade // 2 if index else 0
+            core_end = end - crossfade // 2 if index < 3 else total_frames
+            # Tile the loop across the core in chunks; no full tiled copy.
+            frame = core_start
+            while frame < core_end:
+                chunk_end = min(core_end, frame + _STREAM_CHUNK_FRAMES)
+                offset = (frame - region_start) % loop_frames
+                piece = array("f")
+                remaining = chunk_end - frame
+                while remaining > 0:
+                    take = min(remaining, loop_frames - offset)
+                    piece.extend(loop[offset:offset + take])
+                    remaining -= take
+                    offset = 0
+                samples.write(frame, piece)
+                frame = chunk_end
+            for blend_start, blend_end, fade_in in (
+                (region_start, min(core_start, region_end), True),
+                (max(core_end, region_start), region_end, False),
+            ):
+                frame = blend_start
+                while frame < blend_end:
+                    chunk_end = min(blend_end, frame + _STREAM_CHUNK_FRAMES)
+                    current = samples.read(frame, chunk_end)
+                    for pos in range(frame, chunk_end):
+                        if fade_in:
+                            weight = (pos - region_start) / crossfade
+                        else:
+                            weight = 1.0 - (pos - core_end) / crossfade
+                            weight = min(1.0, max(0.0, weight))
+                        weight = weight * weight * (3 - 2 * weight)
+                        value = loop[(pos - region_start) % loop_frames]
+                        current[pos - frame] = current[pos - frame] * (1 - weight) + value * weight
+                    samples.write(frame, current)
+                    frame = chunk_end
+        _apply_rhythm_stream(samples, fractions)
+        peak = 1e-9
+        frame = 0
+        while frame < total_frames:
+            chunk_end = min(total_frames, frame + _STREAM_CHUNK_FRAMES)
+            chunk = samples.read(frame, chunk_end)
+            if chunk:
+                peak = max(peak, max(chunk), -min(chunk))
+            frame = chunk_end
+        scale = 0.7 / peak * 32767
+        # Write beside the target and replace only on success, so a
+        # disk-full or cancelled render never leaves a truncated WAV
+        # where a previous good bed (or the caller's output) sat.
+        with wave.open(str(wav_temp_path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(SAMPLE_RATE)
+            frame = 0
+            while frame < total_frames:
+                chunk_end = min(total_frames, frame + _STREAM_CHUNK_FRAMES)
+                chunk = samples.read(frame, chunk_end)
+                pcm = array("h", [max(-32767, min(32767, int(value * scale))) for value in chunk])
+                out.writeframes(pcm.tobytes())
+                frame = chunk_end
+        os.replace(wav_temp_path, target)
+    finally:
+        if samples is not None:
+            samples.close()
+        temp_path.unlink(missing_ok=True)
+        wav_temp_path.unlink(missing_ok=True)
     return target
+
+
+def _apply_rhythm_stream(samples: _FloatFile, fractions: tuple[float, float, float, float]) -> None:
+    """Streaming twin of ``_apply_rhythm`` (same 256-frame gain blocks)."""
+    total = samples.frames
+    if not total:
+        return
+    block = 256
+    phase = 0.0
+    frame = 0
+    while frame < total:
+        chunk_end = min(total, frame + _STREAM_CHUNK_FRAMES)
+        chunk = samples.read(frame, chunk_end)
+        pos = frame
+        while pos < chunk_end:
+            hz, depth = rhythm_at(pos / total, fractions)
+            gain = 1.0 - depth * (0.5 - 0.5 * math.cos(2.0 * math.pi * phase))
+            phase += hz * block / SAMPLE_RATE
+            block_end = min(chunk_end, pos + block)
+            for i in range(pos - frame, block_end - frame):
+                chunk[i] = chunk[i] * gain
+            pos = block_end
+        samples.write(frame, chunk)
+        frame = chunk_end
 
 
 def _apply_rhythm(samples: array, fractions: tuple[float, float, float, float]) -> None:

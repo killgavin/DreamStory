@@ -1037,3 +1037,195 @@ def test_main_voice_dropdown_follows_provider(tmp_path: Path) -> None:
         assert "my-azure-voice" in tuple(window.voice_combo.cget("values"))
     finally:
         window._close()
+
+
+def test_p2_defaults_txt_clear_voice_keep_and_history_import(tmp_path: Path) -> None:
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk desktop session is unavailable: {exc}")
+    paths = DreamStoryPaths(
+        local_root=tmp_path / "state",
+        jobs_dir=tmp_path / "state" / "data" / "jobs",
+        story_cache_dir=tmp_path / "state" / "data" / "cache" / "story",
+        tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
+        default_output_dir=tmp_path / "audio",
+    )
+    base = AppSettings()
+    settings = replace(
+        base,
+        story=replace(base.story, duration_min=10),
+        tts=replace(base.tts, provider="gemini", gemini_voice_id="Achernar", rate=0.95),
+        audio=replace(base.audio, background_music_enabled=False),
+    )
+    window = MainWindow(root, paths=paths, settings=settings)
+    try:
+        root.update_idletasks(); root.update()
+        # Defaults read settings; Gemini rate display is fixed 1.00.
+        assert window.duration_var.get() == "10"
+        assert window.rate_var.get() == "1.00"
+        assert "付費 API" in window.fee_policy_var.get()
+        assert "不適用 NT$0" in window.fee_policy_var.get()
+        assert "離線 Mock" not in root.title()
+        # Main-window Gemini voice survives an unrelated settings save.
+        window.voice_var.set("Despina")
+        window._settings_saved(settings)
+        assert window.voice_var.get() == "Despina"
+        # ...but a voice changed inside the dialog does win.
+        changed = replace(settings, tts=replace(settings.tts, gemini_voice_id="Kore"))
+        window._settings_saved(changed)
+        assert window.voice_var.get() == "Kore"
+        window._settings_saved(settings)
+        # Switching to Azure restores the saved 0.95 rate display.
+        azure = replace(settings, tts=replace(settings.tts, provider="azure"))
+        window._settings_saved(azure)
+        assert window.rate_var.get() == "0.95"
+        assert "NT$0" in window.fee_policy_var.get()
+        window._settings_saved(settings)
+        assert window.rate_var.get() == "1.00"
+
+        # TXT mode never carries the previous mode's text.
+        window.source_var.set("貼上故事"); window._source_changed()
+        window._set_story_editor_text("上一模式的文字")
+        window.source_var.set("匯入 TXT"); window._source_changed()
+        assert window.input_text.get("1.0", "end-1c") == ""
+        assert str(window.input_text.cget("state")) == "disabled"
+
+        # Completed paste history: title from text, type label, content
+        # shown, new-version entry enabled and loads an editable copy.
+        window._settings_saved(
+            replace(settings, tts=replace(settings.tts, provider="mock"))
+        )
+        outcome = window.runner.run(
+            JobRequest(SourceType.PASTE, ProcessingMode.DIRECT,
+                       "小熊的晚安故事\n\n月亮升起來了。", rights_confirmed=True),
+        )
+        assert outcome.state is JobState.COMPLETED
+        window.refresh_history(); root.update()
+        values = window.history_tree.item(outcome.job_id, "values")
+        assert values[0] == "小熊的晚安故事"
+        assert values[1] == "貼上故事"
+        window.history_tree.selection_set(outcome.job_id)
+        window._history_selected(); root.update()
+        assert "月亮升起來了" in window.input_text.get("1.0", "end-1c")
+        assert window.rights_var.get() is False  # viewing != rights consent
+        assert str(window.new_version_button.cget("state")) == "normal"
+        import hashlib
+
+        parent_manifest = window.runner.jobs.manifest_path(outcome.job_id)
+        parent_hashes = (
+            hashlib.sha256(parent_manifest.read_bytes()).hexdigest(),
+            hashlib.sha256(outcome.output_path.read_bytes()).hexdigest(),
+        )
+        window._new_version_selected(); root.update()
+        assert window.source_var.get() == "貼上故事"
+        assert "月亮升起來了" in window.input_text.get("1.0", "end-1c")
+        assert window.rights_var.get() is False
+        # Imported new version is an independent paste job, not a
+        # revision child; the parent manifest/MP3 stay byte-identical.
+        assert (
+            hashlib.sha256(parent_manifest.read_bytes()).hexdigest(),
+            hashlib.sha256(outcome.output_path.read_bytes()).hexdigest(),
+        ) == parent_hashes
+    finally:
+        window._close()
+
+
+def test_paste_dirty_guard_txt_snapshot_prepared_reuse_and_voice_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk desktop session is unavailable: {exc}")
+    paths = DreamStoryPaths(
+        local_root=tmp_path / "state",
+        jobs_dir=tmp_path / "state" / "data" / "jobs",
+        story_cache_dir=tmp_path / "state" / "data" / "cache" / "story",
+        tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
+        default_output_dir=tmp_path / "audio",
+    )
+    base = AppSettings()
+    settings = replace(
+        base,
+        tts=replace(
+            base.tts, provider="mock",
+            voice_id="zh-TW-YunJheNeural",
+            voice_candidates=("zh-TW-YunJheNeural", "zh-TW-HsiaoChenNeural"),
+        ),
+        audio=replace(base.audio, background_music_enabled=False),
+    )
+    window = MainWindow(root, paths=paths, settings=settings)
+    try:
+        root.update_idletasks(); root.update()
+        # Deleted voice candidate: explicit fallback notice, not silent.
+        window.voice_var.set("zh-TW-HsiaoChenNeural")
+        shrunk = replace(
+            settings,
+            tts=replace(settings.tts, voice_candidates=("zh-TW-YunJheNeural",)),
+        )
+        window._settings_saved(shrunk)
+        assert window.voice_var.get() == "zh-TW-YunJheNeural"
+        assert "已不在清單中" in window.status_var.get()
+        window._settings_saved(settings)
+
+        # User-typed paste text: declining the discard prompt keeps it.
+        window.source_var.set("貼上故事"); window._source_changed()
+        window.input_text.insert("1.0", "還沒儲存的貼上文字")
+        root.update()
+        assert window._paste_dirty is True
+        answers = iter([False, True])
+        monkeypatch.setattr(
+            "app.gui.main_window.messagebox.askyesno",
+            lambda *_a, **_k: next(answers),
+        )
+        window.source_var.set("匯入 TXT"); window._source_changed()
+        assert window.source_var.get() == "貼上故事"
+        assert "還沒儲存" in window.input_text.get("1.0", "end-1c")
+        window.source_var.set("匯入 TXT"); window._source_changed()
+        assert window.source_var.get() == "匯入 TXT"
+        assert window.input_text.get("1.0", "end-1c") == ""
+        assert window.rights_var.get() is False
+
+        # TXT start reads one snapshot: duration warning sees file text
+        # even though the editor is empty/stale.
+        source = tmp_path / "故事.txt"
+        source.write_text("檔案裡的晚安故事。", encoding="utf-8")
+        window._source_file = source
+        window.rights_var.set(True)
+        seen: list[str] = []
+        monkeypatch.setattr(
+            window, "_confirm_duration_match",
+            lambda text: seen.append(text) or False,
+        )
+        launched: list[dict] = []
+        monkeypatch.setattr(window, "_launch_job", lambda **kw: launched.append(kw))
+        window._start_new()
+        assert seen == ["檔案裡的晚安故事。"]
+        assert launched == []
+
+        # Prepared pronunciation job is reused (same persisted text and
+        # overrides), not silently replaced by a fresh import job.
+        monkeypatch.setattr(window, "_confirm_duration_match", lambda _t: True)
+        prepared = window.runner.prepare_pronunciation_review(
+            JobRequest(
+                SourceType.TXT, ProcessingMode.DIRECT, "檔案裡的晚安故事。",
+                source_path=str(source), rights_confirmed=True,
+                duration_min=int(window.duration_var.get()),
+                voice_id=window.voice_var.get(),
+                rate=float(window.rate_var.get()),
+            )
+        )
+        window._current_pronunciation_job_id = prepared.job_id
+        window._start_new()
+        assert launched[-1]["action"] == "synthesize_prepared"
+        assert launched[-1]["job_id"] == prepared.job_id
+        # File changed after review: snapshot hash differs, no reuse.
+        source.write_text("改過的檔案內容。", encoding="utf-8")
+        window._start_new()
+        assert launched[-1]["action"] == "run"
+        assert launched[-1]["request"].content == "改過的檔案內容。"
+    finally:
+        window._close()

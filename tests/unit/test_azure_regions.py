@@ -24,7 +24,7 @@ def test_region_display_marks_slugs_outside_curated_list():
     assert region_display("eastus") == "eastus｜美國東部・維吉尼亞"
     assert region_display("legacyregion") == f"legacyregion{UNKNOWN_REGION_SUFFIX}"
     assert region_display("  EASTUS ") == "eastus｜美國東部・維吉尼亞"
-    assert region_display("") == ""
+    assert region_display("") == "（未設定，請選擇）"
 
 
 def test_region_slug_round_trips_display_labels():
@@ -32,3 +32,4 @@ def test_region_slug_round_trips_display_labels():
         assert region_slug(label) == slug
     assert region_slug(f"legacyregion{UNKNOWN_REGION_SUFFIX}") == "legacyregion"
     assert region_slug("") == ""
+    assert region_slug("（未設定，請選擇）") == ""

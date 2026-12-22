@@ -131,10 +131,14 @@ class JobStore:
     def create_job(self, request: JobRequest, *, required_bytes: int = 0) -> JobManifest:
         request.validate_ready_for_processing()
         original_text = request.content
-        if request.source_type is SourceType.TXT:
+        if request.source_type is SourceType.TXT and not original_text:
             from app.imports.text_source import read_txt
 
             original_text = read_txt(request.source_path or "")
+        # A TXT request carrying content is the caller's read snapshot:
+        # fee preview, duration warning, and synthesis must all see the
+        # same text even if the source file changes after selection,
+        # so the snapshot wins over re-reading source_path here.
         if request.source_type in (SourceType.PASTE, SourceType.TXT) and not original_text:
             raise ValueError("imported text cannot be empty")
 

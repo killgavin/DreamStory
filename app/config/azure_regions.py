@@ -4,6 +4,7 @@ from __future__ import annotations
 
 
 UNKNOWN_REGION_SUFFIX = "（未在精選清單）"
+UNSET_REGION_LABEL = "（未設定，請選擇）"
 
 AZURE_REGION_CHOICES: tuple[tuple[str, str], ...] = (
     ("eastasia", "eastasia｜東亞・香港"),
@@ -29,7 +30,7 @@ def region_display(slug: str) -> str:
     """Return the dropdown label for a region slug; legacy slugs are marked."""
     normalized = slug.strip().lower()
     if not normalized:
-        return ""
+        return UNSET_REGION_LABEL
     for value, label in AZURE_REGION_CHOICES:
         if value == normalized:
             return label
@@ -39,7 +40,7 @@ def region_display(slug: str) -> str:
 def region_slug(display: str) -> str:
     """Return the region slug for a dropdown label (inverse of region_display)."""
     text = display.strip()
-    if not text:
+    if not text or text == UNSET_REGION_LABEL:
         return ""
     for value, label in AZURE_REGION_CHOICES:
         if label == text:

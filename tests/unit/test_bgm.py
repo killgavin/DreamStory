@@ -167,3 +167,51 @@ def test_manifest_music_cue_roundtrip_and_legacy() -> None:
     legacy = manifest.to_dict()
     legacy.pop("background_music_cue")
     assert JobManifest.from_dict(legacy).background_music_cue is None
+
+
+def test_bgm_streaming_failure_cleans_temps_and_preserves_target(tmp_path, monkeypatch):
+    import app.audio.bgm as bgm_module
+
+    target = tmp_path / "bgm.wav"
+    target.write_bytes(b"previous good bed")
+    real_open = wave.open
+
+    def failing_open(path, mode="rb", *args, **kwargs):
+        if mode == "wb":
+            raise OSError("disk full (injected)")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(bgm_module.wave, "open", failing_open)
+    try:
+        synthesize_bgm_wav(target, 5.0, seed="job-1")
+    except OSError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("injected failure must propagate")
+    assert target.read_bytes() == b"previous good bed"
+    assert not (tmp_path / "bgm.wav.float-tmp").exists()
+    assert not (tmp_path / "bgm.wav.wav-tmp").exists()
+
+    # Failure while assembling (float temp already created) also cleans.
+    monkeypatch.undo()
+    def failing_rhythm(_samples, _fractions):
+        raise OSError("write failed (injected)")
+
+    monkeypatch.setattr(bgm_module, "_apply_rhythm_stream", failing_rhythm)
+    try:
+        synthesize_bgm_wav(target, 5.0, seed="job-1")
+    except OSError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("injected failure must propagate")
+    assert target.read_bytes() == b"previous good bed"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["bgm.wav"]
+
+
+def test_bgm_long_bed_streams_without_temp_residue(tmp_path):
+    # Ten minutes exercises many streaming chunks and phase boundaries;
+    # the 100k-char E2E covers the full pipeline with BGM enabled.
+    target = synthesize_bgm_wav(tmp_path / "long.wav", 600.0, seed="job-long")
+    with wave.open(str(target), "rb") as audio:
+        assert abs(audio.getnframes() / 44_100 - 600.0) < 0.01
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["long.wav"]

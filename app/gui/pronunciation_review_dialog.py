@@ -519,7 +519,7 @@ class PronunciationReviewDialog:
             self._gemini_active = True
             gemini_verified = True
         elif provider == "azure":
-            if not messagebox.askyesno("Azure Speech 試聽費用確認", "本次試聽須確認 credentials 可用且新增費用為 NT$0；未知或超出額度請選否。確認後才會呼叫 Azure。", parent=self.window):
+            if not messagebox.askyesno("Azure Speech 試聽費用確認", "本次試聽須確認 credentials 可用且新增費用為 NT$0；未知或超出額度請選否。確認後才會呼叫 Azure。", parent=self.window, default="no"):
                 self.status_var.set("已取消 Azure 試聽；沒有送出請求。")
                 return
             if not self.azure_prepare():
@@ -622,6 +622,7 @@ class PronunciationReviewDialog:
                         "LLM 分析區塊授權",
                         f"用途：檢查多音字並提出注音候選\n目標主機：{host}\n區塊：{index}/{total}\n\n本次請求新增費用必須可核實為 NT$0。拒絕或取消不會送出後續區塊。\n\n區塊字數：{len(chunk.text)}",
                         parent=self.window,
+                        default="no",
                     )
                     ready, answer = waiter
                     if allowed:
@@ -661,6 +662,7 @@ class PronunciationReviewDialog:
                                 f"預估費用：{cost_text}\n"
                                 f"全篇重合成：{'是' if plan.requires_full_regeneration else '否'}\n\n繼續嗎？",
                                 parent=self.window,
+                                default="no",
                             )
                             if auth_ok:
                                 auth_ok = bool(self.azure_prepare())

@@ -122,7 +122,7 @@ def test_switching_from_mock_to_azure_persists_azure(monkeypatch, tmp_path):
 
     dialog._save()
 
-    assert dialog.provider_notice.get() == ""
+    assert "NT$0" in dialog.provider_notice.get()
     assert load_settings(dialog.paths.settings_file).tts.provider == "azure"
     assert len(saved) == 1
 
