@@ -37,7 +37,7 @@ from app.security.llm_credentials import (
 )
 from app.tts.errors import TTSError, network_error_category
 from app.security.gemini_credentials import GEMINI_ENVIRONMENT_VARIABLE
-from app.voice_samples.dialog import VoiceSampleDialog
+from app.voice_samples.dialog import VoiceSampleDialog, voice_sample_diag
 from app.tts.providers import GEMINI_VOICES, AzureTTSAdapter, AzureVoice, verify_gemini_api_key
 
 
@@ -743,12 +743,14 @@ class SettingsDialog:
             "gemini": self.gemini_voice.get().strip(),
             "azure": self.azure_voice_selected.get().strip(),
         }
+        voice_sample_diag(f"settings button clicked provider={provider}")
         existing = getattr(self, "_voice_sample_dialog", None)
         if (
             existing is not None
             and not existing._closed
             and existing.window.winfo_exists()
         ):
+            voice_sample_diag("reusing existing dialog, bring to front")
             existing.bring_to_front(current, provider=provider)
             return
         self._voice_sample_dialog = None
@@ -761,6 +763,11 @@ class SettingsDialog:
                 on_close=lambda: setattr(self, "_voice_sample_dialog", None),
             )
         except Exception as exc:
+            import traceback
+
+            voice_sample_diag(
+                "open failed:\n" + "".join(traceback.format_exception(exc))
+            )
             # A Tk callback exception only reaches stderr, invisible in
             # the GUI: the button would look dead. Surface it instead.
             self._voice_sample_dialog = None

@@ -14,9 +14,13 @@ window as transient to a withdrawn root (which left it unmapped).
 
 from __future__ import annotations
 
+import faulthandler
+import os
 import queue
 import sys
+import tempfile
 import threading
+import time
 import wave
 from pathlib import Path
 from tkinter import Canvas, StringVar, TclError, Toplevel, ttk
@@ -24,6 +28,30 @@ from tkinter import font as tkfont
 from typing import Callable
 
 from app.voice_samples.data import SAMPLE_TEXT, VoiceSample, voice_sections
+
+
+def voice_sample_log_path() -> Path:
+    """Diagnostic log for open-path hangs (Windows, 2026-12-23).
+
+    The dialog froze the whole app on the user's Windows machine with
+    no error, while Linux/Xvfb opens fine. Every open stage appends a
+    timestamped line here (flushed immediately), and a faulthandler
+    watchdog dumps all thread stacks here if the window has not been
+    shown within a few seconds, so a hang leaves evidence instead of
+    silence. The file lives in the system temp dir; nothing else is
+    written.
+    """
+    return Path(tempfile.gettempdir()) / "dreamstory-voice-samples.log"
+
+
+def voice_sample_diag(stage: str) -> None:
+    try:
+        with voice_sample_log_path().open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {stage}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        pass
 
 # Serializes the cancel-check + PlaySound start against SND_PURGE so a
 # worker that passed the cancel check cannot start playing after a stop
@@ -136,6 +164,41 @@ class VoiceSampleDialog:
         self._last_copied: tuple[str, str] | None = None
         self._closed = False
         self._parent = parent
+        self._last_wrap_width: int | None = None
+        self._watchdog_file = None
+        voice_sample_diag(
+            f"dialog init start standalone={standalone} provider={initial_provider}"
+        )
+        # If construction/show blocks the Tk main thread (the reported
+        # Windows freeze), dump every thread's stack into the log after
+        # 8s. Cancelled once the window is shown or closed.
+        try:
+            self._watchdog_file = voice_sample_log_path().open(
+                "a", encoding="utf-8"
+            )
+            faulthandler.dump_traceback_later(
+                8, repeat=False, file=self._watchdog_file, exit=False
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._watchdog_file = None
+        # Resolve the assets root and list sample files ONCE. The old
+        # per-row sample_path() called Path(__file__).resolve() plus
+        # is_file() 37 times during construction.
+        root = samples_root or voice_samples_dir()
+        self._samples_root_resolved = root
+        self._existing_samples: set[tuple[str, str]] = set()
+        for provider_name in ("gemini", "azure"):
+            try:
+                for entry in os.scandir(root / provider_name):
+                    if entry.name.endswith(".wav"):
+                        self._existing_samples.add(
+                            (provider_name, entry.name[: -len(".wav")])
+                        )
+            except OSError:
+                pass
+        voice_sample_diag(
+            f"samples scanned root={root} found={len(self._existing_samples)}"
+        )
 
         self.window = Toplevel(parent)
         self.window.title("聲線範例聆聽")
@@ -169,10 +232,6 @@ class VoiceSampleDialog:
         )
         intro.grid(row=0, column=0, sticky="ew")
         self._intro_label = intro
-        intro.bind(
-            "<Configure>",
-            lambda event: intro.configure(wraplength=max(40, event.width - 4)),
-        )
         hint = (
             "點「播放」聆聽；「選用此聲線」會帶回設定視窗，儲存設定後生效。"
             if on_select is not None
@@ -184,10 +243,6 @@ class VoiceSampleDialog:
         )
         status_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self._status_label = status_label
-        status_label.bind(
-            "<Configure>",
-            lambda event: status_label.configure(wraplength=max(40, event.width - 4)),
-        )
 
         content = self._content = ttk.Frame(self.window, padding=(12, 4, 12, 12))
         content.grid(row=1, column=0, sticky="nsew")
@@ -229,16 +284,21 @@ class VoiceSampleDialog:
             canvas.configure(yscrollcommand=scrollbar.set)
             rows_frame = ttk.Frame(canvas)
             rows_window = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
-            rows_frame.bind(
-                "<Configure>",
-                lambda _event, c=canvas: c.configure(scrollregion=c.bbox("all")),
-            )
-            canvas.bind(
-                "<Configure>",
-                lambda event, c=canvas, w=rows_window: c.itemconfigure(
-                    w, width=event.width
-                ),
-            )
+            # Same-value guards: configure->relayout->configure must
+            # terminate even if the platform re-fires Configure.
+            def _sync_scrollregion(_event, c=canvas):
+                region = c.bbox("all")
+                if region is not None and tuple(
+                    int(v) for v in str(c.cget("scrollregion")).split()
+                ) != tuple(region):
+                    c.configure(scrollregion=region)
+
+            def _sync_rows_width(event, c=canvas, w=rows_window):
+                if int(c.itemcget(w, "width")) != event.width:
+                    c.itemconfigure(w, width=event.width)
+
+            rows_frame.bind("<Configure>", _sync_scrollregion)
+            canvas.bind("<Configure>", _sync_rows_width)
             rows_frame.columnconfigure(0, weight=1)
             self._canvases[provider] = canvas
             self._scrollbars[provider] = scrollbar
@@ -274,12 +334,15 @@ class VoiceSampleDialog:
             )
             self._apply_scroll_tag(pane, tag)
 
+        voice_sample_diag("panes and rows built")
         footer = self._footer = ttk.Frame(self.window, padding=(12, 0, 12, 12))
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         ttk.Button(footer, text="關閉", command=self.close).grid(row=0, column=1, sticky="e")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<Configure>", self._on_window_configure)
         self._apply_minimum_size()
+        voice_sample_diag(f"minimum size applied {self._min_size}")
         self._poll_id = self.window.after(50, self._poll_callbacks)
         if initial_provider:
             self.window.after_idle(lambda: self.scroll_to_provider(initial_provider))
@@ -288,20 +351,51 @@ class VoiceSampleDialog:
         # behind the (same-width) settings window, so the button looks
         # dead. bring_to_front() already did this for reopens only.
         self.window.after_idle(self._show_window)
+        voice_sample_diag("dialog init done, show scheduled")
+
+    def _cancel_watchdog(self) -> None:
+        if self._watchdog_file is not None:
+            try:
+                faulthandler.cancel_dump_traceback_later()
+            except (RuntimeError, ValueError):
+                pass
+            try:
+                self._watchdog_file.close()
+            except OSError:
+                pass
+            self._watchdog_file = None
 
     def _show_window(self) -> None:
         if self._closed:
             return
+        voice_sample_diag("show window start")
         try:
             self.window.deiconify()
-            parent = self._parent
-            if parent is not None and parent.winfo_exists():
-                self.window.lift(parent)
-            else:
-                self.window.lift()
-            self.window.focus_force()
+            self.window.lift()
+            # focus_set, not focus_force: force can fight Windows
+            # foreground rules; the window is transient to settings.
+            self.window.focus_set()
         except TclError:
             pass
+        self._cancel_watchdog()
+        voice_sample_diag(
+            f"show window done geometry={self.window.geometry()} "
+            f"mapped={self.window.winfo_ismapped()}"
+        )
+
+    def _on_window_configure(self, event) -> None:
+        # Only the toplevel's own resize, only when width changed:
+        # updating intro/status wraplength cannot resize the window,
+        # so this cannot feed back into itself.
+        if event.widget is not self.window or self._closed:
+            return
+        if event.width == self._last_wrap_width or event.width <= 1:
+            return
+        self._last_wrap_width = event.width
+        wrap = max(40, event.width - 28)
+        for label in (self._intro_label, self._status_label):
+            if int(label.cget("wraplength")) != wrap:
+                label.configure(wraplength=wrap)
 
     def _apply_minimum_size(self) -> None:
         """Minimum size from real metrics (round-2 P2-01).
@@ -334,11 +428,12 @@ class VoiceSampleDialog:
             + 16  # buffer (font metrics differ slightly on Windows)
         )
         # Measure header/footer/rows as they will lay out at min width.
-        for label in self._desc_labels:
-            label.configure(wraplength=max(40, text_column - 4))
         for label in (self._intro_label, self._status_label):
             label.configure(wraplength=max(40, min_width - 28))
-        self.window.update_idletasks()
+        # No update_idletasks(): forcing a full layout/redraw of ~250
+        # widgets inside the button callback is another freeze
+        # suspect on Windows. winfo_req* computes requested sizes
+        # on demand without pumping the event loop.
         try:
             scaling = float(self.window.tk.call("tk", "scaling"))
         except (TclError, ValueError):
@@ -346,7 +441,7 @@ class VoiceSampleDialog:
         row_heights = sorted(row.winfo_reqheight() for row in self._rows)
         # Combined list height for both panes (split 3:2 by grid
         # weights), so neither pane collapses at the minimum size.
-        pane_list_height = max(2 * row_heights[0], int(100 * scaling))
+        pane_list_height = max(3 * row_heights[len(row_heights) // 2], int(160 * scaling))
         pane_headings = sum(
             heading.winfo_reqheight() + 8
             for heading in self._pane_headings.values()
@@ -416,7 +511,6 @@ class VoiceSampleDialog:
         canvas = self._canvases.get(key)
         if canvas is None:
             return
-        self.window.update_idletasks()
         canvas.yview_moveto(0.0)
 
     def refresh_current_voices(self, current_voices: dict[str, str]) -> None:
@@ -452,25 +546,27 @@ class VoiceSampleDialog:
         name_label.grid(row=0, column=0, sticky="w")
         self._name_labels[key] = name_label
         desc_label = ttk.Label(
-            text_frame, text=voice.description, foreground="#555555", wraplength=340
+            text_frame, text=voice.description, foreground="#555555"
         )
         desc_label.grid(row=1, column=0, sticky="ew")
         self._desc_labels.append(desc_label)
-        desc_label.bind(
-            "<Configure>",
-            lambda event, label=desc_label: label.configure(
-                wraplength=max(40, event.width - 4)
-            ),
-        )
+        # No per-label <Configure> wraplength handlers: 39 of them
+        # formed a configure->relayout->configure chain that is a
+        # prime suspect for the Windows main-thread freeze. Short
+        # descriptions do not need wrapping; intro/status wrap is
+        # updated once per window resize (guarded, see below).
         current_label = ttk.Label(row, text="")
         current_label.grid(row=0, column=1, sticky="e", padx=(8, 0))
         self._current_labels[key] = current_label
 
-        path = sample_path(voice.provider, voice.voice_id, self.samples_root)
+        has_sample = (
+            voice.provider,
+            voice.voice_id.replace(":", "_"),
+        ) in self._existing_samples
         play_button = ttk.Button(
             row,
-            text="播放" if path.is_file() else "無範例",
-            state="normal" if path.is_file() else "disabled",
+            text="播放" if has_sample else "無範例",
+            state="normal" if has_sample else "disabled",
             command=lambda v=voice: self._toggle_play(v),
         )
         play_button.grid(row=0, column=2, padx=(8, 0))
@@ -482,23 +578,18 @@ class VoiceSampleDialog:
         )
         select_button.grid(row=0, column=3, padx=(6, 0))
         self._select_buttons.append(select_button)
-        self._refresh_current_labels()
+        # Only this row's mark (was: refresh all rows per row, O(n^2)
+        # widget configures during construction).
+        current_label.configure(text=self._current_text(voice.provider, voice.voice_id))
+
+    def _current_text(self, provider: str, voice_id: str) -> str:
+        if self.on_select is not None:
+            return "目前選用" if self.current_voices.get(provider) == voice_id else ""
+        return "已複製" if self._last_copied == (provider, voice_id) else ""
 
     def _refresh_current_labels(self) -> None:
         for (provider, voice_id), label in self._current_labels.items():
-            if self.on_select is not None:
-                text = (
-                    "目前選用"
-                    if self.current_voices.get(provider) == voice_id
-                    else ""
-                )
-            else:
-                text = (
-                    "已複製"
-                    if self._last_copied == (provider, voice_id)
-                    else ""
-                )
-            label.configure(text=text)
+            label.configure(text=self._current_text(provider, voice_id))
 
     # -- playback ---------------------------------------------------------
     def _toggle_play(self, voice: VoiceSample) -> None:
@@ -602,6 +693,8 @@ class VoiceSampleDialog:
         if self._closed:
             return
         self._closed = True
+        voice_sample_diag("dialog close")
+        self._cancel_watchdog()
         self._stop_playback()
         if self._poll_id is not None:
             try:

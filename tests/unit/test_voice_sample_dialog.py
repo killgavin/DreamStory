@@ -432,3 +432,45 @@ def test_high_dpi_minimum_size_keeps_names_and_list_visible(scaling):
     finally:
         dialog.close()
         root.destroy()
+
+
+def test_open_writes_diag_stages_and_cancels_watchdog(tmp_path, monkeypatch):
+    """Windows freeze left no evidence; open stages must reach the log."""
+    import app.voice_samples.dialog as dialog_module
+
+    log = tmp_path / "voice-samples.log"
+    monkeypatch.setattr(dialog_module, "voice_sample_log_path", lambda: log)
+    root, dialog, _selected, _played = build_dialog()
+    try:
+        root.update_idletasks(); root.update()
+        text = log.read_text(encoding="utf-8")
+        for stage in (
+            "dialog init start",
+            "samples scanned",
+            "panes and rows built",
+            "minimum size applied",
+            "dialog init done",
+            "show window done",
+        ):
+            assert stage in text, stage
+        # Shown normally: the faulthandler watchdog is disarmed.
+        assert dialog._watchdog_file is None
+    finally:
+        dialog.close()
+        root.destroy()
+
+
+def test_resize_updates_wrap_without_configure_storm():
+    root, dialog, _selected, _played = build_dialog()
+    try:
+        root.deiconify()
+        dialog.window.geometry("900x800+0+0")
+        for _ in range(10):
+            root.update_idletasks(); root.update()
+        assert int(dialog._intro_label.cget("wraplength")) == 900 - 28
+        # Descriptions carry no wraplength feedback handlers.
+        for label in dialog._desc_labels:
+            assert not label.bind("<Configure>")
+    finally:
+        dialog.close()
+        root.destroy()
