@@ -14,13 +14,10 @@ window as transient to a withdrawn root (which left it unmapped).
 
 from __future__ import annotations
 
-import faulthandler
 import os
 import queue
 import sys
-import tempfile
 import threading
-import time
 import wave
 from pathlib import Path
 from tkinter import Canvas, StringVar, TclError, Toplevel, ttk
@@ -29,29 +26,6 @@ from typing import Callable
 
 from app.voice_samples.data import SAMPLE_TEXT, VoiceSample, voice_sections
 
-
-def voice_sample_log_path() -> Path:
-    """Diagnostic log for open-path hangs (Windows, 2026-12-23).
-
-    The dialog froze the whole app on the user's Windows machine with
-    no error, while Linux/Xvfb opens fine. Every open stage appends a
-    timestamped line here (flushed immediately), and a faulthandler
-    watchdog dumps all thread stacks here if the window has not been
-    shown within a few seconds, so a hang leaves evidence instead of
-    silence. The file lives in the system temp dir; nothing else is
-    written.
-    """
-    return Path(tempfile.gettempdir()) / "dreamstory-voice-samples.log"
-
-
-def voice_sample_diag(stage: str) -> None:
-    try:
-        with voice_sample_log_path().open("a", encoding="utf-8") as handle:
-            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {stage}\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError:
-        pass
 
 # Serializes the cancel-check + PlaySound start against SND_PURGE so a
 # worker that passed the cancel check cannot start playing after a stop
@@ -165,22 +139,6 @@ class VoiceSampleDialog:
         self._closed = False
         self._parent = parent
         self._last_wrap_width: int | None = None
-        self._watchdog_file = None
-        voice_sample_diag(
-            f"dialog init start standalone={standalone} provider={initial_provider}"
-        )
-        # If construction/show blocks the Tk main thread (the reported
-        # Windows freeze), dump every thread's stack into the log after
-        # 8s. Cancelled once the window is shown or closed.
-        try:
-            self._watchdog_file = voice_sample_log_path().open(
-                "a", encoding="utf-8"
-            )
-            faulthandler.dump_traceback_later(
-                8, repeat=False, file=self._watchdog_file, exit=False
-            )
-        except (OSError, RuntimeError, ValueError):
-            self._watchdog_file = None
         # Resolve the assets root and list sample files ONCE. The old
         # per-row sample_path() called Path(__file__).resolve() plus
         # is_file() 37 times during construction.
@@ -196,9 +154,6 @@ class VoiceSampleDialog:
                         )
             except OSError:
                 pass
-        voice_sample_diag(
-            f"samples scanned root={root} found={len(self._existing_samples)}"
-        )
 
         self.window = Toplevel(parent)
         self.window.title("聲線範例聆聽")
@@ -334,7 +289,6 @@ class VoiceSampleDialog:
             )
             self._apply_scroll_tag(pane, tag)
 
-        voice_sample_diag("panes and rows built")
         footer = self._footer = ttk.Frame(self.window, padding=(12, 0, 12, 12))
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
@@ -342,7 +296,6 @@ class VoiceSampleDialog:
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Configure>", self._on_window_configure)
         self._apply_minimum_size()
-        voice_sample_diag(f"minimum size applied {self._min_size}")
         self._poll_id = self.window.after(50, self._poll_callbacks)
         if initial_provider:
             self.window.after_idle(lambda: self.scroll_to_provider(initial_provider))
@@ -351,24 +304,10 @@ class VoiceSampleDialog:
         # behind the (same-width) settings window, so the button looks
         # dead. bring_to_front() already did this for reopens only.
         self.window.after_idle(self._show_window)
-        voice_sample_diag("dialog init done, show scheduled")
-
-    def _cancel_watchdog(self) -> None:
-        if self._watchdog_file is not None:
-            try:
-                faulthandler.cancel_dump_traceback_later()
-            except (RuntimeError, ValueError):
-                pass
-            try:
-                self._watchdog_file.close()
-            except OSError:
-                pass
-            self._watchdog_file = None
 
     def _show_window(self) -> None:
         if self._closed:
             return
-        voice_sample_diag("show window start")
         try:
             self.window.deiconify()
             self.window.lift()
@@ -377,11 +316,6 @@ class VoiceSampleDialog:
             self.window.focus_set()
         except TclError:
             pass
-        self._cancel_watchdog()
-        voice_sample_diag(
-            f"show window done geometry={self.window.geometry()} "
-            f"mapped={self.window.winfo_ismapped()}"
-        )
 
     def _on_window_configure(self, event) -> None:
         # Only the toplevel's own resize, only when width changed:
@@ -693,8 +627,6 @@ class VoiceSampleDialog:
         if self._closed:
             return
         self._closed = True
-        voice_sample_diag("dialog close")
-        self._cancel_watchdog()
         self._stop_playback()
         if self._poll_id is not None:
             try:

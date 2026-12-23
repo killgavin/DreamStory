@@ -434,27 +434,18 @@ def test_high_dpi_minimum_size_keeps_names_and_list_visible(scaling):
         root.destroy()
 
 
-def test_open_writes_diag_stages_and_cancels_watchdog(tmp_path, monkeypatch):
-    """Windows freeze left no evidence; open stages must reach the log."""
+def test_open_has_no_diag_log_or_watchdog(tmp_path, monkeypatch):
+    """Diagnostic log/watchdog were removed after the freeze was fixed."""
     import app.voice_samples.dialog as dialog_module
 
-    log = tmp_path / "voice-samples.log"
-    monkeypatch.setattr(dialog_module, "voice_sample_log_path", lambda: log)
+    assert not hasattr(dialog_module, "voice_sample_diag")
+    assert not hasattr(dialog_module, "voice_sample_log_path")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     root, dialog, _selected, _played = build_dialog()
     try:
         root.update_idletasks(); root.update()
-        text = log.read_text(encoding="utf-8")
-        for stage in (
-            "dialog init start",
-            "samples scanned",
-            "panes and rows built",
-            "minimum size applied",
-            "dialog init done",
-            "show window done",
-        ):
-            assert stage in text, stage
-        # Shown normally: the faulthandler watchdog is disarmed.
-        assert dialog._watchdog_file is None
+        assert not hasattr(dialog, "_watchdog_file")
+        assert list(tmp_path.glob("*.log")) == []
     finally:
         dialog.close()
         root.destroy()
