@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from app.models import DEFAULT_VOICE_ID
+from app.voice_samples.data import REMOVED_AZURE_VOICE_IDS
 
 
 class SettingsError(ValueError):
@@ -132,9 +133,14 @@ class TTSSettings:
         ):
             raise SettingsError("voice_candidates must contain non-empty voice IDs")
         candidates = tuple(dict.fromkeys(item.strip() for item in self.voice_candidates))
+        # Mainland-accent zh-CN voices removed 2026-12-23: drop them from
+        # stored candidates and fall back instead of synthesizing them.
+        candidates = tuple(c for c in candidates if c not in REMOVED_AZURE_VOICE_IDS)
         if not candidates:
-            candidates = (self.voice_id.strip(),)
+            candidates = (DEFAULT_VOICE_ID,)
         object.__setattr__(self, "voice_candidates", candidates)
+        if self.voice_id.strip() in REMOVED_AZURE_VOICE_IDS:
+            object.__setattr__(self, "voice_id", candidates[0])
         if isinstance(self.rate, bool) or not 0.8 <= float(self.rate) <= 1.0:
             raise SettingsError("rate must be between 0.80 and 1.00")
 

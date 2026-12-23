@@ -235,15 +235,15 @@ def test_voice_sample_window_singleton_parent_close_and_azure_sync(tmp_path, mon
         first._playing_key = ("azure", "zh-TW-YunJheNeural")
         # Removed-candidate residual: selected voice not in candidates
         # must sync back to the saved voice after _save().
-        dialog.azure_voice_selected.set("zh-CN-XiaoxiaoNeural")
+        dialog.azure_voice_selected.set("en-US-AvaMultilingualNeural")
         first.refresh_current_voices(
-            {"gemini": "Achernar", "azure": "zh-CN-XiaoxiaoNeural"}
+            {"gemini": "Achernar", "azure": "en-US-AvaMultilingualNeural"}
         )
-        xiaoxiao_label = first._current_labels[("azure", "zh-CN-XiaoxiaoNeural")]
+        xiaoxiao_label = first._current_labels[("azure", "en-US-AvaMultilingualNeural")]
         assert xiaoxiao_label.cget("text") == "目前選用"
         dialog._save()
         assert dialog.azure_voice_selected.get() == dialog.settings.tts.voice_id
-        assert dialog.azure_voice_selected.get() != "zh-CN-XiaoxiaoNeural"
+        assert dialog.azure_voice_selected.get() != "en-US-AvaMultilingualNeural"
         # P2-06: the already-open window syncs immediately, no reopen.
         assert first.current_voices["azure"] == dialog.settings.tts.voice_id
         assert xiaoxiao_label.cget("text") == "" 

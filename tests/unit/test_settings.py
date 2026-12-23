@@ -231,3 +231,24 @@ def test_existing_stored_rate_0_9_is_preserved(tmp_path):
     save_settings(loaded, path)
     assert load_settings(path).tts.rate == 0.9
     assert json.loads(path.read_text(encoding="utf-8"))["tts"]["rate"] == 0.9
+
+
+def test_removed_mainland_voices_fall_back_to_taiwan_voice():
+    settings = AppSettings.from_dict({
+        "schema_version": 3,
+        "tts": {
+            "voice_id": "zh-CN-XiaoxiaoNeural",
+            "voice_candidates": ["zh-CN-XiaoxiaoNeural", "zh-TW-YunJheNeural"],
+        },
+    })
+    assert settings.tts.voice_candidates == ("zh-TW-YunJheNeural",)
+    assert settings.tts.voice_id == "zh-TW-YunJheNeural"
+    only_removed = AppSettings.from_dict({
+        "schema_version": 3,
+        "tts": {
+            "voice_id": "zh-CN-YunxiNeural",
+            "voice_candidates": ["zh-CN-YunxiNeural"],
+        },
+    })
+    assert only_removed.tts.voice_id == only_removed.tts.voice_candidates[0]
+    assert "zh-CN" not in only_removed.tts.voice_id

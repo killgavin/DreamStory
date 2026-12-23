@@ -1,7 +1,7 @@
 """Voice catalogue for the sample-listening tool (no GUI, no app imports).
 
 Three sections: Gemini prebuilt voices, Azure Taiwan (zh-TW) voices, and
-other Azure Chinese candidates (zh-CN, mainland accent). Sample WAV files
+Azure multilingual voices speaking zh-TW (Taiwan accent). Sample WAV files
 live under ``assets/<provider>/`` next to this module, named after the
 voice id (``:`` becomes ``_``); a missing file simply disables playback.
 """
@@ -72,17 +72,29 @@ AZURE_TAIWAN_VOICES: tuple[tuple[str, str, str], ...] = (
     ("zh-TW-YunJheNeural", "YunJhe 雲哲", "男聲，臺灣華語"),
 )
 
-#: Other Azure Chinese candidates; all carry a mainland (zh-CN) accent.
-AZURE_OTHER_CHINESE_VOICES: tuple[tuple[str, str, str], ...] = (
-    ("zh-CN-XiaoxiaoNeural", "Xiaoxiao 曉曉", "女聲，大陸腔，活潑溫暖"),
-    ("zh-CN-XiaohanNeural", "Xiaohan 曉涵", "女聲，大陸腔，溫和抒情"),
-    ("zh-CN-XiaoyiNeural", "Xiaoyi 曉伊", "女聲，大陸腔，甜美年輕"),
-    ("zh-CN-YunxiNeural", "Yunxi 雲希", "男聲，大陸腔，年輕陽光"),
+#: Azure multilingual voices; synthesis wraps text in
+#: <lang xml:lang="zh-TW"> so they speak with a Taiwan accent
+#: (see build_azure_ssml). Mainland-accent zh-CN voices were removed
+#: 2026-12-23 at the user's request.
+AZURE_MULTILINGUAL_VOICES: tuple[tuple[str, str, str], ...] = (
+    ("en-US-AvaMultilingualNeural", "Ava", "女聲，多語臺灣腔"),
+    ("en-US-AndrewMultilingualNeural", "Andrew", "男聲，多語臺灣腔"),
+    ("en-US-EmmaMultilingualNeural", "Emma", "女聲，多語臺灣腔"),
+    ("en-US-BrianMultilingualNeural", "Brian", "男聲，多語臺灣腔"),
 )
+
+#: zh-CN voices removed 2026-12-23; stored settings referencing them
+#: fall back to a Taiwan voice instead of synthesizing mainland accent.
+REMOVED_AZURE_VOICE_IDS: frozenset[str] = frozenset({
+    "zh-CN-XiaoxiaoNeural",
+    "zh-CN-XiaohanNeural",
+    "zh-CN-XiaoyiNeural",
+    "zh-CN-YunxiNeural",
+})
 
 #: Backwards-compatible flat Azure list (Taiwan first, then candidates).
 AZURE_SAMPLE_VOICES: tuple[tuple[str, str, str], ...] = (
-    AZURE_TAIWAN_VOICES + AZURE_OTHER_CHINESE_VOICES
+    AZURE_TAIWAN_VOICES + AZURE_MULTILINGUAL_VOICES
 )
 
 
@@ -110,11 +122,11 @@ def voice_sections() -> tuple[VoiceSection, ...]:
             ),
         ),
         VoiceSection(
-            key="azure-cn",
-            title="Azure 其他中文候選（zh-CN，大陸腔，4）",
+            key="azure-multilingual",
+            title="Azure 多語聲線（臺灣腔，4）",
             voices=tuple(
                 VoiceSample("azure", voice_id, name, description)
-                for voice_id, name, description in AZURE_OTHER_CHINESE_VOICES
+                for voice_id, name, description in AZURE_MULTILINGUAL_VOICES
             ),
         ),
     )

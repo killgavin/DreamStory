@@ -92,7 +92,14 @@ def sample_path(provider: str, voice_id: str, root: Path | None = None) -> Path:
 
 
 class VoiceSampleDialog:
-    """Scrollable three-section voice list with play/stop and pick actions."""
+    """Voice list split into two independently scrolling panes.
+
+    Upper pane: Gemini (30). Lower pane: Azure (Taiwan 3 + other
+    Chinese 4, with sub-headings inside its scroll area). Pane titles
+    stay fixed; the wheel scrolls only the pane under the pointer.
+    Stacked vertically (not side by side) so the existing row layout
+    and high-DPI minimum width are preserved.
+    """
 
     def __init__(
         self,
@@ -184,46 +191,87 @@ class VoiceSampleDialog:
         content = self._content = ttk.Frame(self.window, padding=(12, 4, 12, 12))
         content.grid(row=1, column=0, sticky="nsew")
         content.columnconfigure(0, weight=1)
-        content.rowconfigure(0, weight=1)
-        canvas = Canvas(content, highlightthickness=0)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar = self._scrollbar = ttk.Scrollbar(content, orient="vertical", command=canvas.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        rows_frame = ttk.Frame(canvas)
-        rows_window = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
-        rows_frame.bind(
-            "<Configure>",
-            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda event: canvas.itemconfigure(rows_window, width=event.width),
-        )
-        self._canvas = canvas
-        self._rows_frame = rows_frame
-        self._scroll_tag = f"DreamStoryVoiceSamplesScroll{id(self)}"
-        self.window.bind_class(self._scroll_tag, "<MouseWheel>", self._scroll_rows)
-        self.window.bind_class(
-            self._scroll_tag, "<Button-4>", lambda _e: self._scroll_units(-3)
-        )
-        self.window.bind_class(
-            self._scroll_tag, "<Button-5>", lambda _e: self._scroll_units(3)
-        )
-        rows_frame.columnconfigure(0, weight=1)
+        # Gemini has 30 voices, Azure 7: give Gemini the larger share,
+        # but keep Azure tall enough to browse without much scrolling.
+        content.rowconfigure(0, weight=3)
+        content.rowconfigure(1, weight=2)
 
-        row_index = 0
-        for section in voice_sections():
-            heading = ttk.Label(rows_frame, text=section.title)
-            heading.grid(row=row_index, column=0, sticky="w", pady=(10, 4))
-            self._section_headings[section.key] = heading
-            row_index += 1
-            for voice in section.voices:
-                self._add_row(rows_frame, row_index, voice)
-                row_index += 1
-        # Wheel scrolling must work over every child (names, descriptions,
-        # buttons, canvas), not just the row frames.
-        self._apply_scroll_tag(self.window)
+        sections = voice_sections()
+        self._canvases: dict[str, Canvas] = {}
+        self._scrollbars: dict[str, ttk.Scrollbar] = {}
+        self._rows_frames: dict[str, ttk.Frame] = {}
+        self._pane_headings: dict[str, ttk.Label] = {}
+        self._scroll_tags: dict[str, str] = {}
+        panes = (
+            ("gemini", "Gemini 預建聲線（30）", (sections[0],), False),
+            ("azure", "Azure 聲線（7）", sections[1:], True),
+        )
+        for pane_row, (provider, title, pane_sections, sub_headings) in enumerate(panes):
+            pane = ttk.Frame(content)
+            pane.grid(row=pane_row, column=0, sticky="nsew",
+                      pady=(0, 6) if pane_row == 0 else (6, 0))
+            pane.columnconfigure(0, weight=1)
+            pane.rowconfigure(1, weight=1)
+            # Fixed pane title: outside the canvas, never scrolls away.
+            heading = ttk.Label(pane, text=title)
+            heading.grid(row=0, column=0, sticky="w", pady=(4, 4))
+            self._pane_headings[provider] = heading
+            if not sub_headings:
+                self._section_headings[pane_sections[0].key] = heading
+
+            # height=1: requested height must not fight the 3:2 grid
+            # weights that divide space between the two panes.
+            canvas = Canvas(pane, highlightthickness=0, height=1)
+            canvas.grid(row=1, column=0, sticky="nsew")
+            scrollbar = ttk.Scrollbar(pane, orient="vertical", command=canvas.yview)
+            scrollbar.grid(row=1, column=1, sticky="ns")
+            canvas.configure(yscrollcommand=scrollbar.set)
+            rows_frame = ttk.Frame(canvas)
+            rows_window = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+            rows_frame.bind(
+                "<Configure>",
+                lambda _event, c=canvas: c.configure(scrollregion=c.bbox("all")),
+            )
+            canvas.bind(
+                "<Configure>",
+                lambda event, c=canvas, w=rows_window: c.itemconfigure(
+                    w, width=event.width
+                ),
+            )
+            rows_frame.columnconfigure(0, weight=1)
+            self._canvases[provider] = canvas
+            self._scrollbars[provider] = scrollbar
+            self._rows_frames[provider] = rows_frame
+
+            row_index = 0
+            for section in pane_sections:
+                if sub_headings:
+                    sub = ttk.Label(rows_frame, text=section.title)
+                    sub.grid(row=row_index, column=0, sticky="w", pady=(10, 4))
+                    self._section_headings[section.key] = sub
+                    row_index += 1
+                for voice in section.voices:
+                    self._add_row(rows_frame, row_index, voice)
+                    row_index += 1
+
+            # One bind tag per pane so the wheel scrolls only the pane
+            # under the pointer; applied to every child (names,
+            # descriptions, buttons, canvas), not just row frames.
+            tag = f"DreamStoryVoiceSamplesScroll{provider}{id(self)}"
+            self._scroll_tags[provider] = tag
+            self.window.bind_class(
+                tag, "<MouseWheel>",
+                lambda event, p=provider: self._scroll_rows(p, event),
+            )
+            self.window.bind_class(
+                tag, "<Button-4>",
+                lambda _e, p=provider: self._scroll_units(p, -3),
+            )
+            self.window.bind_class(
+                tag, "<Button-5>",
+                lambda _e, p=provider: self._scroll_units(p, 3),
+            )
+            self._apply_scroll_tag(pane, tag)
 
         footer = self._footer = ttk.Frame(self.window, padding=(12, 0, 12, 12))
         footer.grid(row=2, column=0, sticky="ew")
@@ -259,7 +307,7 @@ class VoiceSampleDialog:
             + max(measure("目前選用"), measure("已複製"))
             + max(button.winfo_reqwidth() for button in self._play_buttons.values())
             + max(button.winfo_reqwidth() for button in self._select_buttons)
-            + self._scrollbar.winfo_reqwidth()
+            + self._scrollbars["gemini"].winfo_reqwidth()
             + 24  # content padding
             + 8   # row padding
             + 22  # gaps between text/mark/buttons
@@ -276,12 +324,20 @@ class VoiceSampleDialog:
         except (TclError, ValueError):
             scaling = 1.333
         row_heights = sorted(row.winfo_reqheight() for row in self._rows)
-        list_height = max(3 * row_heights[0], int(160 * scaling))
+        # Combined list height for both panes (split 3:2 by grid
+        # weights), so neither pane collapses at the minimum size.
+        pane_list_height = max(2 * row_heights[0], int(100 * scaling))
+        pane_headings = sum(
+            heading.winfo_reqheight() + 8
+            for heading in self._pane_headings.values()
+        )
         min_height = (
             self._header.winfo_reqheight()
             + self._footer.winfo_reqheight()
             + 16  # content vertical padding
-            + list_height
+            + 12  # gap between panes
+            + pane_headings
+            + 2 * pane_list_height
         )
         min_height = min(
             min_height, max(380, self.window.winfo_screenheight() - 80)
@@ -297,38 +353,40 @@ class VoiceSampleDialog:
         self.window.geometry(f"{width}x{height}")
 
     # -- scrolling ------------------------------------------------------
-    def _apply_scroll_tag(self, widget) -> None:
+    def _apply_scroll_tag(self, widget, tag: str) -> None:
         try:
             tags = widget.bindtags()
         except TclError:
             return
-        if self._scroll_tag not in tags:
-            widget.bindtags((self._scroll_tag, *tags))
+        if tag not in tags:
+            widget.bindtags((tag, *tags))
         for child in widget.winfo_children():
-            self._apply_scroll_tag(child)
+            self._apply_scroll_tag(child, tag)
 
-    def _scroll_units(self, steps: int):
-        self._canvas.yview_scroll(steps, "units")
+    def _scroll_units(self, provider: str, steps: int):
+        self._canvases[provider].yview_scroll(steps, "units")
         return "break"
 
-    def _scroll_rows(self, event):
+    def _scroll_rows(self, provider: str, event):
         steps = -int(event.delta / 120)
         if steps == 0 and event.delta:
             steps = 1 if event.delta < 0 else -1
-        return self._scroll_units(steps)
+        return self._scroll_units(provider, steps)
 
     def scroll_to_provider(self, provider: str) -> None:
-        """Position the list at the given provider's section."""
+        """Bring the given provider's pane to its top (directly visible).
+
+        Both panes are always on screen now, so positioning means
+        resetting that pane's own scroll to the first voice.
+        """
         if self._closed:
             return
-        key = "gemini" if provider == "gemini" else "azure-tw"
-        heading = self._section_headings.get(key)
-        if heading is None:
+        key = "gemini" if provider == "gemini" else "azure"
+        canvas = self._canvases.get(key)
+        if canvas is None:
             return
         self.window.update_idletasks()
-        total = self._rows_frame.winfo_height()
-        if total > 0:
-            self._canvas.yview_moveto(max(0.0, heading.winfo_y() / total))
+        canvas.yview_moveto(0.0)
 
     def refresh_current_voices(self, current_voices: dict[str, str]) -> None:
         """Sync 'currently selected' marks in place (no raise/scroll)."""
@@ -522,11 +580,12 @@ class VoiceSampleDialog:
             except TclError:
                 pass
             self._poll_id = None
-        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            try:
-                self.window.unbind_class(self._scroll_tag, sequence)
-            except TclError:
-                pass
+        for tag in self._scroll_tags.values():
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    self.window.unbind_class(tag, sequence)
+                except TclError:
+                    pass
         try:
             self.window.destroy()
         except TclError:

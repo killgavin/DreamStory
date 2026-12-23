@@ -174,3 +174,23 @@ def test_azure_adapter_without_key_fails_before_network(tmp_path):
 def test_tts_contract_rejects_rate_outside_allowed_bounds(rate):
     with pytest.raises(ValueError, match="rate"):
         TTSRequest("故事", rate=rate)
+
+
+def test_azure_ssml_multilingual_voice_wraps_lang_zh_tw():
+    ns = "{http://www.w3.org/2001/10/synthesis}"
+    multi = TTSRequest(
+        "夜裡的風", provider=TTSProvider.AZURE,
+        voice_id="en-US-AvaMultilingualNeural", rate=0.8,
+    )
+    ssml = build_azure_ssml(multi)
+    lang = ET.fromstring(ssml).find(f"{ns}voice/{ns}lang")
+    assert lang is not None and lang.attrib == {"{http://www.w3.org/XML/1998/namespace}lang": "zh-TW"}
+    prosody = lang.find(f"{ns}prosody")
+    assert prosody is not None and prosody.text == "夜裡的風"
+    assert prosody.attrib["rate"] == "-20%"
+    # Plain zh-TW voices get no lang wrapper (legacy form unchanged).
+    plain = TTSRequest(
+        "夜裡的風", provider=TTSProvider.AZURE,
+        voice_id="zh-TW-YunJheNeural", rate=0.8,
+    )
+    assert "<lang" not in build_azure_ssml(plain)

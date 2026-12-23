@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from app.voice_samples.data import (
-    AZURE_OTHER_CHINESE_VOICES,
+    AZURE_MULTILINGUAL_VOICES,
     AZURE_TAIWAN_VOICES,
     GEMINI_VOICES,
     GEMINI_VOICE_DESCRIPTIONS,
@@ -27,9 +27,9 @@ def test_gemini_voices_are_official_thirty_with_descriptions():
         assert english and chinese
 
 
-def test_sections_are_gemini30_taiwan3_other_chinese4():
+def test_sections_are_gemini30_taiwan3_multilingual4():
     sections = voice_sections()
-    assert [section.key for section in sections] == ["gemini", "azure-tw", "azure-cn"]
+    assert [section.key for section in sections] == ["gemini", "azure-tw", "azure-multilingual"]
     assert [len(section.voices) for section in sections] == [30, 3, 4]
     assert [v.voice_id for v in sections[1].voices] == [
         "zh-TW-HsiaoChenNeural",
@@ -37,14 +37,16 @@ def test_sections_are_gemini30_taiwan3_other_chinese4():
         "zh-TW-YunJheNeural",
     ]
     assert [v.voice_id for v in sections[2].voices] == [
-        "zh-CN-XiaoxiaoNeural",
-        "zh-CN-XiaohanNeural",
-        "zh-CN-XiaoyiNeural",
-        "zh-CN-YunxiNeural",
+        "en-US-AvaMultilingualNeural",
+        "en-US-AndrewMultilingualNeural",
+        "en-US-EmmaMultilingualNeural",
+        "en-US-BrianMultilingualNeural",
     ]
-    # Mainland-accent candidates must say so in their description.
-    assert all("大陸腔" in v.description for v in sections[2].voices)
-    assert len(AZURE_TAIWAN_VOICES) == 3 and len(AZURE_OTHER_CHINESE_VOICES) == 4
+    # No mainland-accent voices anywhere in the catalogue.
+    assert all("zh-CN" not in v.voice_id and "大陸腔" not in v.description
+               for s in sections for v in s.voices)
+    assert all("多語臺灣腔" in v.description for v in sections[2].voices)
+    assert len(AZURE_TAIWAN_VOICES) == 3 and len(AZURE_MULTILINGUAL_VOICES) == 4
 
 
 def test_bundled_samples_complete_for_all_sections():
@@ -56,7 +58,7 @@ def test_bundled_samples_complete_for_all_sections():
             assert handle.getnchannels() == 1
             assert handle.getframerate() == 16000
             assert handle.getnframes() > 0
-    # Azure samples (zh-TW 3 + zh-CN 4) are bundled too, same format.
+    # Azure samples (zh-TW 3 + multilingual 4) are bundled too, same format.
     for section in voice_sections()[1:]:
         for voice in section.voices:
             path = sample_path(voice.provider, voice.voice_id)
@@ -106,10 +108,10 @@ def test_dialog_marks_current_disables_missing_and_routes_selection():
         dialog._select(gemini_voice)
         azure_voice = next(
             v for s in voice_sections() for v in s.voices
-            if v.voice_id == "zh-CN-XiaoxiaoNeural"
+            if v.voice_id == "en-US-AvaMultilingualNeural"
         )
         dialog._select(azure_voice)
-        assert selected == [("gemini", "Sulafat"), ("azure", "zh-CN-XiaoxiaoNeural")]
+        assert selected == [("gemini", "Sulafat"), ("azure", "en-US-AvaMultilingualNeural")]
 
         achernar = next(
             v for s in voice_sections() for v in s.voices if v.voice_id == "Achernar"
@@ -227,9 +229,50 @@ def test_scroll_tag_covers_buttons_labels_and_canvas():
     root, dialog, _s, _p = build_dialog()
     try:
         button = dialog._play_buttons[("gemini", "Achernar")]
-        assert dialog._scroll_tag in button.bindtags()
-        assert dialog._scroll_tag in dialog._canvas.bindtags()
-        assert dialog._scroll_tag in dialog._current_labels[("gemini", "Achernar")].bindtags()
+        assert dialog._scroll_tags["gemini"] in button.bindtags()
+        assert dialog._scroll_tags["gemini"] in dialog._canvases["gemini"].bindtags()
+        assert dialog._scroll_tags["gemini"] in dialog._current_labels[("gemini", "Achernar")].bindtags()
+        azure_button = dialog._play_buttons[("azure", "zh-TW-YunJheNeural")]
+        assert dialog._scroll_tags["azure"] in azure_button.bindtags()
+        assert dialog._scroll_tags["gemini"] not in azure_button.bindtags()
+    finally:
+        dialog.close()
+        root.destroy()
+
+
+def test_gemini_and_azure_panes_scroll_independently():
+    root, dialog, _s, _p = build_dialog()
+    try:
+        root.update_idletasks()
+        root.update()
+        gemini_canvas = dialog._canvases["gemini"]
+        azure_canvas = dialog._canvases["azure"]
+        assert gemini_canvas is not azure_canvas
+        # Both pane titles are fixed outside their canvases.
+        for provider in ("gemini", "azure"):
+            heading = dialog._pane_headings[provider]
+            assert heading.master is not dialog._rows_frames[provider]
+        # Azure sub-headings live inside the Azure scroll area.
+        assert dialog._section_headings["azure-tw"].master is dialog._rows_frames["azure"]
+        assert dialog._section_headings["azure-multilingual"].master is dialog._rows_frames["azure"]
+
+        azure_before = azure_canvas.yview()
+        dialog._scroll_units("gemini", 10)
+        root.update_idletasks()
+        assert gemini_canvas.yview()[0] > 0
+        assert azure_canvas.yview() == azure_before
+
+        gemini_before = gemini_canvas.yview()
+        dialog._scroll_units("azure", 10)
+        root.update_idletasks()
+        assert azure_canvas.yview()[0] > azure_before[0]
+        assert gemini_canvas.yview() == gemini_before
+
+        # Azure entry positioning resets only the Azure pane to its top.
+        dialog.scroll_to_provider("azure")
+        root.update_idletasks()
+        assert azure_canvas.yview()[0] == 0
+        assert gemini_canvas.yview() == gemini_before
     finally:
         dialog.close()
         root.destroy()
@@ -380,11 +423,12 @@ def test_high_dpi_minimum_size_keeps_names_and_list_visible(scaling):
         dialog.window.geometry(f"{min_width}x{min_height}")
         root.update_idletasks()
         root.update()
-        for key in [("gemini", "Achernar"), ("azure", "zh-CN-XiaoxiaoNeural")]:
+        for key in [("gemini", "Achernar"), ("azure", "en-US-AvaMultilingualNeural")]:
             label = dialog._name_labels[key]
             assert label.winfo_width() >= label.winfo_reqwidth() - 2, key
-        # List area must hold several rows, not collapse to a few px.
-        assert dialog._canvas.winfo_height() >= 120
+        # Each pane's list area must hold real rows, not collapse.
+        for provider in ("gemini", "azure"):
+            assert dialog._canvases[provider].winfo_height() >= 100, provider
     finally:
         dialog.close()
         root.destroy()

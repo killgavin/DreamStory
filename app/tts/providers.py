@@ -115,6 +115,10 @@ def tts_cache_key(request: TTSRequest, adapter_version: str = ADAPTER_VERSION) -
     pronunciation_digest = canonical_pronunciation_digest(
         request.pronunciation_overrides, request.pronunciation_transform_version
     )
+    if request.provider is TTSProvider.AZURE and "Multilingual" in request.voice_id:
+        # Multilingual voices synthesize under <lang xml:lang="zh-TW">;
+        # part of audio identity so pre-lang cached audio is never reused.
+        payload["azure_lang"] = "zh-TW"
     if request.provider is TTSProvider.GEMINI:
         # Model + style version are part of Gemini audio identity; legacy
         # mock/Azure keys stay byte-for-byte identical without them.
@@ -286,6 +290,15 @@ def build_azure_ssml(request: TTSRequest) -> str:
         root_attrs["xmlns:mstts"] = "https://www.w3.org/2001/mstts"
     root = Element("speak", root_attrs)
     voice = SubElement(root, "voice", {"name": request.voice_id})
+    # Multilingual voices default to their primary locale (en-US);
+    # <lang xml:lang="zh-TW"> makes them speak Taiwan-accent Mandarin.
+    # Order matches the sample generation: voice > lang > prosody.
+    # Plain zh-TW voices need no lang wrapper.
+    text_parent = (
+        SubElement(voice, "lang", {"xml:lang": "zh-TW"})
+        if "Multilingual" in request.voice_id
+        else voice
+    )
     for kind, value in silences:
         # 統一停頓契約：有句級 span 時 Sentenceboundary-exact 明確輸出
         # 0ms（句停由 span 的 <break> 承擔），不靠省略推定預設值。
@@ -301,7 +314,7 @@ def build_azure_ssml(request: TTSRequest) -> str:
         key=lambda item: (item.start, item.end),
     )
     if not request.prosody_spans:
-        prosody = SubElement(voice, "prosody", {"rate": f"{rate_percent:+d}%", "pitch": pitch})
+        prosody = SubElement(text_parent, "prosody", {"rate": f"{rate_percent:+d}%", "pitch": pitch})
         _fill_prosody_text(prosody, request.text, 0, active)
         return tostring(root, encoding="unicode", short_empty_elements=True)
     cursor = 0
@@ -342,10 +355,10 @@ def build_azure_ssml(request: TTSRequest) -> str:
         }
         if contour:
             attrs["contour"] = contour
-        prosody = SubElement(voice, "prosody", attrs)
+        prosody = SubElement(text_parent, "prosody", attrs)
         _fill_prosody_text(prosody, request.text[start:end], start, active)
         if pause_ms and end < len(request.text):
-            SubElement(voice, "break", {"time": f"{pause_ms}ms"})
+            SubElement(text_parent, "break", {"time": f"{pause_ms}ms"})
     return tostring(root, encoding="unicode", short_empty_elements=True)
 
 
