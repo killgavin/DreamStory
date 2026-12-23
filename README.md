@@ -67,6 +67,30 @@ py -3.12 -m venv .venv
 
 設定檔 v1/v2 會在載入時遷移非機密偏好至 v3；舊 Azure Region 環境變數的有效值會一次遷移至設定檔中的 `tts.region`，但環境變數本身不會被刪除。舊 Credential Manager 值保持在作業系統，不會被本程式讀取、寫入、清除或遷移。使用者層環境變數可供同一 Windows 使用者執行的程序讀取。
 
+## CLI 模式（不開 GUI）
+
+臨時需要故事＋配音時可用命令列，流程與 GUI 相同（規劃→寫作→審查修正→配音含背景音樂），設定讀同一份設定檔（provider、聲線、金鑰環境變數、背景音樂），不另存一份。
+
+不加參數逐一詢問（Oracle imp/exp 風格，每題 Enter 用預設值）：
+
+```powershell
+.venv\Scripts\python.exe -m app.cli
+```
+
+加參數一行跑完（批次檔可用；缺的值在終端會再詢問，無終端時只有 `--topic` 必填）：
+
+```powershell
+.venv\Scripts\python.exe -m app.cli --mode idiom-bedtime --topic 刻舟求劍 --minutes 10 --tts
+.venv\Scripts\python.exe -m app.cli --topic 狐狸和月亮 --no-tts
+.venv\Scripts\python.exe -m app.cli --topic 狐狸和月亮 --provider azure --voice zh-TW-YunJheNeural --yes
+```
+
+- `--mode`：`original`（原創睡前故事）／`idiom`（成語典故故事）／`idiom-bedtime`（成語睡前故事）。
+- `--provider`／`--voice`／`--rate`／`--output-dir` 只覆蓋本次執行，不寫回設定檔。
+- 費用確認與 GUI 相同：遠端 LLM 與 Azure F0 先確認，Gemini 付費在草稿完成後以實際快取未命中次數確認；`--yes` 跳過全部確認供批次使用。取消語音時故事文字仍會保存。
+- 完成後印出故事文字（`.txt`，與音檔同資料夾）與 MP3 路徑；`--print-story` 另印全文。錯誤訊息印到 stderr，exit code 非零（Ctrl+C 為 130）。
+- 也可以 `pip install -e .` 後用 `dreamstory-cli` 指令；要打包成 exe 用 `tools/dreamstory_cli.py`（console 版，指令見該檔開頭），GUI 的 `DreamStory.spec` 不受影響。
+
 ## 驗證與打包
 
 ```powershell
