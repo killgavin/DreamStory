@@ -129,6 +129,7 @@ class SettingsDialog:
         self.test_events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.testing = False
         self._closed = False
+        self._voice_sample_dialog: VoiceSampleDialog | None = None
         self._available_voices: tuple[AzureVoice, ...] = ()
 
         self.base_url = StringVar(value=settings.llm.base_url)
@@ -708,26 +709,49 @@ class SettingsDialog:
         """
 
         def on_select(selected_provider: str, voice_id: str) -> None:
+            # Cross-provider picks update the hidden section; say so, or
+            # the user sees no change on the visible settings page.
+            note = (
+                ""
+                if selected_provider == self.azure_provider.get()
+                else "（目前畫面顯示的是另一供應商，切換後可見）"
+            )
             if selected_provider == "gemini":
                 self.gemini_voice.set(voice_id)
-                self.status.set(f"Gemini 聲線已選用 {voice_id}；按「儲存設定」後生效。")
+                self.status.set(
+                    f"Gemini 聲線已選用 {voice_id}；按「儲存設定」後生效。{note}"
+                )
             else:
                 self.azure_voice_selected.set(voice_id)
-                current_candidates = {
+                current_candidates = [
                     self.candidate_voice_list.get(index)
                     for index in range(self.candidate_voice_list.size())
-                }
+                ]
                 if voice_id not in current_candidates:
                     self.candidate_voice_list.insert("end", voice_id)
-                self.status.set(f"Azure 聲線已選用 {voice_id}；按「儲存設定」後生效。")
+                    current_candidates.append(voice_id)
+                index = current_candidates.index(voice_id)
+                self.candidate_voice_list.selection_clear(0, "end")
+                self.candidate_voice_list.selection_set(index)
+                self.candidate_voice_list.see(index)
+                self.status.set(
+                    f"Azure 聲線已選用 {voice_id}；按「儲存設定」後生效。{note}"
+                )
 
-        VoiceSampleDialog(
+        current = {
+            "gemini": self.gemini_voice.get().strip(),
+            "azure": self.azure_voice_selected.get().strip(),
+        }
+        existing = getattr(self, "_voice_sample_dialog", None)
+        if existing is not None and not existing._closed:
+            existing.bring_to_front(current, provider=provider)
+            return
+        self._voice_sample_dialog = VoiceSampleDialog(
             self.window,
-            current_voices={
-                "gemini": self.gemini_voice.get().strip(),
-                "azure": self.azure_voice_selected.get().strip(),
-            },
+            current_voices=current,
             on_select=on_select,
+            initial_provider=provider,
+            on_close=lambda: setattr(self, "_voice_sample_dialog", None),
         )
 
     def _verify_gemini_key(self) -> None:
@@ -864,11 +888,22 @@ class SettingsDialog:
             self.status.set("設定未儲存；請檢查環境變數名稱、時長清單、聲線候選與其他欄位。")
             return
         self.settings = updated
+        # Keep in-memory selections in sync with what was saved (e.g. a
+        # removed Azure candidate falls back; the sample window's
+        # "currently selected" mark must not keep the stale voice).
+        if getattr(self, "azure_voice_selected", None) is not None:
+            self.azure_voice_selected.set(updated.tts.voice_id)
         self.on_saved(updated)
         self.status.set("一般設定已儲存；API Key 仍只保存在 Windows 使用者環境變數。")
 
     def _close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
         self._closed = True
+        child = getattr(self, "_voice_sample_dialog", None)
+        if child is not None:
+            child.close()  # stops playback before the parent goes away
+            self._voice_sample_dialog = None
         self.window.unbind_class(self._scroll_binding_tag, "<MouseWheel>")
         self.window.destroy()
 

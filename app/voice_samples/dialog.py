@@ -4,33 +4,59 @@ Embedded mode (``on_select`` given): picking a voice routes it back to the
 host. Standalone mode (``on_select=None``): picking copies the voice ID to
 the clipboard and shows it. Playback uses winsound on Windows; voices
 without a bundled sample keep their row with playback disabled.
+
+Lifecycle notes (round-1 review fixes): ``close()`` is idempotent, every
+playback request carries a generation token so a stale worker can never
+clear a newer request's state, worker callbacks reach Tk only through a
+queue polled on the main thread, and standalone mode does not bind the
+window as transient to a withdrawn root (which left it unmapped).
 """
 
 from __future__ import annotations
 
+import queue
 import sys
 import threading
+import wave
 from pathlib import Path
 from tkinter import Canvas, StringVar, TclError, Toplevel, ttk
+from tkinter import font as tkfont
 from typing import Callable
 
 from app.voice_samples.data import SAMPLE_TEXT, VoiceSample, voice_sections
 
+# Serializes the cancel-check + PlaySound start against SND_PURGE so a
+# worker that passed the cancel check cannot start playing after a stop
+# (TOCTOU). Playback itself is asynchronous; the worker waits out the
+# file duration interruptibly instead of holding the lock.
+_playback_lock = threading.Lock()
+
 
 def play_sample_audio(path: Path, cancel_event: threading.Event) -> None:
     """Play a sample WAV in the worker thread unless cancelled (Windows)."""
-    if cancel_event.is_set():
-        return
     import winsound
 
-    winsound.PlaySound(str(path), winsound.SND_FILENAME)
+    with _playback_lock:
+        if cancel_event.is_set():
+            return
+        winsound.PlaySound(
+            str(path), winsound.SND_FILENAME | winsound.SND_ASYNC
+        )
+    try:
+        with wave.open(str(path), "rb") as handle:
+            duration = handle.getnframes() / float(handle.getframerate())
+    except (OSError, wave.Error, ZeroDivisionError):
+        duration = 0.0
+    if cancel_event.wait(timeout=duration):
+        stop_sample_audio()
 
 
 def stop_sample_audio() -> None:
     """Stop active sample playback without touching Tk state (Windows)."""
     import winsound
 
-    winsound.PlaySound(None, winsound.SND_PURGE)
+    with _playback_lock:
+        winsound.PlaySound(None, winsound.SND_PURGE)
 
 
 def voice_samples_dir() -> Path:
@@ -59,29 +85,50 @@ class VoiceSampleDialog:
         *,
         current_voices: dict[str, str] | None = None,
         on_select: Callable[[str, str], None] | None = None,
+        on_close: Callable[[], None] | None = None,
+        standalone: bool = False,
+        initial_provider: str | None = None,
         samples_root: Path | None = None,
         audio_player: Callable[[Path, threading.Event], None] | None = None,
         audio_stopper: Callable[[], None] | None = None,
     ) -> None:
         self.current_voices = dict(current_voices or {})
         self.on_select = on_select
+        self.on_close = on_close
+        self.standalone = standalone
         self.samples_root = samples_root
         self.audio_player = audio_player or play_sample_audio
         self.audio_stopper = audio_stopper or stop_sample_audio
         self._playing_key: tuple[str, str] | None = None
         self._cancel_event = threading.Event()
+        self._generation = 0
+        self._callbacks: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._poll_id: str | None = None
         self._play_buttons: dict[tuple[str, str], ttk.Button] = {}
         self._current_labels: dict[tuple[str, str], ttk.Label] = {}
+        self._section_headings: dict[str, ttk.Label] = {}
+        self._last_copied: tuple[str, str] | None = None
         self._closed = False
 
         self.window = Toplevel(parent)
         self.window.title("聲線範例聆聽")
-        self.window.transient(parent)
+        if not standalone:
+            self.window.transient(parent)
         self.window.resizable(True, True)
-        width = min(680, max(500, self.window.winfo_screenwidth() - 80))
+        # Minimum width follows the actual font metrics so high-DPI
+        # scaling cannot squeeze names/descriptions into truncation.
+        measure = tkfont.nametofont("TkDefaultFont").measure
+        text_width = max(
+            measure(voice.display_name)
+            for section in voice_sections()
+            for voice in section.voices
+        )
+        min_width = text_width + measure("目前選用") + measure("選用此聲線") + 160
+        width = min(760, max(min_width, self.window.winfo_screenwidth() - 80))
+        width = max(width, min_width)
         height = min(800, max(440, self.window.winfo_screenheight() - 80))
         self.window.geometry(f"{width}x{height}")
-        self.window.minsize(min(500, width), min(380, height))
+        self.window.minsize(min_width, min(380, height))
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(1, weight=1)
 
@@ -89,7 +136,13 @@ class VoiceSampleDialog:
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(0, weight=1)
         intro = ttk.Label(
-            header, text=f"每支範例朗讀同一句：「{SAMPLE_TEXT}」", wraplength=600
+            header,
+            text=(
+                f"每支範例朗讀同一句：「{SAMPLE_TEXT}」"
+                "（Gemini 由 AI Studio 網站產生、Azure 語速 0.8，"
+                "生成條件不完全一致，比較時請留意；Azure 形容為主觀聽感）"
+            ),
+            wraplength=600,
         )
         intro.grid(row=0, column=0, sticky="ew")
         intro.bind(
@@ -131,32 +184,93 @@ class VoiceSampleDialog:
             lambda event: canvas.itemconfigure(rows_window, width=event.width),
         )
         self._canvas = canvas
+        self._rows_frame = rows_frame
         self._scroll_tag = f"DreamStoryVoiceSamplesScroll{id(self)}"
         self.window.bind_class(self._scroll_tag, "<MouseWheel>", self._scroll_rows)
+        self.window.bind_class(
+            self._scroll_tag, "<Button-4>", lambda _e: self._scroll_units(-3)
+        )
+        self.window.bind_class(
+            self._scroll_tag, "<Button-5>", lambda _e: self._scroll_units(3)
+        )
         rows_frame.columnconfigure(0, weight=1)
 
         row_index = 0
         for section in voice_sections():
             heading = ttk.Label(rows_frame, text=section.title)
             heading.grid(row=row_index, column=0, sticky="w", pady=(10, 4))
-            heading.bindtags((self._scroll_tag, *heading.bindtags()))
+            self._section_headings[section.key] = heading
             row_index += 1
             for voice in section.voices:
                 self._add_row(rows_frame, row_index, voice)
                 row_index += 1
+        # Wheel scrolling must work over every child (names, descriptions,
+        # buttons, canvas), not just the row frames.
+        self._apply_scroll_tag(self.window)
 
         footer = ttk.Frame(self.window, padding=(12, 0, 12, 12))
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         ttk.Button(footer, text="關閉", command=self.close).grid(row=0, column=1, sticky="e")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self._poll_id = self.window.after(50, self._poll_callbacks)
+        if initial_provider:
+            self.window.after_idle(lambda: self.scroll_to_provider(initial_provider))
 
+    # -- scrolling ------------------------------------------------------
+    def _apply_scroll_tag(self, widget) -> None:
+        try:
+            tags = widget.bindtags()
+        except TclError:
+            return
+        if self._scroll_tag not in tags:
+            widget.bindtags((self._scroll_tag, *tags))
+        for child in widget.winfo_children():
+            self._apply_scroll_tag(child)
+
+    def _scroll_units(self, steps: int):
+        self._canvas.yview_scroll(steps, "units")
+        return "break"
+
+    def _scroll_rows(self, event):
+        steps = -int(event.delta / 120)
+        if steps == 0 and event.delta:
+            steps = 1 if event.delta < 0 else -1
+        return self._scroll_units(steps)
+
+    def scroll_to_provider(self, provider: str) -> None:
+        """Position the list at the given provider's section."""
+        if self._closed:
+            return
+        key = "gemini" if provider == "gemini" else "azure-tw"
+        heading = self._section_headings.get(key)
+        if heading is None:
+            return
+        self.window.update_idletasks()
+        total = self._rows_frame.winfo_height()
+        if total > 0:
+            self._canvas.yview_moveto(max(0.0, heading.winfo_y() / total))
+
+    def bring_to_front(self, current_voices: dict[str, str] | None = None,
+                       provider: str | None = None) -> None:
+        """Reuse the single instance: refresh marks, raise, reposition."""
+        if self._closed:
+            return
+        if current_voices is not None:
+            self.current_voices = dict(current_voices)
+            self._refresh_current_labels()
+        self.window.deiconify()
+        self.window.lift()
+        self.window.focus_force()
+        if provider:
+            self.scroll_to_provider(provider)
+
+    # -- rows ------------------------------------------------------------
     def _add_row(self, parent, index: int, voice: VoiceSample) -> None:
         key = (voice.provider, voice.voice_id)
         row = ttk.Frame(parent, padding=(4, 3))
         row.grid(row=index, column=0, sticky="ew")
         row.columnconfigure(0, weight=1)
-        row.bindtags((self._scroll_tag, *row.bindtags()))
 
         text_frame = ttk.Frame(row)
         text_frame.grid(row=0, column=0, sticky="ew")
@@ -172,12 +286,7 @@ class VoiceSampleDialog:
                 wraplength=max(120, event.width - 4)
             ),
         )
-        current_label = ttk.Label(
-            row,
-            text="目前選用"
-            if self.current_voices.get(voice.provider) == voice.voice_id
-            else "",
-        )
+        current_label = ttk.Label(row, text="")
         current_label.grid(row=0, column=1, sticky="e", padx=(8, 0))
         self._current_labels[key] = current_label
 
@@ -195,7 +304,25 @@ class VoiceSampleDialog:
             text="選用此聲線" if self.on_select is not None else "複製聲線 ID",
             command=lambda v=voice: self._select(v),
         ).grid(row=0, column=3, padx=(6, 0))
+        self._refresh_current_labels()
 
+    def _refresh_current_labels(self) -> None:
+        for (provider, voice_id), label in self._current_labels.items():
+            if self.on_select is not None:
+                text = (
+                    "目前選用"
+                    if self.current_voices.get(provider) == voice_id
+                    else ""
+                )
+            else:
+                text = (
+                    "已複製"
+                    if self._last_copied == (provider, voice_id)
+                    else ""
+                )
+            label.configure(text=text)
+
+    # -- playback ---------------------------------------------------------
     def _toggle_play(self, voice: VoiceSample) -> None:
         key = (voice.provider, voice.voice_id)
         if self._playing_key == key:
@@ -207,40 +334,58 @@ class VoiceSampleDialog:
         if not path.is_file():
             self.status.set("此聲線尚無範例音檔。")
             return
-        self._cancel_event = threading.Event()
-        cancel_event = self._cancel_event
+        self._generation += 1
+        generation = self._generation
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
         self._playing_key = key
         self._refresh_play_buttons()
         self.status.set(f"播放中：{voice.display_name}（再點一次停止）")
 
         def play() -> None:
+            error = False
             try:
                 self.audio_player(path, cancel_event)
             except Exception:
                 # winsound is Windows-only; surface that instead of crashing.
-                self._after_safely(
-                    lambda: self.status.set("播放失敗；範例播放需要 Windows 音效支援。")
-                )
-            finally:
-                if self._playing_key == key:
-                    self._after_safely(self._playback_finished)
+                error = True
+            self._callbacks.put(
+                lambda: self._playback_finished(generation, voice, error)
+            )
 
         threading.Thread(target=play, name="dreamstory-voice-sample", daemon=True).start()
 
-    def _after_safely(self, callback) -> None:
-        """Schedule on the Tk thread; ignore a window already gone."""
+    def _poll_callbacks(self) -> None:
+        """Drain worker callbacks on the Tk main thread."""
         if self._closed:
             return
-        try:
-            self.window.after(0, callback)
-        except (RuntimeError, TclError):
-            pass
+        while True:
+            try:
+                callback = self._callbacks.get_nowait()
+            except queue.Empty:
+                break
+            callback()
+        if not self._closed:
+            self._poll_id = self.window.after(50, self._poll_callbacks)
 
-    def _playback_finished(self) -> None:
+    def _playback_finished(self, generation: int, voice: VoiceSample,
+                           error: bool) -> None:
+        # A stale worker (superseded by stop/replay) must not clear the
+        # newer request's state or overwrite its status.
+        if self._closed or generation != self._generation:
+            return
         self._playing_key = None
         self._refresh_play_buttons()
+        if error:
+            self.status.set("播放失敗；範例播放需要 Windows 音效支援。")
+        elif self._cancel_event.is_set():
+            self.status.set("已停止播放。")
+        else:
+            self.status.set(f"已播完：{voice.display_name}")
 
     def _stop_playback(self) -> None:
+        # Invalidate any in-flight worker callback before stopping.
+        self._generation += 1
         self._cancel_event.set()
         if self._playing_key is not None:
             try:
@@ -248,7 +393,8 @@ class VoiceSampleDialog:
             except Exception:
                 pass
         self._playing_key = None
-        self._refresh_play_buttons()
+        if not self._closed:
+            self._refresh_play_buttons()
 
     def _refresh_play_buttons(self) -> None:
         for key, button in self._play_buttons.items():
@@ -256,33 +402,43 @@ class VoiceSampleDialog:
                 continue
             button.configure(text="停止" if key == self._playing_key else "播放")
 
+    # -- selection ---------------------------------------------------------
     def _select(self, voice: VoiceSample) -> None:
-        self.current_voices[voice.provider] = voice.voice_id
-        for (provider, voice_id), label in self._current_labels.items():
-            label.configure(
-                text="目前選用"
-                if self.current_voices.get(provider) == voice_id
-                else ""
-            )
         if self.on_select is not None:
+            self.current_voices[voice.provider] = voice.voice_id
+            self._refresh_current_labels()
             self.on_select(voice.provider, voice.voice_id)
             self.status.set(
                 f"已選用 {voice.voice_id}，帶回設定視窗；記得按「儲存設定」。"
             )
         else:
+            self._last_copied = (voice.provider, voice.voice_id)
+            self._refresh_current_labels()
             self.window.clipboard_clear()
             self.window.clipboard_append(voice.voice_id)
             self.status.set(f"聲線 ID：{voice.voice_id}（已複製到剪貼簿）")
 
-    def _scroll_rows(self, event):
-        steps = -int(event.delta / 120)
-        if steps == 0 and event.delta:
-            steps = 1 if event.delta < 0 else -1
-        self._canvas.yview_scroll(steps, "units")
-        return "break"
-
+    # -- lifecycle -----------------------------------------------------------
     def close(self) -> None:
+        """Idempotent: safe from footer, WM_DELETE, and parent cleanup."""
+        if self._closed:
+            return
         self._closed = True
         self._stop_playback()
-        self.window.unbind_class(self._scroll_tag, "<MouseWheel>")
-        self.window.destroy()
+        if self._poll_id is not None:
+            try:
+                self.window.after_cancel(self._poll_id)
+            except TclError:
+                pass
+            self._poll_id = None
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                self.window.unbind_class(self._scroll_tag, sequence)
+            except TclError:
+                pass
+        try:
+            self.window.destroy()
+        except TclError:
+            pass
+        if self.on_close is not None:
+            self.on_close()

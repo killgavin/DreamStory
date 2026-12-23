@@ -145,3 +145,110 @@ def test_standalone_entrypoint_importable():
     from app.voice_samples.__main__ import main
 
     assert callable(main)
+
+
+def _voice(voice_id):
+    return next(v for s in voice_sections() for v in s.voices if v.voice_id == voice_id)
+
+
+def _pump(root, seconds=0.3):
+    import time
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        root.update()
+        threading.Event().wait(0.01)
+
+
+def test_close_is_idempotent_and_stops_playback():
+    root, dialog, _s, _p = build_dialog()
+    stops = []
+    dialog.audio_stopper = lambda: stops.append(1)
+    dialog._playing_key = ("gemini", "Achernar")
+    dialog.close()
+    dialog.close()  # second call must not raise TclError
+    assert dialog._closed and stops
+    root.destroy()
+
+
+def test_rapid_replay_stale_worker_cannot_clear_new_state():
+    root, dialog, _s, _p = build_dialog()
+    releases = [threading.Event() for _ in range(3)]
+    calls = []
+
+    def player(path, cancel):
+        index = len(calls)
+        calls.append(path)
+        if index in (0, 2):
+            releases[index].wait(5)
+
+    dialog.audio_player = player
+    dialog.audio_stopper = lambda: None
+    try:
+        voice = _voice("Achernar")
+        dialog._toggle_play(voice)      # worker 1 blocks
+        _pump(root, 0.1)
+        dialog._toggle_play(voice)      # stop
+        dialog._toggle_play(voice)      # replay: worker 2 finishes fast
+        _pump(root, 0.2)
+        assert dialog._playing_key is None  # worker 2 done
+        dialog._toggle_play(voice)      # worker 3 playing
+        releases[0].set()               # stale worker 1 ends now
+        _pump(root, 0.3)
+        assert dialog._playing_key == ("gemini", "Achernar")
+        assert "播放中" in dialog.status.get()
+    finally:
+        for event in releases:
+            event.set()
+        dialog.close()
+        root.destroy()
+
+
+def test_playback_finished_status_and_standalone_copy_label():
+    root, dialog, _s, _p = build_dialog()
+    try:
+        dialog._toggle_play(_voice("Achernar"))
+        _pump(root, 0.4)
+        assert dialog.status.get().startswith("已播完")
+    finally:
+        dialog.close()
+        root.destroy()
+    root, dialog, _s, _p = build_dialog(on_select=None)
+    try:
+        dialog._select(_voice("Achernar"))
+        label = dialog._current_labels[("gemini", "Achernar")]
+        assert label.cget("text") == "已複製"
+    finally:
+        dialog.close()
+        root.destroy()
+
+
+def test_scroll_tag_covers_buttons_labels_and_canvas():
+    root, dialog, _s, _p = build_dialog()
+    try:
+        button = dialog._play_buttons[("gemini", "Achernar")]
+        assert dialog._scroll_tag in button.bindtags()
+        assert dialog._scroll_tag in dialog._canvas.bindtags()
+        assert dialog._scroll_tag in dialog._current_labels[("gemini", "Achernar")].bindtags()
+    finally:
+        dialog.close()
+        root.destroy()
+
+
+def test_standalone_dialog_mapped_and_close_ends_root():
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk unavailable: {exc}")
+    root.withdraw()
+    closed = []
+    dialog = VoiceSampleDialog(
+        root, standalone=True, on_close=lambda: (closed.append(1), root.destroy()),
+        audio_player=lambda p, e: None, audio_stopper=lambda: None,
+    )
+    root.update_idletasks()
+    root.update()
+    assert dialog.window.winfo_ismapped()
+    dialog.close()
+    assert closed

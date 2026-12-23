@@ -37,3 +37,7 @@ Azure 其他中文候選（zh-CN，大陸腔）4 支。每支範例朗讀同一�
 
 - `assets/gemini/`：30 支齊全（AI Studio 網站產生）。
 - `assets/azure/`：7 支齊全（zh-TW 3 支＋zh-CN 4 支，2026-12-23 以 Speech Studio 網站產生、語速 0.8）。
+
+比較條件提醒：Gemini 範例由 AI Studio 網站以睡前風格指示產生、Azure 範例
+語速 0.8，生成條件不完全一致；Azure 的中文形容為主觀聽感、非原廠保證，
+Gemini 英文形容為官方標示。

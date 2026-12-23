@@ -220,3 +220,28 @@ def test_gemini_key_verify_wording_boundary():
     assert "可認證" in unlisted and "尚未驗證實際合成" in unlisted
     error = gemini_key_verify_status("error", "Gemini TTS auth error (HTTP 403)")
     assert "無法據此判定" in error and "HTTP 403" in error
+
+
+def test_voice_sample_window_singleton_parent_close_and_azure_sync(tmp_path, monkeypatch):
+    root, dialog = build_dialog(tmp_path, monkeypatch)
+    try:
+        dialog._open_voice_samples("azure")
+        first = dialog._voice_sample_dialog
+        assert first is not None
+        dialog._open_voice_samples("gemini")  # reopen reuses, no second window
+        assert dialog._voice_sample_dialog is first
+        stops = []
+        first.audio_stopper = lambda: stops.append(1)
+        first._playing_key = ("azure", "zh-TW-YunJheNeural")
+        # Removed-candidate residual: selected voice not in candidates
+        # must sync back to the saved voice after _save().
+        dialog.azure_voice_selected.set("zh-CN-XiaoxiaoNeural")
+        dialog._save()
+        assert dialog.azure_voice_selected.get() == dialog.settings.tts.voice_id
+        assert dialog.azure_voice_selected.get() != "zh-CN-XiaoxiaoNeural"
+        dialog._close()  # parent close cleans up child + stops playback
+        assert first._closed and stops
+        assert dialog._voice_sample_dialog is None
+        dialog._close()  # idempotent
+    finally:
+        root.destroy()

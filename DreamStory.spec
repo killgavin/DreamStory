@@ -1,4 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+
 from PyInstaller.utils.hooks import collect_submodules
 
 hiddenimports = ['app.__main__', 'app.main']
@@ -7,10 +9,10 @@ hiddenimports += collect_submodules('keyring.backends.Windows')
 
 a = Analysis(
     ['app/__main__.py'],
-    pathex=['E:/MyProjects/DreamStory'],
+    pathex=[SPECPATH],
     binaries=[],
-    datas=[('E:/MyProjects/DreamStory/prompts', 'prompts'),
-           ('E:/MyProjects/DreamStory/app/voice_samples/assets', 'app/voice_samples/assets')],
+    datas=[(os.path.join(SPECPATH, 'prompts'), 'prompts'),
+           (os.path.join(SPECPATH, 'app/voice_samples/assets'), 'app/voice_samples/assets')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

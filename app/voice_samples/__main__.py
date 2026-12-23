@@ -10,8 +10,9 @@ from app.voice_samples.dialog import VoiceSampleDialog
 def main() -> None:
     root = tk.Tk()
     root.withdraw()
-    dialog = VoiceSampleDialog(root)
-    dialog.window.protocol("WM_DELETE_WINDOW", root.destroy)
+    # Standalone: not transient to the withdrawn root (that left the
+    # window unmapped), and closing the dialog ends the process.
+    VoiceSampleDialog(root, standalone=True, on_close=root.destroy)
     root.mainloop()
 
 
