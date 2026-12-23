@@ -744,16 +744,30 @@ class SettingsDialog:
             "azure": self.azure_voice_selected.get().strip(),
         }
         existing = getattr(self, "_voice_sample_dialog", None)
-        if existing is not None and not existing._closed:
+        if (
+            existing is not None
+            and not existing._closed
+            and existing.window.winfo_exists()
+        ):
             existing.bring_to_front(current, provider=provider)
             return
-        self._voice_sample_dialog = VoiceSampleDialog(
-            self.window,
-            current_voices=current,
-            on_select=on_select,
-            initial_provider=provider,
-            on_close=lambda: setattr(self, "_voice_sample_dialog", None),
-        )
+        self._voice_sample_dialog = None
+        try:
+            self._voice_sample_dialog = VoiceSampleDialog(
+                self.window,
+                current_voices=current,
+                on_select=on_select,
+                initial_provider=provider,
+                on_close=lambda: setattr(self, "_voice_sample_dialog", None),
+            )
+        except Exception as exc:
+            # A Tk callback exception only reaches stderr, invisible in
+            # the GUI: the button would look dead. Surface it instead.
+            self._voice_sample_dialog = None
+            self.status.set(f"範例聆聽視窗開啟失敗：{exc}")
+            messagebox.showerror(
+                "範例聆聽", f"視窗開啟失敗：{exc}", parent=self.window
+            )
 
     def _verify_gemini_key(self) -> None:
         """Read-only key check: list models, never synthesize (no paid call)."""

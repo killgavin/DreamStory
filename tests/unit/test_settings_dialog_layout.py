@@ -254,3 +254,63 @@ def test_voice_sample_window_singleton_parent_close_and_azure_sync(tmp_path, mon
         dialog._close()  # idempotent
     finally:
         root.destroy()
+
+
+def test_voice_sample_buttons_invoke_open_mapped_window(tmp_path, monkeypatch):
+    """Regression: clicking 範例聆聽 must visibly open the window.
+
+    First open previously had no position/lift, so on Windows it could
+    open fully behind the settings window and look like a dead button.
+    """
+    root, dialog = build_dialog(tmp_path, monkeypatch)
+    try:
+        root.deiconify()
+        root.update_idletasks(); root.update()
+        for provider, button in (
+            ("azure", dialog.azure_voice_sample_button),
+            ("gemini", dialog.gemini_voice_sample_button),
+        ):
+            dialog.azure_provider.set(provider)
+            dialog._on_provider_changed()
+            root.update_idletasks(); root.update()
+            assert button.winfo_ismapped()
+            button.invoke()
+            root.update_idletasks(); root.update()
+            child = dialog._voice_sample_dialog
+            assert child is not None and not child._closed
+            assert child.window.winfo_ismapped()
+            assert child.window.winfo_viewable()
+            assert child.window.state() == "normal"
+            # Explicit on-screen position, not left to the WM.
+            assert child.window.winfo_rootx() >= 0
+            assert child.window.winfo_rooty() >= 0
+            child.close()
+            root.update_idletasks(); root.update()
+            assert dialog._voice_sample_dialog is None
+    finally:
+        dialog._close()
+        root.destroy()
+
+
+def test_voice_sample_open_failure_is_surfaced(tmp_path, monkeypatch):
+    root, dialog = build_dialog(tmp_path, monkeypatch)
+    try:
+        import app.gui.settings_dialog as settings_module
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("boom-open")
+
+        monkeypatch.setattr(settings_module, "VoiceSampleDialog", boom)
+        errors = []
+        monkeypatch.setattr(
+            settings_module.messagebox, "showerror",
+            lambda *a, **k: errors.append(a),
+        )
+        dialog.azure_voice_sample_button.invoke()  # must not raise
+        assert dialog._voice_sample_dialog is None
+        assert "開啟失敗" in dialog.status.get()
+        assert "boom-open" in dialog.status.get()
+        assert errors
+    finally:
+        dialog._close()
+        root.destroy()

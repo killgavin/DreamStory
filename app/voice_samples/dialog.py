@@ -135,6 +135,7 @@ class VoiceSampleDialog:
         self._section_headings: dict[str, ttk.Label] = {}
         self._last_copied: tuple[str, str] | None = None
         self._closed = False
+        self._parent = parent
 
         self.window = Toplevel(parent)
         self.window.title("聲線範例聆聽")
@@ -282,6 +283,25 @@ class VoiceSampleDialog:
         self._poll_id = self.window.after(50, self._poll_callbacks)
         if initial_provider:
             self.window.after_idle(lambda: self.scroll_to_provider(initial_provider))
+        # First open must come to the front explicitly: on Windows a
+        # transient child created without position/lift can open fully
+        # behind the (same-width) settings window, so the button looks
+        # dead. bring_to_front() already did this for reopens only.
+        self.window.after_idle(self._show_window)
+
+    def _show_window(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.window.deiconify()
+            parent = self._parent
+            if parent is not None and parent.winfo_exists():
+                self.window.lift(parent)
+            else:
+                self.window.lift()
+            self.window.focus_force()
+        except TclError:
+            pass
 
     def _apply_minimum_size(self) -> None:
         """Minimum size from real metrics (round-2 P2-01).
@@ -350,7 +370,18 @@ class VoiceSampleDialog:
         height = min(
             height, max(min_height, self.window.winfo_screenheight() - 40)
         )
-        self.window.geometry(f"{width}x{height}")
+        # Explicit position, centred on the parent when it is mapped:
+        # without +x+y Windows may place the window behind the parent.
+        parent = self._parent
+        if parent is not None and parent.winfo_ismapped():
+            x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
+            y = parent.winfo_rooty() + (parent.winfo_height() - height) // 2
+        else:
+            x = (self.window.winfo_screenwidth() - width) // 2
+            y = (self.window.winfo_screenheight() - height) // 2
+        x = max(0, min(x, max(0, self.window.winfo_screenwidth() - width)))
+        y = max(0, min(y, max(0, self.window.winfo_screenheight() - height)))
+        self.window.geometry(f"{width}x{height}+{x}+{y}")
 
     # -- scrolling ------------------------------------------------------
     def _apply_scroll_tag(self, widget, tag: str) -> None:
@@ -402,9 +433,7 @@ class VoiceSampleDialog:
             return
         if current_voices is not None:
             self.refresh_current_voices(current_voices)
-        self.window.deiconify()
-        self.window.lift()
-        self.window.focus_force()
+        self._show_window()
         if provider:
             self.scroll_to_provider(provider)
 
