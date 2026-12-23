@@ -167,6 +167,8 @@ def test_provider_switch_hides_irrelevant_fields(tmp_path, monkeypatch):
         assert dialog.region_combo.winfo_ismapped()
         assert dialog.azure_key_entry.winfo_ismapped()
         assert not dialog.gemini_voice_combo.winfo_ismapped()
+        assert not dialog.gemini_voice_sample_button.winfo_ismapped()
+        assert dialog.azure_voice_sample_button.winfo_ismapped()
         assert not dialog.gemini_key_entry.winfo_ismapped()
         assert not dialog.gemini_key_verify_button.winfo_ismapped()
 
@@ -174,13 +176,16 @@ def test_provider_switch_hides_irrelevant_fields(tmp_path, monkeypatch):
         dialog._on_provider_changed()
         root.update_idletasks()
         assert dialog.gemini_voice_combo.winfo_ismapped()
+        assert dialog.gemini_voice_sample_button.winfo_ismapped()
+        assert not dialog.azure_voice_sample_button.winfo_ismapped()
         assert dialog.gemini_key_entry.winfo_ismapped()
         assert dialog.gemini_key_verify_button.winfo_ismapped()
         assert not dialog.region_combo.winfo_ismapped()
         assert not dialog.azure_key_entry.winfo_ismapped()
         # Gemini voice is a dropdown of the prebuilt voices, like Azure.
         values = tuple(dialog.gemini_voice_combo.cget("values"))
-        assert "Achernar" in values and "Despina" in values and len(values) >= 29
+        assert "Achernar" in values and "Despina" in values and "Rasalgethi" in values
+        assert len(values) == 30
         assert dialog.llm_key_entry.winfo_ismapped()
 
         dialog.azure_provider.set("mock")
@@ -188,6 +193,8 @@ def test_provider_switch_hides_irrelevant_fields(tmp_path, monkeypatch):
         root.update_idletasks()
         assert not dialog.region_combo.winfo_ismapped()
         assert not dialog.gemini_voice_combo.winfo_ismapped()
+        assert not dialog.gemini_voice_sample_button.winfo_ismapped()
+        assert not dialog.azure_voice_sample_button.winfo_ismapped()
         assert not dialog.azure_key_entry.winfo_ismapped()
         assert not dialog.gemini_key_entry.winfo_ismapped()
         assert dialog.llm_key_entry.winfo_ismapped()

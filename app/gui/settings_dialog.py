@@ -37,6 +37,7 @@ from app.security.llm_credentials import (
 )
 from app.tts.errors import TTSError, network_error_category
 from app.security.gemini_credentials import GEMINI_ENVIRONMENT_VARIABLE
+from app.voice_samples.dialog import VoiceSampleDialog
 from app.tts.providers import GEMINI_VOICES, AzureTTSAdapter, AzureVoice, verify_gemini_api_key
 
 
@@ -143,6 +144,7 @@ class SettingsDialog:
         self.gemini_key = StringVar(value=os.environ.get(settings.tts.gemini_api_key_env_var, ""))
         self.gemini_key_visible = BooleanVar(value=False)
         self.gemini_voice = StringVar(value=settings.tts.gemini_voice_id)
+        self.azure_voice_selected = StringVar(value=settings.tts.voice_id)
         self.azure_provider = StringVar(value=settings.tts.provider)
         # Both providers stay selectable: "mock" is an offline fixture used for
         # end-to-end flow testing, "azure" is the production provider. The
@@ -257,13 +259,20 @@ class SettingsDialog:
         )
         gemini_voice_label = ttk.Label(tts, text="Gemini 聲線")
         gemini_voice_label.grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        gemini_voice_row = ttk.Frame(tts)
+        gemini_voice_row.grid(row=3, column=1, sticky="w", pady=3)
         self.gemini_voice_combo = ttk.Combobox(
-            tts,
+            gemini_voice_row,
             textvariable=self.gemini_voice,
             values=GEMINI_VOICES,
             width=18,
         )
-        self.gemini_voice_combo.grid(row=3, column=1, sticky="w", pady=3)
+        self.gemini_voice_combo.grid(row=0, column=0, sticky="w")
+        self.gemini_voice_sample_button = ttk.Button(
+            gemini_voice_row, text="範例聆聽",
+            command=lambda: self._open_voice_samples("gemini"),
+        )
+        self.gemini_voice_sample_button.grid(row=0, column=1, sticky="w", padx=(6, 0))
         gemini_voice_note = ttk.Label(
             tts, text="預建聲線下拉；也可輸入延伸聲線 ID。與 Azure 聲線分開保存。",
             foreground="#b45309", wraplength=520,
@@ -279,7 +288,7 @@ class SettingsDialog:
             tts, text="驗證 Gemini Key（唯讀查模型，不合成）", command=self._verify_gemini_key
         )
         self.gemini_key_verify_button.grid(row=5, column=1, columnspan=3, sticky="ew", pady=3)
-        for _widget in (gemini_voice_label, self.gemini_voice_combo, gemini_voice_note,
+        for _widget in (gemini_voice_label, gemini_voice_row, gemini_voice_note,
                         self.gemini_key_verify_button):
             self._register_provider_widget(_widget, {"gemini"})
 
@@ -354,8 +363,12 @@ class SettingsDialog:
         self._register_provider_widget(voices, {"azure"})
         voices.columnconfigure(1, weight=1)
         ttk.Button(voices, text="取得 Azure 聲線清單（含連線測試）", command=self._get_azure_voices).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 5)
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 5)
         )
+        self.azure_voice_sample_button = ttk.Button(
+            voices, text="範例聆聽", command=lambda: self._open_voice_samples("azure")
+        )
+        self.azure_voice_sample_button.grid(row=0, column=2, sticky="w", padx=(6, 0), pady=(0, 5))
         ttk.Label(voices, text="Azure zh-TW 聲線").grid(row=1, column=0, sticky="nw", padx=(0, 8))
         self.available_voice_list = Listbox(voices, selectmode="extended", height=4, exportselection=False)
         self.available_voice_list.grid(row=1, column=1, sticky="ew", pady=3)
@@ -687,6 +700,36 @@ class SettingsDialog:
         self.provider_notice.set(provider_notice(self.azure_provider.get()))
         self._refresh_provider_visibility()
 
+    def _open_voice_samples(self, provider: str) -> None:
+        """Open the shared sample-listening window (all three sections).
+
+        ``provider`` only records which button opened it; selection is
+        routed back to the matching provider's field either way.
+        """
+
+        def on_select(selected_provider: str, voice_id: str) -> None:
+            if selected_provider == "gemini":
+                self.gemini_voice.set(voice_id)
+                self.status.set(f"Gemini 聲線已選用 {voice_id}；按「儲存設定」後生效。")
+            else:
+                self.azure_voice_selected.set(voice_id)
+                current_candidates = {
+                    self.candidate_voice_list.get(index)
+                    for index in range(self.candidate_voice_list.size())
+                }
+                if voice_id not in current_candidates:
+                    self.candidate_voice_list.insert("end", voice_id)
+                self.status.set(f"Azure 聲線已選用 {voice_id}；按「儲存設定」後生效。")
+
+        VoiceSampleDialog(
+            self.window,
+            current_voices={
+                "gemini": self.gemini_voice.get().strip(),
+                "azure": self.azure_voice_selected.get().strip(),
+            },
+            on_select=on_select,
+        )
+
     def _verify_gemini_key(self) -> None:
         """Read-only key check: list models, never synthesize (no paid call)."""
         if self.testing:
@@ -787,7 +830,14 @@ class SettingsDialog:
                     provider=provider,
                     api_key_env_var=azure_env_name,
                     voice_candidates=candidates,
-                    voice_id=self.settings.tts.voice_id if self.settings.tts.voice_id in candidates else candidates[0],
+                    voice_id=(
+                        self.azure_voice_selected.get()
+                        if getattr(self, "azure_voice_selected", None) is not None
+                        and self.azure_voice_selected.get() in candidates
+                        else self.settings.tts.voice_id
+                        if self.settings.tts.voice_id in candidates
+                        else candidates[0]
+                    ),
                     gemini_voice_id=gemini_voice,
                     gemini_api_key_env_var=gemini_env_name,
                 ),

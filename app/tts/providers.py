@@ -19,6 +19,11 @@ from typing import Callable, Protocol
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from app.models import TTSProvider, TTSRequest, TTSResult, canonical_pronunciation_digest
+from app.voice_samples.data import (  # noqa: F401  (re-exported)
+    AZURE_SAMPLE_VOICES,
+    GEMINI_VOICES,
+    GEMINI_VOICE_DESCRIPTIONS,
+)
 from app.tts.errors import (
     TTSError,
     TTSAuthError,
@@ -55,14 +60,6 @@ GEMINI_STYLE_VERSION = "gemini-style-v1"
 GEMINI_STYLE = (
     "臺灣華語，溫暖柔和的睡前故事朗讀：咬字輕、詞組連讀、不逐字朗誦，"
     "語速舒緩，結尾漸漸安靜。"
-)
-#: Prebuilt voices from the official Gemini TTS documentation (2026-12-22).
-GEMINI_VOICES = (
-    "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede",
-    "Autonoe", "Callirrhoe", "Charon", "Despina", "Enceladus", "Erinome",
-    "Fenrir", "Gacrux", "Iapetus", "Kore", "Laomedeia", "Leda", "Orus",
-    "Puck", "Pulcherrima", "Sadachbia", "Sadaltager", "Schedar", "Sulafat",
-    "Umbriel", "Vindemiatrix", "Zephyr", "Zubenelgenubi",
 )
 #: Read-only model-list endpoint used to verify a Gemini API key without
 #: synthesizing audio (no generation, so no paid TTS call).
