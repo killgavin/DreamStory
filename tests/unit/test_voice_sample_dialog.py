@@ -15,7 +15,12 @@ from app.voice_samples.data import (
     GEMINI_VOICE_DESCRIPTIONS,
     voice_sections,
 )
-from app.voice_samples.dialog import VoiceSampleDialog, sample_path, voice_samples_dir
+from app.voice_samples.dialog import (
+    VoiceSampleDialog,
+    fit_window_geometry,
+    sample_path,
+    voice_samples_dir,
+)
 
 
 def test_gemini_voices_are_official_thirty_with_descriptions():
@@ -67,6 +72,22 @@ def test_bundled_samples_complete_for_all_sections():
                 assert handle.getnchannels() == 1
                 assert handle.getframerate() == 16000
                 assert handle.getnframes() > 0
+
+
+def test_fit_window_geometry_small_screen_keeps_footer_on_screen():
+    # Short / scaled display (mock screen size): desired 760x800
+    # centred low on a parent must shrink and shift up so the whole
+    # client area stays above the taskbar reserve.
+    width, height, x, y = fit_window_geometry(760, 800, 132, 400, 1024, 600)
+    assert height <= 600 - 96
+    assert y >= 0 and y + height <= 600 - 64
+    assert x >= 0 and x + width <= 1024
+    # Narrow screen clamps width and x too.
+    width, height, x, y = fit_window_geometry(760, 800, 500, 500, 640, 480)
+    assert width <= 640 - 32 and x + width <= 640
+    assert y + height <= 480 - 64
+    # Roomy screen keeps the desired size and position untouched.
+    assert fit_window_geometry(760, 800, 100, 50, 1920, 1200) == (760, 800, 100, 50)
 
 
 def build_dialog(*, on_select="embedded"):

@@ -93,6 +93,32 @@ def sample_path(provider: str, voice_id: str, root: Path | None = None) -> Path:
     return (root or voice_samples_dir()) / provider / filename
 
 
+# Tk geometry sizes the client area only: the title bar sits above it
+# and the Windows taskbar covers the bottom of the screen, neither of
+# which winfo_screenheight() subtracts. Reserving only ~40px let the
+# footer slide under the taskbar on shorter / scaled displays.
+_SCREEN_RESERVE_X = 32   # side margins
+_SCREEN_RESERVE_Y = 96   # title bar + taskbar + margins
+_SCREEN_BOTTOM_RESERVE = 64  # taskbar + bottom margin below client area
+
+
+def fit_window_geometry(
+    width: int, height: int, x: int, y: int, screen_width: int, screen_height: int
+) -> tuple[int, int, int, int]:
+    """Clamp a desired window geometry fully inside the usable screen.
+
+    Size is capped to the screen minus decoration/taskbar reserves
+    (even if that is below the content minimum: off-screen is worse
+    than scrolling), and the position is clamped so the whole client
+    area, footer included, stays above the taskbar reserve.
+    """
+    width = min(width, max(320, screen_width - _SCREEN_RESERVE_X))
+    height = min(height, max(320, screen_height - _SCREEN_RESERVE_Y))
+    x = max(0, min(x, max(0, screen_width - width)))
+    y = max(0, min(y, max(0, screen_height - _SCREEN_BOTTOM_RESERVE - height)))
+    return width, height, x, y
+
+
 class VoiceSampleDialog:
     """Voice list split into two independently scrolling panes.
 
@@ -163,10 +189,14 @@ class VoiceSampleDialog:
         # Provisional size only; _apply_minimum_size() derives the real
         # minimum from actual widget metrics once every row exists, so
         # high-DPI scaling cannot truncate names or crush the list.
-        self._provisional_size = (
-            min(760, max(440, self.window.winfo_screenwidth() - 80)),
-            min(800, max(440, self.window.winfo_screenheight() - 80)),
-        )
+        self._provisional_size = fit_window_geometry(
+            760,
+            800,
+            0,
+            0,
+            self.window.winfo_screenwidth(),
+            self.window.winfo_screenheight(),
+        )[:2]
         self.window.geometry(
             f"{self._provisional_size[0]}x{self._provisional_size[1]}"
         )
@@ -388,28 +418,27 @@ class VoiceSampleDialog:
             + pane_headings
             + 2 * pane_list_height
         )
-        min_height = min(
-            min_height, max(380, self.window.winfo_screenheight() - 80)
-        )
+        screen_width = self.window.winfo_screenwidth()
+        screen_height = self.window.winfo_screenheight()
+        # Cap the minimum itself to the usable screen: a minsize taller
+        # than the display forces the footer off-screen no matter where
+        # the window is placed.
+        min_width, min_height = fit_window_geometry(
+            min_width, min_height, 0, 0, screen_width, screen_height
+        )[:2]
         self._min_size = (min_width, min_height)
         self.window.minsize(min_width, min_height)
         width = max(self._provisional_size[0], min_width)
         height = max(self._provisional_size[1], min_height)
-        width = min(width, max(min_width, self.window.winfo_screenwidth() - 40))
-        height = min(
-            height, max(min_height, self.window.winfo_screenheight() - 40)
+        # Explicit position, centred on the screen (Gavin's call, not
+        # on the parent): without +x+y Windows may place the window
+        # behind the parent, and parent-centring could push the
+        # footer below the visible area.
+        x = (screen_width - width) // 2
+        y = (screen_height - height) // 2
+        width, height, x, y = fit_window_geometry(
+            width, height, x, y, screen_width, screen_height
         )
-        # Explicit position, centred on the parent when it is mapped:
-        # without +x+y Windows may place the window behind the parent.
-        parent = self._parent
-        if parent is not None and parent.winfo_ismapped():
-            x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
-            y = parent.winfo_rooty() + (parent.winfo_height() - height) // 2
-        else:
-            x = (self.window.winfo_screenwidth() - width) // 2
-            y = (self.window.winfo_screenheight() - height) // 2
-        x = max(0, min(x, max(0, self.window.winfo_screenwidth() - width)))
-        y = max(0, min(y, max(0, self.window.winfo_screenheight() - height)))
         self.window.geometry(f"{width}x{height}+{x}+{y}")
 
     # -- scrolling ------------------------------------------------------
