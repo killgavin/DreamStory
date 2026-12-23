@@ -130,6 +130,7 @@ class SettingsDialog:
         self.testing = False
         self._closed = False
         self._voice_sample_dialog: VoiceSampleDialog | None = None
+        self._poll_test_id: str | None = None
         self._available_voices: tuple[AzureVoice, ...] = ()
 
         self.base_url = StringVar(value=settings.llm.base_url)
@@ -449,7 +450,7 @@ class SettingsDialog:
         ttk.Button(buttons, text="關閉", command=self._close).grid(row=0, column=1)
         self._refresh_provider_visibility()
         self.window.protocol("WM_DELETE_WINDOW", self._close)
-        self.window.after(100, self._poll_test_events)
+        self._poll_test_id = self.window.after(100, self._poll_test_events)
 
     def _set_key_var(self, service: str) -> tuple[StringVar, StringVar, str]:
         if service == "llm":
@@ -670,8 +671,8 @@ class SettingsDialog:
         except queue.Empty:
             pass
         try:
-            if self.window.winfo_exists():
-                self.window.after(100, self._poll_test_events)
+            if not self._closed and self.window.winfo_exists():
+                self._poll_test_id = self.window.after(100, self._poll_test_events)
         except Exception:
             self._closed = True
 
@@ -893,6 +894,16 @@ class SettingsDialog:
         # "currently selected" mark must not keep the stale voice).
         if getattr(self, "azure_voice_selected", None) is not None:
             self.azure_voice_selected.set(updated.tts.voice_id)
+        child = getattr(self, "_voice_sample_dialog", None)
+        if child is not None and not child._closed:
+            # Already-open sample window must not keep marking a voice
+            # that saving just fell back from (round-2 P2-06).
+            child.refresh_current_voices(
+                {
+                    "gemini": updated.tts.gemini_voice_id,
+                    "azure": updated.tts.voice_id,
+                }
+            )
         self.on_saved(updated)
         self.status.set("一般設定已儲存；API Key 仍只保存在 Windows 使用者環境變數。")
 
@@ -900,6 +911,13 @@ class SettingsDialog:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        poll_id = getattr(self, "_poll_test_id", None)
+        if poll_id is not None:
+            try:
+                self.window.after_cancel(poll_id)
+            except Exception:
+                pass
+            self._poll_test_id = None
         child = getattr(self, "_voice_sample_dialog", None)
         if child is not None:
             child.close()  # stops playback before the parent goes away

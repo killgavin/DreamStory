@@ -236,10 +236,19 @@ def test_voice_sample_window_singleton_parent_close_and_azure_sync(tmp_path, mon
         # Removed-candidate residual: selected voice not in candidates
         # must sync back to the saved voice after _save().
         dialog.azure_voice_selected.set("zh-CN-XiaoxiaoNeural")
+        first.refresh_current_voices(
+            {"gemini": "Achernar", "azure": "zh-CN-XiaoxiaoNeural"}
+        )
+        xiaoxiao_label = first._current_labels[("azure", "zh-CN-XiaoxiaoNeural")]
+        assert xiaoxiao_label.cget("text") == "目前選用"
         dialog._save()
         assert dialog.azure_voice_selected.get() == dialog.settings.tts.voice_id
         assert dialog.azure_voice_selected.get() != "zh-CN-XiaoxiaoNeural"
+        # P2-06: the already-open window syncs immediately, no reopen.
+        assert first.current_voices["azure"] == dialog.settings.tts.voice_id
+        assert xiaoxiao_label.cget("text") == "" 
         dialog._close()  # parent close cleans up child + stops playback
+        assert dialog._poll_test_id is None  # test-event poll cancelled
         assert first._closed and stops
         assert dialog._voice_sample_dialog is None
         dialog._close()  # idempotent

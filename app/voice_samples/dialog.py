@@ -29,33 +29,48 @@ from app.voice_samples.data import SAMPLE_TEXT, VoiceSample, voice_sections
 # worker that passed the cancel check cannot start playing after a stop
 # (TOCTOU). Playback itself is asynchronous; the worker waits out the
 # file duration interruptibly instead of holding the lock.
+# Ownership (round-2 P1-05): every started playback owns a token; only
+# the current owner (or stop_sample_audio, the main-thread stop path)
+# may issue the global SND_PURGE. A stale worker waking after a newer
+# sample started must not purge the newer sound.
 _playback_lock = threading.Lock()
+_playback_owner: object | None = None
 
 
 def play_sample_audio(path: Path, cancel_event: threading.Event) -> None:
     """Play a sample WAV in the worker thread unless cancelled (Windows)."""
     import winsound
 
+    global _playback_owner
+    owner = object()
     with _playback_lock:
         if cancel_event.is_set():
             return
         winsound.PlaySound(
             str(path), winsound.SND_FILENAME | winsound.SND_ASYNC
         )
+        _playback_owner = owner
     try:
         with wave.open(str(path), "rb") as handle:
             duration = handle.getnframes() / float(handle.getframerate())
     except (OSError, wave.Error, ZeroDivisionError):
         duration = 0.0
-    if cancel_event.wait(timeout=duration):
-        stop_sample_audio()
+    cancelled = cancel_event.wait(timeout=duration)
+    with _playback_lock:
+        if _playback_owner is not owner:
+            return  # superseded or already stopped by the main thread
+        _playback_owner = None
+        if cancelled:
+            winsound.PlaySound(None, winsound.SND_PURGE)
 
 
 def stop_sample_audio() -> None:
     """Stop active sample playback without touching Tk state (Windows)."""
     import winsound
 
+    global _playback_owner
     with _playback_lock:
+        _playback_owner = None
         winsound.PlaySound(None, winsound.SND_PURGE)
 
 
@@ -105,6 +120,10 @@ class VoiceSampleDialog:
         self._callbacks: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._poll_id: str | None = None
         self._play_buttons: dict[tuple[str, str], ttk.Button] = {}
+        self._select_buttons: list[ttk.Button] = []
+        self._name_labels: dict[tuple[str, str], ttk.Label] = {}
+        self._desc_labels: list[ttk.Label] = []
+        self._rows: list[ttk.Frame] = []
         self._current_labels: dict[tuple[str, str], ttk.Label] = {}
         self._section_headings: dict[str, ttk.Label] = {}
         self._last_copied: tuple[str, str] | None = None
@@ -115,24 +134,20 @@ class VoiceSampleDialog:
         if not standalone:
             self.window.transient(parent)
         self.window.resizable(True, True)
-        # Minimum width follows the actual font metrics so high-DPI
-        # scaling cannot squeeze names/descriptions into truncation.
-        measure = tkfont.nametofont("TkDefaultFont").measure
-        text_width = max(
-            measure(voice.display_name)
-            for section in voice_sections()
-            for voice in section.voices
+        # Provisional size only; _apply_minimum_size() derives the real
+        # minimum from actual widget metrics once every row exists, so
+        # high-DPI scaling cannot truncate names or crush the list.
+        self._provisional_size = (
+            min(760, max(440, self.window.winfo_screenwidth() - 80)),
+            min(800, max(440, self.window.winfo_screenheight() - 80)),
         )
-        min_width = text_width + measure("目前選用") + measure("選用此聲線") + 160
-        width = min(760, max(min_width, self.window.winfo_screenwidth() - 80))
-        width = max(width, min_width)
-        height = min(800, max(440, self.window.winfo_screenheight() - 80))
-        self.window.geometry(f"{width}x{height}")
-        self.window.minsize(min_width, min(380, height))
+        self.window.geometry(
+            f"{self._provisional_size[0]}x{self._provisional_size[1]}"
+        )
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(1, weight=1)
 
-        header = ttk.Frame(self.window, padding=(12, 12, 12, 4))
+        header = self._header = ttk.Frame(self.window, padding=(12, 12, 12, 4))
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(0, weight=1)
         intro = ttk.Label(
@@ -145,9 +160,10 @@ class VoiceSampleDialog:
             wraplength=600,
         )
         intro.grid(row=0, column=0, sticky="ew")
+        self._intro_label = intro
         intro.bind(
             "<Configure>",
-            lambda event: intro.configure(wraplength=max(160, event.width - 4)),
+            lambda event: intro.configure(wraplength=max(40, event.width - 4)),
         )
         hint = (
             "點「播放」聆聽；「選用此聲線」會帶回設定視窗，儲存設定後生效。"
@@ -159,18 +175,19 @@ class VoiceSampleDialog:
             header, textvariable=self.status, foreground="#b45309", wraplength=600
         )
         status_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self._status_label = status_label
         status_label.bind(
             "<Configure>",
-            lambda event: status_label.configure(wraplength=max(160, event.width - 4)),
+            lambda event: status_label.configure(wraplength=max(40, event.width - 4)),
         )
 
-        content = ttk.Frame(self.window, padding=(12, 4, 12, 12))
+        content = self._content = ttk.Frame(self.window, padding=(12, 4, 12, 12))
         content.grid(row=1, column=0, sticky="nsew")
         content.columnconfigure(0, weight=1)
         content.rowconfigure(0, weight=1)
         canvas = Canvas(content, highlightthickness=0)
         canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(content, orient="vertical", command=canvas.yview)
+        scrollbar = self._scrollbar = ttk.Scrollbar(content, orient="vertical", command=canvas.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         canvas.configure(yscrollcommand=scrollbar.set)
         rows_frame = ttk.Frame(canvas)
@@ -208,14 +225,76 @@ class VoiceSampleDialog:
         # buttons, canvas), not just the row frames.
         self._apply_scroll_tag(self.window)
 
-        footer = ttk.Frame(self.window, padding=(12, 0, 12, 12))
+        footer = self._footer = ttk.Frame(self.window, padding=(12, 0, 12, 12))
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         ttk.Button(footer, text="關閉", command=self.close).grid(row=0, column=1, sticky="e")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self._apply_minimum_size()
         self._poll_id = self.window.after(50, self._poll_callbacks)
         if initial_provider:
             self.window.after_idle(lambda: self.scroll_to_provider(initial_provider))
+
+    def _apply_minimum_size(self) -> None:
+        """Minimum size from real metrics (round-2 P2-01).
+
+        Width: widest name (or a readable description column), the
+        'currently selected' mark, both row buttons at their requested
+        widths, scrollbar and all padding. Height: header + footer at
+        that width plus at least three rows of list, so scaling up the
+        fonts grows the minimum instead of crushing the canvas to a
+        few pixels. Capped to the screen so the window stays usable.
+        """
+        measure = tkfont.nametofont("TkDefaultFont").measure
+        text_column = max(
+            max(
+                measure(voice.display_name)
+                for section in voice_sections()
+                for voice in section.voices
+            ),
+            measure("聲線範例聆聽範例"),
+        )
+        min_width = (
+            text_column
+            + max(measure("目前選用"), measure("已複製"))
+            + max(button.winfo_reqwidth() for button in self._play_buttons.values())
+            + max(button.winfo_reqwidth() for button in self._select_buttons)
+            + self._scrollbar.winfo_reqwidth()
+            + 24  # content padding
+            + 8   # row padding
+            + 22  # gaps between text/mark/buttons
+            + 16  # buffer (font metrics differ slightly on Windows)
+        )
+        # Measure header/footer/rows as they will lay out at min width.
+        for label in self._desc_labels:
+            label.configure(wraplength=max(40, text_column - 4))
+        for label in (self._intro_label, self._status_label):
+            label.configure(wraplength=max(40, min_width - 28))
+        self.window.update_idletasks()
+        try:
+            scaling = float(self.window.tk.call("tk", "scaling"))
+        except (TclError, ValueError):
+            scaling = 1.333
+        row_heights = sorted(row.winfo_reqheight() for row in self._rows)
+        list_height = max(3 * row_heights[0], int(160 * scaling))
+        min_height = (
+            self._header.winfo_reqheight()
+            + self._footer.winfo_reqheight()
+            + 16  # content vertical padding
+            + list_height
+        )
+        min_height = min(
+            min_height, max(380, self.window.winfo_screenheight() - 80)
+        )
+        self._min_size = (min_width, min_height)
+        self.window.minsize(min_width, min_height)
+        width = max(self._provisional_size[0], min_width)
+        height = max(self._provisional_size[1], min_height)
+        width = min(width, max(min_width, self.window.winfo_screenwidth() - 40))
+        height = min(
+            height, max(min_height, self.window.winfo_screenheight() - 40)
+        )
+        self.window.geometry(f"{width}x{height}")
 
     # -- scrolling ------------------------------------------------------
     def _apply_scroll_tag(self, widget) -> None:
@@ -251,14 +330,20 @@ class VoiceSampleDialog:
         if total > 0:
             self._canvas.yview_moveto(max(0.0, heading.winfo_y() / total))
 
+    def refresh_current_voices(self, current_voices: dict[str, str]) -> None:
+        """Sync 'currently selected' marks in place (no raise/scroll)."""
+        if self._closed:
+            return
+        self.current_voices = dict(current_voices)
+        self._refresh_current_labels()
+
     def bring_to_front(self, current_voices: dict[str, str] | None = None,
                        provider: str | None = None) -> None:
         """Reuse the single instance: refresh marks, raise, reposition."""
         if self._closed:
             return
         if current_voices is not None:
-            self.current_voices = dict(current_voices)
-            self._refresh_current_labels()
+            self.refresh_current_voices(current_voices)
         self.window.deiconify()
         self.window.lift()
         self.window.focus_force()
@@ -269,21 +354,25 @@ class VoiceSampleDialog:
     def _add_row(self, parent, index: int, voice: VoiceSample) -> None:
         key = (voice.provider, voice.voice_id)
         row = ttk.Frame(parent, padding=(4, 3))
+        self._rows.append(row)
         row.grid(row=index, column=0, sticky="ew")
         row.columnconfigure(0, weight=1)
 
         text_frame = ttk.Frame(row)
         text_frame.grid(row=0, column=0, sticky="ew")
         text_frame.columnconfigure(0, weight=1)
-        ttk.Label(text_frame, text=voice.display_name).grid(row=0, column=0, sticky="w")
+        name_label = ttk.Label(text_frame, text=voice.display_name)
+        name_label.grid(row=0, column=0, sticky="w")
+        self._name_labels[key] = name_label
         desc_label = ttk.Label(
             text_frame, text=voice.description, foreground="#555555", wraplength=340
         )
         desc_label.grid(row=1, column=0, sticky="ew")
+        self._desc_labels.append(desc_label)
         desc_label.bind(
             "<Configure>",
             lambda event, label=desc_label: label.configure(
-                wraplength=max(120, event.width - 4)
+                wraplength=max(40, event.width - 4)
             ),
         )
         current_label = ttk.Label(row, text="")
@@ -299,11 +388,13 @@ class VoiceSampleDialog:
         )
         play_button.grid(row=0, column=2, padx=(8, 0))
         self._play_buttons[key] = play_button
-        ttk.Button(
+        select_button = ttk.Button(
             row,
             text="選用此聲線" if self.on_select is not None else "複製聲線 ID",
             command=lambda v=voice: self._select(v),
-        ).grid(row=0, column=3, padx=(6, 0))
+        )
+        select_button.grid(row=0, column=3, padx=(6, 0))
+        self._select_buttons.append(select_button)
         self._refresh_current_labels()
 
     def _refresh_current_labels(self) -> None:

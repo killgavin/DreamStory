@@ -252,3 +252,139 @@ def test_standalone_dialog_mapped_and_close_ends_root():
     assert dialog.window.winfo_ismapped()
     dialog.close()
     assert closed
+
+
+# -- round-2 regressions ---------------------------------------------------
+
+class _FakeWinsound:
+    SND_FILENAME = 0x00020000
+    SND_ASYNC = 0x0001
+    SND_PURGE = 0x0040
+
+    def __init__(self):
+        self.events = []
+        self.active = None
+        self._lock = threading.Lock()
+
+    def PlaySound(self, sound, flags):
+        with self._lock:
+            if flags & self.SND_PURGE:
+                self.events.append(("PURGE", self.active, threading.current_thread().name))
+                self.active = None
+            else:
+                stem = Path(sound).stem
+                self.events.append(("START", stem, threading.current_thread().name))
+                self.active = stem
+
+
+class _FakeWaveHandle:
+    def __init__(self, seconds):
+        self._frames = int(seconds * 16000)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def getnframes(self):
+        return self._frames
+
+    def getframerate(self):
+        return 16000
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [("Achernar", "Kore"), ("Achernar", "Achernar")],
+    ids=["cross-voice", "same-voice-replay"],
+)
+def test_stale_worker_cannot_purge_new_playback(first, second, monkeypatch):
+    """P1-05: old worker delayed in wave.open must not stop new sound."""
+    import sys
+
+    from app.voice_samples import dialog as dialog_module
+
+    fake = _FakeWinsound()
+    monkeypatch.setitem(sys.modules, "winsound", fake)
+    release_first_open = threading.Event()
+    first_open_entered = threading.Event()
+    second_open_entered = threading.Event()
+    opens = []
+
+    def fake_wave_open(path, _mode):
+        opens.append(path)
+        if len(opens) == 1:
+            first_open_entered.set()
+            release_first_open.wait(5)
+            return _FakeWaveHandle(0)
+        second_open_entered.set()
+        return _FakeWaveHandle(30)
+
+    monkeypatch.setattr(dialog_module.wave, "open", fake_wave_open)
+    root = sample_path("gemini", first).parent
+    cancel_first = threading.Event()
+    cancel_second = threading.Event()
+    worker_first = threading.Thread(
+        target=dialog_module.play_sample_audio,
+        args=(root / f"{first}.wav", cancel_first),
+        name="old-worker",
+    )
+    worker_first.start()
+    assert first_open_entered.wait(5)
+    # Main-thread stop path (switch voice / close), then new playback.
+    cancel_first.set()
+    dialog_module.stop_sample_audio()
+    worker_second = threading.Thread(
+        target=dialog_module.play_sample_audio,
+        args=(root / f"{second}.wav", cancel_second),
+        name="new-worker",
+    )
+    worker_second.start()
+    assert second_open_entered.wait(5)
+    release_first_open.set()  # stale worker wakes and sees cancellation
+    worker_first.join(5)
+    assert not worker_first.is_alive()
+    # No purge from the stale worker; the new sound is still active.
+    assert fake.active == second
+    assert fake.events == [
+        ("START", first, "old-worker"),
+        ("PURGE", first, threading.current_thread().name),
+        ("START", second, "new-worker"),
+    ]
+    cancel_second.set()
+    worker_second.join(5)
+    assert not worker_second.is_alive()
+    assert fake.active is None
+    assert fake.events[-1] == ("PURGE", second, "new-worker")
+
+
+@pytest.mark.parametrize("scaling", [2.0, 2.667])
+def test_high_dpi_minimum_size_keeps_names_and_list_visible(scaling):
+    """P2-01: at min size, names fit and the list keeps real height."""
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk unavailable: {exc}")
+    root.withdraw()
+    root.tk.call("tk", "scaling", scaling)
+    dialog = VoiceSampleDialog(
+        root,
+        standalone=True,
+        audio_player=lambda p, e: None,
+        audio_stopper=lambda: None,
+    )
+    try:
+        min_width, min_height = dialog._min_size
+        dialog.window.geometry(f"{min_width}x{min_height}")
+        root.update_idletasks()
+        root.update()
+        for key in [("gemini", "Achernar"), ("azure", "zh-CN-XiaoxiaoNeural")]:
+            label = dialog._name_labels[key]
+            assert label.winfo_width() >= label.winfo_reqwidth() - 2, key
+        # List area must hold several rows, not collapse to a few px.
+        assert dialog._canvas.winfo_height() >= 120
+    finally:
+        dialog.close()
+        root.destroy()
