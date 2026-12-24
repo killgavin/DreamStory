@@ -318,6 +318,40 @@ def test_standalone_dialog_mapped_and_close_ends_root():
     assert closed
 
 
+def test_dialog_centres_on_screen_after_layout():
+    """Centring uses the laid-out size at first show, not __init__ sizes."""
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk unavailable: {exc}")
+    root.withdraw()
+    dialog = VoiceSampleDialog(
+        root, standalone=True,
+        audio_player=lambda p, e: None, audio_stopper=lambda: None,
+    )
+    try:
+        # Let after_idle show + centre + verify passes run.
+        for _ in range(10):
+            root.update_idletasks()
+            root.update()
+        win = dialog.window
+        assert dialog._centered
+        screen_w = win.winfo_screenwidth()
+        screen_h = win.winfo_screenheight()
+        if win.winfo_width() <= screen_w - 32:
+            error_x = (win.winfo_rootx() + win.winfo_width() // 2) - screen_w // 2
+            assert abs(error_x) <= 4, (error_x, win.winfo_rootx(), win.winfo_width(), screen_w)
+        if win.winfo_height() <= screen_h - 96:
+            error_y = (win.winfo_rooty() + win.winfo_height() // 2) - screen_h // 2
+            assert abs(error_y) <= 4, (error_y, win.winfo_rooty(), win.winfo_height(), screen_h)
+        # Footer stays on screen regardless.
+        assert win.winfo_rooty() + win.winfo_height() <= screen_h - 64 + 4
+    finally:
+        dialog.close()
+        root.destroy()
+
+
 # -- round-2 regressions ---------------------------------------------------
 
 class _FakeWinsound:

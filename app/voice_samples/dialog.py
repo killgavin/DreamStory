@@ -163,6 +163,7 @@ class VoiceSampleDialog:
         self._section_headings: dict[str, ttk.Label] = {}
         self._last_copied: tuple[str, str] | None = None
         self._closed = False
+        self._centered = False
         self._parent = parent
         self._last_wrap_width: int | None = None
         # Resolve the assets root and list sample files ONCE. The old
@@ -340,10 +341,88 @@ class VoiceSampleDialog:
             return
         try:
             self.window.deiconify()
+            if not self._centered:
+                self._center_on_screen()
             self.window.lift()
             # focus_set, not focus_force: force can fight Windows
             # foreground rules; the window is transient to settings.
             self.window.focus_set()
+        except TclError:
+            pass
+
+    def _center_on_screen(self) -> None:
+        """Centre using the *laid-out* size, once, at first show.
+
+        _apply_minimum_size() runs in __init__ before the window is
+        mapped: its geometry is computed from requested sizes of
+        not-yet-realised ttk widgets, which on Windows (theme fonts,
+        scaling) can differ from the final size -- the window then
+        grows/shrinks from the pre-computed top-left corner and ends
+        up visibly off-centre (Gavin: '置中看不出成效'). _show_window
+        runs via after_idle, so by here layout has settled; measure
+        the actual size (and requested size, in case the window
+        manager has not applied minsize yet) and centre that.
+        update_idletasks() here is a single idle-time layout pass,
+        not inside the button callback that froze on Windows.
+        """
+        self._centered = True
+        self.window.update_idletasks()
+        screen_width = self.window.winfo_screenwidth()
+        screen_height = self.window.winfo_screenheight()
+        # Desired size is the provisional 760x800 unless content
+        # minimums demand more. If the laid-out window already came
+        # up larger than that (theme/scaling grew it), centre the
+        # actual size; if it came up smaller (geometry not yet
+        # applied at measure time), keep the desired size -- never
+        # shrink the dialog below its designed size.
+        width = max(
+            self._provisional_size[0],
+            self._min_size[0],
+            self.window.winfo_width(),
+        )
+        height = max(
+            self._provisional_size[1],
+            self._min_size[1],
+            self.window.winfo_height(),
+        )
+        x = (screen_width - width) // 2
+        y = (screen_height - height) // 2
+        width, height, x, y = fit_window_geometry(
+            width, height, x, y, screen_width, screen_height
+        )
+        self.window.geometry(f"{width}x{height}+{x}+{y}")
+        # One verification pass after the window manager has actually
+        # placed the window (decorations can offset the client area
+        # from the requested +x+y, especially on Windows).
+        self.window.after_idle(self._verify_centered)
+
+    def _verify_centered(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.window.update_idletasks()
+            width = self.window.winfo_width()
+            height = self.window.winfo_height()
+            if width <= 1 or height <= 1:
+                return
+            screen_width = self.window.winfo_screenwidth()
+            screen_height = self.window.winfo_screenheight()
+            # Only correct when the window fits with room to centre;
+            # clamped (oversized) windows stay clamped by design.
+            if width > screen_width - _SCREEN_RESERVE_X:
+                return
+            if height > screen_height - _SCREEN_RESERVE_Y:
+                return
+            error_x = (self.window.winfo_rootx() + width // 2) - screen_width // 2
+            error_y = (self.window.winfo_rooty() + height // 2) - screen_height // 2
+            if abs(error_x) <= 2 and abs(error_y) <= 2:
+                return
+            x = self.window.winfo_rootx() - error_x
+            y = self.window.winfo_rooty() - error_y
+            width, height, x, y = fit_window_geometry(
+                width, height, x, y, screen_width, screen_height
+            )
+            self.window.geometry(f"{width}x{height}+{x}+{y}")
         except TclError:
             pass
 

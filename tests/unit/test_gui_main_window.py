@@ -683,6 +683,16 @@ def test_history_parent_with_child_cannot_be_deleted_and_shows_lineage(
     try:
         _select_history_item(root, window, parent.job_id)
         assert child.job_id in window.history_tree.get_children(parent.job_id)
+        # Children must be *visible*: tree column shown, parent
+        # expanded with a revision count, child labelled as revision.
+        assert "tree" in str(window.history_tree.cget("show"))
+        parent_item = window.history_tree.item(parent.job_id)
+        assert parent_item["open"] in (1, True, "1")
+        assert "1 個修正版" in parent_item["text"]
+        child_item = window.history_tree.item(child.job_id)
+        assert child_item["text"].startswith("↳ 修正版 #1｜")
+        assert "revision" in child_item["tags"]
+        assert window.history_tree.set(child.job_id, "state") == "已完成"
         window._delete_selected()
         assert confirmations == []
         assert runner.jobs.job_dir(parent.job_id).is_dir()
@@ -1103,9 +1113,11 @@ def test_p2_defaults_txt_clear_voice_keep_and_history_import(tmp_path: Path) -> 
         )
         assert outcome.state is JobState.COMPLETED
         window.refresh_history(); root.update()
+        # Title lives in the #0 tree column; values start at 類型.
+        assert window.history_tree.item(outcome.job_id, "text") == "小熊的晚安故事"
         values = window.history_tree.item(outcome.job_id, "values")
-        assert values[0] == "小熊的晚安故事"
-        assert values[1] == "貼上故事"
+        assert values[0] == "貼上故事"
+        assert values[1] == "已完成"
         window.history_tree.selection_set(outcome.job_id)
         window._history_selected(); root.update()
         assert "月亮升起來了" in window.input_text.get("1.0", "end-1c")

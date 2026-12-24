@@ -127,6 +127,21 @@ class MainWindow:
         ResearchVerificationStatus.PARTIAL: "部分查證",
         ResearchVerificationStatus.UNVERIFIED: "未查證",
     }
+    # History rows show a human state label, not the raw enum name.
+    _HISTORY_STATE_LABELS = {
+        JobState.CREATED: "已建立",
+        JobState.GENERATING: "產生中",
+        JobState.VALIDATING: "檢查中",
+        JobState.DRAFT_READY: "草稿就緒",
+        JobState.SEGMENTING: "切段中",
+        JobState.SYNTHESIZING: "配音中",
+        JobState.POSTPROCESSING: "後製中",
+        JobState.VERIFYING: "驗證中",
+        JobState.COMPLETED: "已完成",
+        JobState.FAILED: "失敗",
+        JobState.CANCEL_REQUESTED: "取消中",
+        JobState.CANCELLED: "已取消",
+    }
 
     def __init__(
         self,
@@ -429,17 +444,28 @@ class MainWindow:
         panel.grid(row=1, column=0, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(0, weight=1)
-        columns = ("title", "kind", "state", "created", "output")
-        self.history_tree = ttk.Treeview(panel, columns=columns, show="headings", selectmode="browse")
+        # show="tree headings": the #0 tree column carries the title
+        # plus the expand/collapse arrow and child indentation.
+        # The old show="headings" hid that column, so revision
+        # children were inserted under parents but completely
+        # invisible (no arrow to expand, no indent to read).
+        columns = ("kind", "state", "created", "output")
+        self.history_tree = ttk.Treeview(
+            panel, columns=columns, show="tree headings", selectmode="browse"
+        )
+        self.history_tree.heading("#0", text="標題（▶ 可展開修正版）", anchor="w")
+        self.history_tree.column("#0", width=200, minwidth=140, stretch=True, anchor="w")
         for column, label, width, stretch in (
-            ("title", "標題", 150, True),
             ("kind", "類型", 64, False),
-            ("state", "狀態", 92, False),
+            ("state", "狀態", 76, False),
             ("created", "建立時間", 132, False),
             ("output", "輸出檔案", 180, False),
         ):
             self.history_tree.heading(column, text=label)
             self.history_tree.column(column, width=width, minwidth=width, stretch=stretch, anchor="w")
+        # Revision children read as subordinate at a glance.
+        self.history_tree.tag_configure("revision", foreground="#555555")
+        self.history_tree.tag_configure("failed", foreground="#b91c1c")
         self.history_tree.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(panel, orient="vertical", command=self.history_tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
@@ -1818,17 +1844,40 @@ class MainWindow:
             self._history[manifest.job_id] = manifest
         # Insert parents before children so Treeview can represent the full lineage.
         loaded.sort(key=lambda item: (item.parent_job_id is not None, item.revision_number, -item.created_at.timestamp()))
+        child_counts: dict[str, int] = {}
         for manifest in loaded:
-            title = self.runner._title(manifest)
+            if manifest.parent_job_id in self._history:
+                child_counts[manifest.parent_job_id] = (
+                    child_counts.get(manifest.parent_job_id, 0) + 1
+                )
+        for manifest in loaded:
+            title = self.runner._title(manifest) or "匯入故事"
             created = manifest.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
             output = manifest.output_path or ""
-            revision_label = f"修正版 #{manifest.revision_number}｜{title}" if manifest.parent_job_id else (title or "匯入故事")
             parent_exists = manifest.parent_job_id in self._history
             parent_id = manifest.parent_job_id if parent_exists else ""
+            if parent_id:
+                # Indented by the tree column; the ↳ + 修正版 label
+                # makes the parent/child relation explicit even when
+                # titles are identical.
+                text = f"↳ 修正版 #{manifest.revision_number}｜{title}"
+            elif child_counts.get(manifest.job_id):
+                text = f"{title}（{child_counts[manifest.job_id]} 個修正版）"
+            else:
+                text = title
+            tags = []
+            if parent_id:
+                tags.append("revision")
+            if manifest.state is JobState.FAILED:
+                tags.append("failed")
             self.history_tree.insert(
                 parent_id, "end", iid=manifest.job_id,
+                text=text,
+                # Parents start expanded so children are visible
+                # without hunting for the arrow; user can collapse.
+                open=True,
+                tags=tuple(tags),
                 values=(
-                    revision_label,
                     (
                         self._story_option_tree_label(
                             manifest.request.story_kind,
@@ -1840,7 +1889,7 @@ class MainWindow:
                             else "匯入 TXT"
                         ) + ("・修飾" if manifest.request.processing_mode is ProcessingMode.POLISH else "")
                     ),
-                    manifest.state.value,
+                    self._HISTORY_STATE_LABELS.get(manifest.state, manifest.state.value),
                     created,
                     output,
                 ),
