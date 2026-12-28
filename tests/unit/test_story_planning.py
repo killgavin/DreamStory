@@ -692,8 +692,8 @@ def test_idiom_standard_review_prompt_assembly() -> None:
 def test_review_prompt_bans_de_count_rejection_and_checks_overmodification() -> None:
     review = load_prompt("story_structure_review_v1.txt")
     assert "不得以「的」字出現次數、全篇密度或單句數量作為退件依據" in review
-    assert "修飾語與贅詞（語意判斷）" in review
-    assert "缺乏實質敘事價值的疊字、形容詞堆疊" in review
+    assert "聽感與修飾（只守硬錯誤）" in review
+    assert "形容詞堆疊" in review and "只在明顯影響理解或朗讀時才算缺陷" in review
     assert "本機查核提示（HINT）" in review
 
 
@@ -758,7 +758,7 @@ def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
 
 
 def test_bedtime_opening_premise_prompts_have_no_meta_disclaimer() -> None:
-    assert GENERATION_FLOW_VERSION == "plan-review-v9"
+    assert GENERATION_FLOW_VERSION == "plan-review-v10"
     for name in (
         "story_plan_v1.txt",
         "story_writing_v1.txt",
@@ -1093,8 +1093,8 @@ def test_planning_prompt_makes_optional_fields_optional() -> None:
         assert "不得晚於 0.70" not in text
         assert "不得晚於 0.75" not in text
         assert "2–4 位角色" not in text
-    assert "僅為節奏指引" in planning_text
-    assert "僅為節奏指引" in writing_text
+    assert "不設比例" in planning_text and "15/45/25/15" not in planning_text
+    assert "不設比例" in writing_text and "15/45/25/15" not in writing_text
     assert "不是退件理由" in review_text
     assert "2–4 位角色" not in load_prompt("story_v3.txt")
 
@@ -1304,7 +1304,7 @@ def test_writing_prompt_has_story_specificity_and_anti_generic_guidance() -> Non
     assert "三次法則" in writing
     # Common imagery is allowed when it belongs to the scene.
     assert "月光" in writing and "微風" in writing
-    assert "不必每段都堆" in writing or "不必每段都堆感官" in writing
+    assert "避免無功能的同義修飾堆疊" in writing
 
 
 def test_idiom_bedtime_places_meaning_in_winding_down_across_all_layers() -> None:
@@ -1376,10 +1376,10 @@ def test_editorial_review_defers_minor_style_and_allows_two_to_three_priorities(
     """B3-AC2/AC3: review prompt separates substance from preference."""
     review = load_prompt("story_structure_review_v1.txt")
     assert "故事編輯" in review
-    assert "2–3" in review
+    assert "只指出實質缺陷" in review and "2–3" not in review
     assert "不要單獨退件" in review or "不要單獨" in review
     assert "偏好" in review
-    assert "安全、史實、資料契約等重大缺陷不受" in review
+    assert "安全、史實、資料契約等重大缺陷必須全部寫出" in review
     # The response contract is unchanged.
     assert '{"status":"PASS|NEEDS_REVISION","reasons":["..."]}' in review
 
@@ -1436,7 +1436,7 @@ def test_flow_version_v5_changes_new_keys_but_keeps_legacy_contracts(tmp_path: P
     """B3-AC4: new generation identity differs; legacy shapes are untouched."""
     from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 
-    assert GENERATION_FLOW_VERSION == "plan-review-v9"
+    assert GENERATION_FLOW_VERSION == "plan-review-v10"
     assert IDIOM_BEDTIME_PROMPT_VERSION == "idiom-bedtime-v2"
 
     request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
@@ -1620,13 +1620,13 @@ def test_listening_narrative_guidance_covers_current_writing_paths() -> None:
         assert "主持人口吻" in prompt
         assert "向聽眾提問" in prompt
         assert "懸念" in prompt
-        assert "語意" in prompt and "自然朗讀" in prompt and "形式最佳化" in prompt
+        assert "語意" in prompt and "自然朗讀" in prompt and ("閉眼聽得懂" in prompt or "形式最佳化" in prompt)
         # P2: natural spoken patterns and natural plot unknowns stay allowed.
         assert "不過度口語化" in prompt and "自然、清楚的口語句型" in prompt
         assert "不刻意製造" in prompt and "自然未知" in prompt
     writing = load_prompt("story_writing_v1.txt")
     assert "不全面禁止短句" in writing
-    assert "最小局部修改" in writing
+    assert "允許針對有問題的段落補寫或重寫" in writing
     # P1: shared guidance branches priority by mode; bedtime energy-down
     # must not leak into the standard (non-bedtime) branch.
     assert "睡前模式（原創睡前、成語睡前）" in writing
@@ -1649,12 +1649,8 @@ def test_listening_narrative_guidance_covers_current_writing_paths() -> None:
 
 def test_listening_review_is_secondary_capped_and_separates_tts_risk() -> None:
     review = load_prompt("story_structure_review_v1.txt")
-    assert "聽感快篩（次要檢查）" in review
-    assert "最多列 3 點" in review
+    assert "聽感與修飾（只守硬錯誤）" in review
     # Cap discipline: severity order, merge same-kind, no preference padding.
-    assert "依嚴重程度由高到低排序" in review
-    assert "同類或同一根因的問題合併為一點" in review
-    assert "不得為了湊滿上限附加偏好型或輕微問題" in review
     # Digits/abbreviations reject only on predictable misreading/difficulty.
     assert "未轉寫成念法" in review
     assert "可預期會造成明顯誤讀或理解困難" in review
@@ -1669,7 +1665,7 @@ def test_listening_review_is_secondary_capped_and_separates_tts_risk() -> None:
     assert "不單獨觸發 NEEDS_REVISION" in review
     assert "TTS 發音風險" in review
     assert "不得只因此退件或要求改寫故事" in review
-    assert "最小局部替換" in review
+    assert "提出具體局部修正" in review
     # Necessary particles for natural reading are allowed; only needless
     # 「的」 growth is barred.
     assert "無必要地增加「的」" in review
@@ -1724,7 +1720,7 @@ def _story_cached(runner: JobRunner, key: str) -> bool:
 
 
 def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
-    """Seed v8/v7/v6 and unversioned legacy entries; return the expected v9 key."""
+    """Seed v8/v7/v6 and unversioned legacy entries; return the expected v10 key."""
     from app.core.cache import canonical_hash
 
     plan = manifest.plan
@@ -1757,17 +1753,17 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
     )
     return CrossJobCache.story_key_for_manifest(
         manifest, **common,
-        generation_flow_version="plan-review-v9", plan_digest=plan_digest,
+        generation_flow_version="plan-review-v10", plan_digest=plan_digest,
     )
 
 
-def test_actual_generation_paths_use_v9_and_miss_old_cache(tmp_path: Path) -> None:
-    """P1: original/idiom-bedtime/idiom-standard resume paths carry v9.
+def test_actual_generation_paths_use_v10_and_miss_old_cache(tmp_path: Path) -> None:
+    """P1: original/idiom-bedtime/idiom-standard resume paths carry v10.
 
     Each job has a saved plan (and research for standard idiom) plus seeded
     v7/v6 and unversioned legacy cache entries; the actual generation path
     must regenerate instead of serving either old draft, and the recorded
-    story cache reference must be the v9 key.
+    story cache reference must be the v10 key.
     """
     cases = (
         (
@@ -1835,8 +1831,8 @@ def test_actual_generation_paths_use_v9_and_miss_old_cache(tmp_path: Path) -> No
         assert _story_cached(runner, expected_key), name
 
 
-def test_fresh_generation_records_v9_story_key(tmp_path: Path) -> None:
-    """A brand-new job (plan created inside the run) also records v9."""
+def test_fresh_generation_records_v10_story_key(tmp_path: Path) -> None:
+    """A brand-new job (plan created inside the run) also records v10."""
     fake = FakeLLMAdapter()
     runner = make_runner(tmp_path, fake)
     outcome = runner.generate_draft(
@@ -1850,7 +1846,7 @@ def test_fresh_generation_records_v9_story_key(tmp_path: Path) -> None:
     assert _story_cached(runner, expected_key)
 
 
-def test_no_plan_generate_path_still_carries_v9(tmp_path: Path) -> None:
+def test_no_plan_generate_path_still_carries_v10(tmp_path: Path) -> None:
     """P1: reaching story resolution without a plan must not hit legacy cache."""
     import threading
 

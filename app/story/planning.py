@@ -45,7 +45,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v9"
+GENERATION_FLOW_VERSION = "plan-review-v10"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -100,9 +100,9 @@ _TEMPLATE_LABELS = {
 _GUARDRAILS = {
     TopicType.IDIOM_METAPHOR: (
         "故事前提",
-        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，"
+        "成語寓意只作虛構發想：每篇從日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開，"
         "不要一開頭就跳進動作事件，也不要提編造、虛構、成語或來歷等 meta 說明，"
-        "不講成語出處、不編造典故；在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓。",
+        "不講成語出處、不編造典故；先有情境再在 winding_down 用一句自然的話點出成語正確用法，ending 只做安頓。",
     ),
     TopicType.KNOWLEDGE_QUESTION: (
         "未查證",
@@ -213,8 +213,8 @@ def planning_user_prompt(
     if is_idiom_bedtime(kind, style):
         lines.append(
             "成語睡前走直接寓意：topic_type 固定 idiom_metaphor，不查證、不講出處、不編典故；"
-            "開頭先交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，寓意由情節演出，"
-            "在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓；"
+            "每篇從日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節），成語情境從日常長出來，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，寓意由情節演出，"
+            "先有情境再在 winding_down 用一句自然的話點出成語正確用法，ending 只做安頓；"
             "不要寓意橋接段、現代例子段或長篇免責說明。bridge_note 與 modern_usage_example 填空字串。"
         )
     elif kind is StoryKind.IDIOM:
@@ -381,16 +381,10 @@ def plan_prompt_block(plan: StoryPlan) -> str:
         lines.extend(f"- {item}" for item in plan.must_not_do)
     if plan.bedtime_adaptation:
         lines.append(f"睡前調整：{plan.bedtime_adaptation}")
-    if plan.bedtime_template is not None:
-        lines.append(f"睡前模板：{plan.bedtime_template.value}")
     if plan.small_problem:
         lines.append(f"小問題：{plan.small_problem}")
-    if plan.peak_position is not None:
-        lines.append(f"最刺激時刻位置參考：約全篇 {plan.peak_position:.0%} 附近")
-    if plan.resolution_position is not None:
-        lines.append(f"主要情節收束位置參考：約全篇 {plan.resolution_position:.0%} 附近，之後以安頓收尾為主")
     if plan.refrain:
-        lines.append(f"重複安頓句（refrain）：{plan.refrain}")
+        lines.append(f"可選回返意象（refrain，適合時自然出現、不強制）：{plan.refrain}")
     if plan.landing_image:
         lines.append(f"降落畫面：{plan.landing_image}")
     if plan.sensory_dimming:
@@ -404,7 +398,7 @@ def plan_prompt_block(plan: StoryPlan) -> str:
         if plan.idiom_handling == "unverified_fictional_fallback":
             lines.append("研究未查證：故事須明說是編的故事、不是成語由來。")
         if plan.idiom_handling == "bedtime_metaphor":
-            lines.append("成語睡前直接寓意：開頭先交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，不講出處；寓意由情節演出，並在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓、不再解說或重述教訓。不要橋接段或長篇免責。")
+            lines.append("成語睡前直接寓意：每篇從日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節），成語情境從日常長出來，不跳進動作事件、不提編造、虛構、成語或來歷等 meta 說明，不講出處；寓意由情節演出，先有情境再在 winding_down 用一句自然的話點出成語正確用法，ending 只做安頓、不再解說或重述教訓。不要橋接段或長篇免責。")
     return "\n".join(lines)
 
 
@@ -663,7 +657,7 @@ def opening_meta_reasons(story: StoryResult) -> tuple[str, ...]:
         if match:
             return (
                 f"開頭出現 meta 說明「{match.group(0)}」：不要提編造、虛構、成語或來歷，"
-                "請刪掉這類開場白，改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進故事主體。",
+                "請刪掉這類開場白，改從日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開。",
             )
     return ()
 
