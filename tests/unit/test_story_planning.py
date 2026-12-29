@@ -761,7 +761,7 @@ def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
 
 
 def test_bedtime_opening_premise_prompts_have_no_meta_disclaimer() -> None:
-    assert GENERATION_FLOW_VERSION == "plan-review-v10"
+    assert GENERATION_FLOW_VERSION == "plan-review-v11"
     for name in (
         "story_plan_v1.txt",
         "story_writing_v1.txt",
@@ -1439,7 +1439,7 @@ def test_flow_version_v5_changes_new_keys_but_keeps_legacy_contracts(tmp_path: P
     """B3-AC4: new generation identity differs; legacy shapes are untouched."""
     from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 
-    assert GENERATION_FLOW_VERSION == "plan-review-v10"
+    assert GENERATION_FLOW_VERSION == "plan-review-v11"
     assert IDIOM_BEDTIME_PROMPT_VERSION == "idiom-bedtime-v2"
 
     request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
@@ -1630,13 +1630,15 @@ def test_listening_narrative_guidance_covers_current_writing_paths() -> None:
     writing = load_prompt("story_writing_v1.txt")
     assert "不全面禁止短句" in writing
     assert "允許針對有問題的段落補寫或重寫" in writing
-    # P1: shared guidance branches priority by mode; bedtime energy-down
-    # must not leak into the standard (non-bedtime) branch.
-    assert "睡前模式（原創睡前、成語睡前）" in writing
+    # P1: priority lives in mode sections, so bedtime energy-down never
+    # leaks into the standard assembly (and vice versa).
     assert "睡前氛圍與能量往下＞自然朗讀" in writing
-    assert "非睡前模式（成語一般）" in writing
     assert "史實與語意連貫＞成語寓意與兒童理解＞自然朗讀" in writing
-    assert "不套用睡前氛圍、能量往下或降落節奏" in writing
+    standard_writing = writing_guidance_prompt(StoryKind.IDIOM, NarrativeStyle.STANDARD)
+    assert "睡前氛圍" not in standard_writing and "能量往下" not in standard_writing
+    assert "史實與語意連貫＞成語寓意與兒童理解＞自然朗讀" in standard_writing
+    bedtime_writing = writing_guidance_prompt(StoryKind.IDIOM, NarrativeStyle.BEDTIME)
+    assert "睡前氛圍與能量往下＞自然朗讀" in bedtime_writing
     # Bedtime base prompts keep the bedtime priority...
     for bedtime in ("story_v3.txt", "idiom_bedtime_story_v1.txt"):
         assert "語意連貫＞睡前氛圍與能量往下＞自然朗讀" in load_prompt(bedtime)
@@ -1723,7 +1725,7 @@ def _story_cached(runner: JobRunner, key: str) -> bool:
 
 
 def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
-    """Seed v9/v8/v7/v6 and unversioned legacy entries; return the expected v10 key."""
+    """Seed v10/v9/v8/v7/v6 and unversioned legacy entries; return the expected v11 key."""
     from app.core.cache import canonical_hash
 
     plan = manifest.plan
@@ -1740,7 +1742,7 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
         "research_digest": research_digest,
     }
     plan_digest = canonical_hash(plan.to_dict()) if plan is not None else None
-    for old_version in ("plan-review-v9", "plan-review-v8", "plan-review-v7", "plan-review-v6"):
+    for old_version in ("plan-review-v10", "plan-review-v9", "plan-review-v8", "plan-review-v7", "plan-review-v6"):
         runner.cache._put(
             "story",
             CrossJobCache.story_key_for_manifest(
@@ -1756,17 +1758,17 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
     )
     return CrossJobCache.story_key_for_manifest(
         manifest, **common,
-        generation_flow_version="plan-review-v10", plan_digest=plan_digest,
+        generation_flow_version="plan-review-v11", plan_digest=plan_digest,
     )
 
 
-def test_actual_generation_paths_use_v10_and_miss_old_cache(tmp_path: Path) -> None:
-    """P1: original/idiom-bedtime/idiom-standard resume paths carry v10.
+def test_actual_generation_paths_use_v11_and_miss_old_cache(tmp_path: Path) -> None:
+    """P1: original/idiom-bedtime/idiom-standard resume paths carry v11.
 
     Each job has a saved plan (and research for standard idiom) plus seeded
-    v9/v8/v7/v6 and unversioned legacy cache entries; the actual generation path
+    v10/v9/v8/v7/v6 and unversioned legacy cache entries; the actual generation path
     must regenerate instead of serving either old draft, and the recorded
-    story cache reference must be the v10 key.
+    story cache reference must be the v11 key.
     """
     cases = (
         (
@@ -1834,8 +1836,8 @@ def test_actual_generation_paths_use_v10_and_miss_old_cache(tmp_path: Path) -> N
         assert _story_cached(runner, expected_key), name
 
 
-def test_fresh_generation_records_v10_story_key(tmp_path: Path) -> None:
-    """A brand-new job (plan created inside the run) also records v10."""
+def test_fresh_generation_records_v11_story_key(tmp_path: Path) -> None:
+    """A brand-new job (plan created inside the run) also records v11."""
     fake = FakeLLMAdapter()
     runner = make_runner(tmp_path, fake)
     outcome = runner.generate_draft(
@@ -1849,7 +1851,7 @@ def test_fresh_generation_records_v10_story_key(tmp_path: Path) -> None:
     assert _story_cached(runner, expected_key)
 
 
-def test_no_plan_generate_path_still_carries_v10(tmp_path: Path) -> None:
+def test_no_plan_generate_path_still_carries_v11(tmp_path: Path) -> None:
     """P1: reaching story resolution without a plan must not hit legacy cache."""
     import threading
 
@@ -1929,7 +1931,7 @@ def test_assembled_prompts_carry_mode_unique_clauses() -> None:
     )
     original = story_generation_prompt(StoryRequest("星星旅行", plan=plan))
     assert "故事主題：星星旅行" in original
-    assert "【故事規劃】" in original and "小問題：" in original
+    assert "【故事規劃】" in original and "小問題方向" in original
     assert "【研究資料" not in original
 
     idiom_plan = parse_story_plan(
@@ -2050,3 +2052,55 @@ def test_standard_idiom_assembly_excludes_bedtime_only_rules() -> None:
     assert "【睡前整體判斷（僅睡前模式）】" in bedtime_review
     assert "- 成語睡前：" in bedtime_review
     assert "- 成語一般：" not in bedtime_review
+
+
+def test_legacy_translation_exact_sentences_only_no_bare_word_damage() -> None:
+    """P1-R2-01/P1-01: exact legacy rule sentences translate; content survives."""
+    legacy_ratio = (
+        "四階段 opening／exploration／winding_down／ending 的預設參考約 "
+        "15/45/25/15，僅為節奏指引，不是驗收門檻，可依題材與長度彈性調整。"
+    )
+    normal = "農夫只說了一兩句話，門牌上寫著 15/45/25/15 這串數字。"
+    plan = parse_story_plan(
+        bedtime_plan_payload(
+            must_not_do=[legacy_ratio],
+            must_preserve=[normal],
+            bedtime_adaptation="四階段時間比例約 15/45/25/15，僅為節奏參考，不是驗收門檻，可依題材自然調整。",
+        ),
+        story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    block = plan_prompt_block(plan)
+    # Known ratio rule sentences are gone (qualitative replacement instead);
+    # the same digit string inside ordinary content is not a rule and stays.
+    assert block.count("15/45/25/15") == 1
+    assert normal in block
+    assert "不設比例" in block
+    # Bare 一兩句 in ordinary content is untouched, snapshot included.
+    assert "農夫只說了一兩句話" in block
+    assert normal in plan.must_preserve
+    assert legacy_ratio in plan.must_not_do
+
+
+def test_standard_assembly_has_no_bedtime_phrasing_but_keeps_pass_principle() -> None:
+    """P1-02/P2-R2-01: shared sections carry no bedtime direction for STANDARD."""
+    bedtime_phrases = (
+        "世界一起安靜下來", "有趣而不刺激", "small_problem", "為什麼安心",
+        "入場生硬", "回落過急", "能量往下", "睡前氛圍",
+        "每篇都從日常入場", "刺激與理解負擔整體漸降",
+    )
+    standard_writing = writing_guidance_prompt(StoryKind.IDIOM, NarrativeStyle.STANDARD)
+    bedtime_writing = writing_guidance_prompt(StoryKind.IDIOM, NarrativeStyle.BEDTIME)
+    for phrase in bedtime_phrases:
+        assert phrase not in standard_writing, phrase
+    for phrase in (
+        "世界一起安靜下來", "有趣而不刺激", "small_problem",
+        "能量往下", "睡前氛圍", "每篇都從日常入場",
+    ):
+        assert phrase in bedtime_writing, phrase
+
+    standard_review = structure_review_system_prompt(StoryKind.IDIOM, NarrativeStyle.STANDARD)
+    bedtime_review = structure_review_system_prompt(StoryKind.IDIOM, NarrativeStyle.BEDTIME)
+    assert "合格就 PASS" in standard_review
+    assert "合格就 PASS" in bedtime_review
+    assert "入場生硬" not in standard_review and "回落過急" not in standard_review

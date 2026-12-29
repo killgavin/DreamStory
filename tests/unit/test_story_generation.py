@@ -42,9 +42,10 @@ def test_story_prompt_v2_contains_target_chars_and_inclusive_suggested_bounds() 
     ))
     assert "目標字數：約 1620 字" in prompt
     assert "建議範圍 1377–1863 字（含上下界）" in prompt
-    assert "僅為創作參考" in prompt
+    assert "設定時長與字數只是參考值" in prompt
+    assert "偏離此範圍仍是有效故事" in prompt
     assert "故事主題：星星旅行" in prompt
-    assert "目標時長：10 分鐘" in prompt
+    assert "目標時長（參考值）：約 10 分鐘" in prompt
 
 
 def test_story_prompt_version_selects_v1_compatibly_and_v2_guidance() -> None:

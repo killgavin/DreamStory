@@ -45,7 +45,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v10"
+GENERATION_FLOW_VERSION = "plan-review-v11"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -303,7 +303,8 @@ def planning_user_prompt(
         lines.append(
             "本模式為睡前故事：必須填 bedtime_template、landing_image、"
             "sensory_dimming 與 bedtime_adaptation。small_problem 只在 bedtime_template 為 "
-            "small_problem 時必填，其餘模板可留空；peak_position、resolution_position、"
+            "small_problem 時必填（可寫一個或一組相關小事），其餘模板可留空或填有幫助的方向；"
+            "peak_position、resolution_position、"
             "refrain 為選填（沒有問題或不想重複句時填 null／空字串，不要為了填空而製造衝突）。"
         )
     else:
@@ -441,17 +442,61 @@ def parse_story_plan(
         raise StoryPlanError(f"STORY_PLAN_INVALID: {exc}") from exc
 
 
-# Legacy (pre-v10) system rules that may sit inside a saved plan snapshot.
-# A reused v9 plan must not re-inject the retired sentence-count opening
-# into writing/review; translate at assembly time only, never rewrite the
-# stored snapshot or re-plan.
+# Legacy (pre-v11) system rules that may sit inside a saved plan snapshot.
+# A reused old plan must not re-inject the retired sentence-count opening
+# or phase-ratio anchors into writing/review; translate at assembly time
+# only, never rewrite the stored snapshot or re-plan. Every entry is a
+# complete known rule sentence/clause copied from the retired prompts or
+# guardrails — never a bare phrase — so ordinary story content that merely
+# mentions e.g. 「一兩句話」 passes through untouched.
 _LEGACY_PLAN_RULE_REWRITES = (
-    ("開頭先用一至兩句交代故事前提", "每篇從日常入場，先安頓故事前提（長度依情節）"),
-    ("用一至兩句交代故事前提", "從日常入場安頓故事前提（長度依情節）"),
-    ("一至兩句交代故事前提", "從日常入場安頓故事前提（長度依情節）"),
-    ("一兩句交代故事前提", "從日常入場安頓故事前提（長度依情節）"),
-    ("一至兩句", "依情節的長度"),
-    ("一兩句", "依情節的長度"),
+    # Retired sentence-count opening rules (exact legacy wording).
+    (
+        "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體",
+        "每篇從日常入場，先安頓故事前提（時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開",
+    ),
+    (
+        "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態的安頓開場，如「河邊住著一隻小水獺，每天傍晚都去渡口等船」）；前提是故事世界內的設定，再進入故事主體",
+        "每篇從日常入場，先安頓故事前提（時間、地點、主角與日常狀態，如「河邊住著一隻小水獺，每天傍晚都去渡口等船」，長度依情節）再讓情境自然展開",
+    ),
+    (
+        "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體；寓意是否由情節演出",
+        "開頭是否有日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開；寓意是否由情節演出",
+    ),
+    (
+        "改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進故事主體",
+        "改從日常入場安頓故事前提（時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開",
+    ),
+    (
+        "開頭用一兩句安頓出一個具體世界：時間、地點、光線、聲音，以及主角正在做的小事",
+        "每篇從日常入場，先安頓一個具體世界：時間、地點、光線、聲音，以及主角正在做的日常小事，長度依情節",
+    ),
+    (
+        "開頭一兩句就讓聽眾進入一個具體的地方：時間、光線、聲音，以及誰在那裡做著什麼小事",
+        "每篇從日常入場，先讓聽眾進入一個具體的地方：時間、光線、聲音，以及誰在那裡做著什麼日常小事，長度依情節",
+    ),
+    # Retired phase-ratio rules (exact legacy wording) become the
+    # qualitative four-phase guidance; no numeric anchor survives.
+    (
+        "四階段時間比例約 15/45/25/15 僅供參考，不是硬性驗收標準。",
+        "四階段是定性功能，不設比例，長度依情節。",
+    ),
+    (
+        "四階段 opening／exploration／winding_down／ending 的預設參考約 15/45/25/15，僅為節奏指引，不是驗收門檻，可依題材與長度彈性調整。",
+        "四階段 opening／exploration／winding_down／ending 是定性功能，不設比例，長度依情節。",
+    ),
+    (
+        "四階段時間比例約 15/45/25/15，僅為節奏參考，不是驗收門檻，可依題材自然調整。",
+        "四階段是定性功能，不設比例，長度依情節。",
+    ),
+    (
+        "四階段 opening／exploration／winding_down／ending 的預設參考約 15/45/25/15；這僅為節奏指引，不是驗收門檻，可依題材與長度調整。",
+        "四階段 opening／exploration／winding_down／ending 是定性功能，不設比例，長度依情節。",
+    ),
+    (
+        "四階段比例與 15/45/25/15 不同；比例不同本身不是退件理由。",
+        "四階段長度比例與任何預設不同；比例、句數、密度與創意偏好都不是退件理由。",
+    ),
 )
 
 
@@ -482,7 +527,7 @@ def plan_prompt_block(plan: StoryPlan) -> str:
     if plan.bedtime_adaptation:
         lines.append(f"睡前調整：{_translate_legacy_plan_text(plan.bedtime_adaptation)}")
     if plan.small_problem:
-        lines.append(f"小問題：{_translate_legacy_plan_text(plan.small_problem)}")
+        lines.append(f"小問題方向（可自然發展、合併或延伸，不必只寫這一項）：{_translate_legacy_plan_text(plan.small_problem)}")
     if plan.refrain:
         lines.append(f"可選回返意象（refrain，適合時自然出現、不強制）：{_translate_legacy_plan_text(plan.refrain)}")
     if plan.landing_image:
