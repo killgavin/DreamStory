@@ -761,7 +761,7 @@ def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
 
 
 def test_bedtime_opening_premise_prompts_have_no_meta_disclaimer() -> None:
-    assert GENERATION_FLOW_VERSION == "plan-review-v12"
+    assert GENERATION_FLOW_VERSION == "plan-review-v13"
     for name in (
         "story_plan_v1.txt",
         "story_writing_v1.txt",
@@ -1439,7 +1439,7 @@ def test_flow_version_v5_changes_new_keys_but_keeps_legacy_contracts(tmp_path: P
     """B3-AC4: new generation identity differs; legacy shapes are untouched."""
     from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 
-    assert GENERATION_FLOW_VERSION == "plan-review-v12"
+    assert GENERATION_FLOW_VERSION == "plan-review-v13"
     assert IDIOM_BEDTIME_PROMPT_VERSION == "idiom-bedtime-v2"
 
     request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
@@ -1725,7 +1725,7 @@ def _story_cached(runner: JobRunner, key: str) -> bool:
 
 
 def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
-    """Seed v11/v10/v9/v8/v7/v6 and unversioned legacy entries; return the expected v12 key."""
+    """Seed v12/v11/v10/v9/v8/v7/v6 and unversioned legacy entries; return the expected v13 key."""
     from app.core.cache import canonical_hash
 
     plan = manifest.plan
@@ -1742,7 +1742,7 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
         "research_digest": research_digest,
     }
     plan_digest = canonical_hash(plan.to_dict()) if plan is not None else None
-    for old_version in ("plan-review-v11", "plan-review-v10", "plan-review-v9", "plan-review-v8", "plan-review-v7", "plan-review-v6"):
+    for old_version in ("plan-review-v12", "plan-review-v11", "plan-review-v10", "plan-review-v9", "plan-review-v8", "plan-review-v7", "plan-review-v6"):
         runner.cache._put(
             "story",
             CrossJobCache.story_key_for_manifest(
@@ -1758,17 +1758,17 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
     )
     return CrossJobCache.story_key_for_manifest(
         manifest, **common,
-        generation_flow_version="plan-review-v12", plan_digest=plan_digest,
+        generation_flow_version="plan-review-v13", plan_digest=plan_digest,
     )
 
 
-def test_actual_generation_paths_use_v12_and_miss_old_cache(tmp_path: Path) -> None:
-    """P1: original/idiom-bedtime/idiom-standard resume paths carry v12.
+def test_actual_generation_paths_use_v13_and_miss_old_cache(tmp_path: Path) -> None:
+    """P1: original/idiom-bedtime/idiom-standard resume paths carry v13.
 
     Each job has a saved plan (and research for standard idiom) plus seeded
     v11/v10/v9/v8/v7/v6 and unversioned legacy cache entries; the actual generation path
     must regenerate instead of serving either old draft, and the recorded
-    story cache reference must be the v12 key.
+    story cache reference must be the v13 key.
     """
     cases = (
         (
@@ -2016,9 +2016,9 @@ def test_sentence_prosody_skips_gemini_and_duration_is_reference() -> None:
 def test_legacy_v9_plan_rule_translated_at_assembly_not_in_snapshot() -> None:
     """P1-01: a reused v9 plan must not re-inject the retired opening limit."""
     legacy_rule = (
-        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提"
-        "（時間、地點、主角與日常狀態）再進入故事主體，"
-        "不要一開頭就跳進動作事件。"
+        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，"
+        "不要一開頭就跳進動作事件，也不要提編造、虛構、成語或來歷等 meta 說明，"
+        "不講成語出處、不編造典故；在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓。"
     )
     plan = parse_story_plan(
         bedtime_plan_payload(must_not_do=[legacy_rule]),
@@ -2113,6 +2113,34 @@ def test_legacy_translation_scoped_to_bedtime_rule_field_only() -> None:
     ):
         assert block.count(legacy) == 5
         assert quoted in block and negated in block
+
+
+def test_legacy_translation_whole_item_exact_match_only() -> None:
+    """B': only a whole must_not_do item equal to a retired rule swaps."""
+    legacy = "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體"
+    custom = "不要讓主角在結尾突然醒來。"
+    ascii_quoted = f'老師唸道:"{legacy}",大家都笑了。'
+    long_negated = f"不要因為趕時間就省略安頓、直接跳進事件，也就是{legacy}，那樣太生硬。"
+    mixed = f"{legacy}，另外不要出現追逐場面。"
+    plan = parse_story_plan(
+        bedtime_plan_payload(
+            must_not_do=[legacy, custom, ascii_quoted, long_negated, mixed],
+        ),
+        story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    block = plan_prompt_block(plan, StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)
+    # Exact whole item swapped; every other entry verbatim.
+    assert "從日常入場" in block
+    for item in (custom, ascii_quoted, long_negated, mixed):
+        assert item in block
+    assert block.count(legacy) == 3  # quoted + negated + mixed only
+    # Snapshot untouched.
+    assert legacy in plan.must_not_do
+    # STANDARD mode never translates, exact item included.
+    standard = plan_prompt_block(plan, StoryKind.IDIOM, NarrativeStyle.STANDARD)
+    assert standard.count(legacy) == 4
+    assert "從日常入場" not in standard
 
 
 def test_standard_assembly_has_no_bedtime_phrasing_but_keeps_pass_principle() -> None:

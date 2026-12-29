@@ -45,7 +45,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v12"
+GENERATION_FLOW_VERSION = "plan-review-v13"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -442,113 +442,48 @@ def parse_story_plan(
         raise StoryPlanError(f"STORY_PLAN_INVALID: {exc}") from exc
 
 
-# Legacy (pre-v11) system rules that may sit inside a saved plan snapshot.
+# Legacy system guardrail items that may sit inside a saved plan snapshot.
 # A reused old plan must not re-inject the retired sentence-count opening
-# or phase-ratio anchors into writing/review; translate at assembly time
-# only, never rewrite the stored snapshot or re-plan. Every entry is a
-# complete known rule sentence/clause copied from the retired prompts or
-# guardrails — never a bare phrase — so ordinary story content that merely
-# mentions e.g. 「一兩句話」 passes through untouched.
-_LEGACY_PLAN_RULE_REWRITES = (
+# or phase-ratio anchors into writing/review. Translation is whole-item
+# exact match only (roundtable B', 2026-12-29): a must_not_do entry that
+# is character-for-character a known retired system rule is swapped for
+# its current wording at assembly time; anything else — custom, quoted,
+# negated or mixed entries — renders verbatim. No substring, quote or
+# negation parsing: a mixed entry that slips through is handled by the
+# user re-planning the same topic manually. The stored snapshot and the
+# plan digest are never rewritten.
+_LEGACY_MUST_NOT_DO_ITEMS = {
+    # Retired idiom-metaphor guardrail, exactly as appended pre-v11.
+    (
+        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體，"
+        "不要一開頭就跳進動作事件，也不要提編造、虛構、成語或來歷等 meta 說明，"
+        "不講成語出處、不編造典故；在 winding_down 用一句自然的話帶出成語正確用法，ending 只做安頓。"
+    ): (
+        "成語寓意只作虛構發想：每篇從日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開，"
+        "不要一開頭就跳進動作事件，也不要提編造、虛構、成語或來歷等 meta 說明，"
+        "不講成語出處、不編造典故；先有情境再在 winding_down 用一句自然的話點出成語正確用法，ending 只做安頓。"
+    ),
     # Retired sentence-count opening rules (exact legacy wording).
-    (
-        "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體",
-        "每篇從日常入場，先安頓故事前提（時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開",
-    ),
-    (
-        "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態的安頓開場，如「河邊住著一隻小水獺，每天傍晚都去渡口等船」）；前提是故事世界內的設定，再進入故事主體",
-        "每篇從日常入場，先安頓故事前提（時間、地點、主角與日常狀態，如「河邊住著一隻小水獺，每天傍晚都去渡口等船」，長度依情節）再讓情境自然展開",
-    ),
-    (
-        "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體；寓意是否由情節演出",
-        "開頭是否有日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開；寓意是否由情節演出",
-    ),
-    (
-        "開頭是否先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體；寓意是否由情節演出",
-        "開頭是否有日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開；寓意是否由情節演出",
-    ),
-    (
-        "改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進故事主體",
-        "改從日常入場安頓故事前提（時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開",
-    ),
-    (
-        "開頭用一兩句安頓出一個具體世界：時間、地點、光線、聲音，以及主角正在做的小事",
-        "每篇從日常入場，先安頓一個具體世界：時間、地點、光線、聲音，以及主角正在做的日常小事，長度依情節",
-    ),
-    (
-        "開頭一兩句就讓聽眾進入一個具體的地方：時間、光線、聲音，以及誰在那裡做著什麼小事",
-        "每篇從日常入場，先讓聽眾進入一個具體的地方：時間、光線、聲音，以及誰在那裡做著什麼日常小事，長度依情節",
-    ),
-    # Retired phase-ratio rules (exact legacy wording) become the
-    # qualitative four-phase guidance; no numeric anchor survives.
-    (
-        "四階段時間比例約 15/45/25/15 僅供參考，不是硬性驗收標準。",
-        "四階段是定性功能，不設比例，長度依情節。",
-    ),
-    (
-        "四階段 opening／exploration／winding_down／ending 的預設參考約 15/45/25/15，僅為節奏指引，不是驗收門檻，可依題材與長度彈性調整。",
-        "四階段 opening／exploration／winding_down／ending 是定性功能，不設比例，長度依情節。",
-    ),
-    (
-        "四階段時間比例約 15/45/25/15，僅為節奏參考，不是驗收門檻，可依題材自然調整。",
-        "四階段是定性功能，不設比例，長度依情節。",
-    ),
-    (
-        "四階段 opening／exploration／winding_down／ending 的預設參考約 15/45/25/15；這僅為節奏指引，不是驗收門檻，可依題材與長度調整。",
-        "四階段 opening／exploration／winding_down／ending 是定性功能，不設比例，長度依情節。",
-    ),
-    (
-        "四階段比例與 15/45/25/15 不同；比例不同本身不是退件理由。",
-        "四階段長度比例與任何預設不同；比例、句數、密度與創意偏好都不是退件理由。",
-    ),
-    # Short retired ratio clause (no trailing guidance); longer entries
-    # above win first because translation tries longest matches first.
-    (
-        "四階段時間比例約 15/45/25/15",
-        "四階段是定性功能，不設比例，長度依情節",
-    ),
-)
+    "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體": "每篇從日常入場，先安頓故事前提（時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開",
+    "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態的安頓開場，如「河邊住著一隻小水獺，每天傍晚都去渡口等船」）；前提是故事世界內的設定，再進入故事主體": "每篇從日常入場，先安頓故事前提（時間、地點、主角與日常狀態，如「河邊住著一隻小水獺，每天傍晚都去渡口等船」，長度依情節）再讓情境自然展開",
+    "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體；寓意是否由情節演出": "開頭是否有日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開；寓意是否由情節演出",
+    "開頭是否先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體；寓意是否由情節演出": "開頭是否有日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開；寓意是否由情節演出",
+    "改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進故事主體": "改從日常入場安頓故事前提（時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開",
+    "開頭用一兩句安頓出一個具體世界：時間、地點、光線、聲音，以及主角正在做的小事": "每篇從日常入場，先安頓一個具體世界：時間、地點、光線、聲音，以及主角正在做的日常小事，長度依情節",
+    "開頭一兩句就讓聽眾進入一個具體的地方：時間、光線、聲音，以及誰在那裡做著什麼小事": "每篇從日常入場，先讓聽眾進入一個具體的地方：時間、光線、聲音，以及誰在那裡做著什麼日常小事，長度依情節",
+    # Retired phase-ratio rules become qualitative four-phase guidance.
+    "四階段時間比例約 15/45/25/15 僅供參考，不是硬性驗收標準。": "四階段是定性功能，不設比例，長度依情節。",
+    "四階段 opening／exploration／winding_down／ending 的預設參考約 15/45/25/15，僅為節奏指引，不是驗收門檻，可依題材與長度彈性調整。": "四階段 opening／exploration／winding_down／ending 是定性功能，不設比例，長度依情節。",
+    "四階段時間比例約 15/45/25/15，僅為節奏參考，不是驗收門檻，可依題材自然調整。": "四階段是定性功能，不設比例，長度依情節。",
+    "四階段 opening／exploration／winding_down／ending 的預設參考約 15/45/25/15；這僅為節奏指引，不是驗收門檻，可依題材與長度調整。": "四階段 opening／exploration／winding_down／ending 是定性功能，不設比例，長度依情節。",
+    "四階段比例與 15/45/25/15 不同；比例不同本身不是退件理由。": "四階段長度比例與任何預設不同；比例、句數、密度與創意偏好都不是退件理由。",
+    "四階段時間比例約 15/45/25/15": "四階段是定性功能，不設比例，長度依情節",
+}
 
 
-_QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"))
-_NEGATION_MARKERS = ("不要", "不得", "禁止", "不是", "並非", "勿", "避免")
-
-
-def _is_quoted_or_negated(text: str, start: int) -> bool:
-    """True when the match is quoted content or under a negation.
-
-    A legacy sentence quoted as story content, or mentioned only to
-    forbid/deny it, keeps its original wording and meaning.
-    """
-    prefix = text[:start]
-    for open_q, close_q in _QUOTE_PAIRS:
-        if prefix.rfind(open_q) > prefix.rfind(close_q):
-            return True
-    window = prefix[-16:]
-    return any(marker in window for marker in _NEGATION_MARKERS)
-
-
-def _translate_legacy_plan_text(text: str) -> str:
-    """Translate known legacy rule sentences, longest match first.
-
-    Callers restrict this to bedtime mode and rule fields only; quoted
-    or negated occurrences are left untouched.
-    """
-    for legacy, current in sorted(
-        _LEGACY_PLAN_RULE_REWRITES, key=lambda pair: len(pair[0]), reverse=True
-    ):
-        out: list[str] = []
-        pos = 0
-        while True:
-            idx = text.find(legacy, pos)
-            if idx < 0:
-                out.append(text[pos:])
-                break
-            out.append(text[pos:idx])
-            out.append(legacy if _is_quoted_or_negated(text, idx) else current)
-            pos = idx + len(legacy)
-        text = "".join(out)
-    return text
+def _translate_legacy_rule_item(item: str) -> str:
+    """Swap a whole must_not_do item iff it exactly matches a retired rule."""
+    return _LEGACY_MUST_NOT_DO_ITEMS.get(item, item)
 
 
 def plan_prompt_block(
@@ -558,13 +493,13 @@ def plan_prompt_block(
 ) -> str:
     """Render the plan as read-only writing/review context.
 
-    Legacy-rule translation is narrowly scoped: bedtime modes only,
-    and only the rule field (must_not_do, where guardrails land).
-    Content fields (interpretation, must_preserve, adaptation, ...)
-    and non-bedtime modes render verbatim, so quoted or negated
-    legacy wording in story content is never rewritten. The snapshot
-    itself and the plan digest are untouched. Without a mode, no
-    translation happens.
+    Legacy-rule translation is whole-item exact match, narrowly
+    scoped: bedtime modes only, and only the rule field (must_not_do,
+    where guardrails land). Content fields (interpretation,
+    must_preserve, adaptation, ...) and non-bedtime modes render
+    verbatim; custom, quoted, negated or mixed must_not_do entries
+    are never rewritten. The snapshot itself and the plan digest are
+    untouched. Without a mode, no translation happens.
     """
     bedtime = (
         narrative_style is not None
@@ -572,7 +507,7 @@ def plan_prompt_block(
     )
 
     def rule_text(item: str) -> str:
-        return _translate_legacy_plan_text(item) if bedtime else item
+        return _translate_legacy_rule_item(item) if bedtime else item
 
     lines = [
         "\n【故事規劃】",
