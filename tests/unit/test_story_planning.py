@@ -761,7 +761,7 @@ def test_plan_music_cue_parsed_clamped_and_legacy_default() -> None:
 
 
 def test_bedtime_opening_premise_prompts_have_no_meta_disclaimer() -> None:
-    assert GENERATION_FLOW_VERSION == "plan-review-v11"
+    assert GENERATION_FLOW_VERSION == "plan-review-v12"
     for name in (
         "story_plan_v1.txt",
         "story_writing_v1.txt",
@@ -1439,7 +1439,7 @@ def test_flow_version_v5_changes_new_keys_but_keeps_legacy_contracts(tmp_path: P
     """B3-AC4: new generation identity differs; legacy shapes are untouched."""
     from app.story.prompts import IDIOM_BEDTIME_PROMPT_VERSION
 
-    assert GENERATION_FLOW_VERSION == "plan-review-v11"
+    assert GENERATION_FLOW_VERSION == "plan-review-v12"
     assert IDIOM_BEDTIME_PROMPT_VERSION == "idiom-bedtime-v2"
 
     request = JobRequest(SourceType.PROMPT, ProcessingMode.GENERATE, "星星旅行", duration_min=1)
@@ -1725,7 +1725,7 @@ def _story_cached(runner: JobRunner, key: str) -> bool:
 
 
 def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
-    """Seed v10/v9/v8/v7/v6 and unversioned legacy entries; return the expected v11 key."""
+    """Seed v11/v10/v9/v8/v7/v6 and unversioned legacy entries; return the expected v12 key."""
     from app.core.cache import canonical_hash
 
     plan = manifest.plan
@@ -1742,7 +1742,7 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
         "research_digest": research_digest,
     }
     plan_digest = canonical_hash(plan.to_dict()) if plan is not None else None
-    for old_version in ("plan-review-v10", "plan-review-v9", "plan-review-v8", "plan-review-v7", "plan-review-v6"):
+    for old_version in ("plan-review-v11", "plan-review-v10", "plan-review-v9", "plan-review-v8", "plan-review-v7", "plan-review-v6"):
         runner.cache._put(
             "story",
             CrossJobCache.story_key_for_manifest(
@@ -1758,17 +1758,17 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
     )
     return CrossJobCache.story_key_for_manifest(
         manifest, **common,
-        generation_flow_version="plan-review-v11", plan_digest=plan_digest,
+        generation_flow_version="plan-review-v12", plan_digest=plan_digest,
     )
 
 
-def test_actual_generation_paths_use_v11_and_miss_old_cache(tmp_path: Path) -> None:
-    """P1: original/idiom-bedtime/idiom-standard resume paths carry v11.
+def test_actual_generation_paths_use_v12_and_miss_old_cache(tmp_path: Path) -> None:
+    """P1: original/idiom-bedtime/idiom-standard resume paths carry v12.
 
     Each job has a saved plan (and research for standard idiom) plus seeded
-    v10/v9/v8/v7/v6 and unversioned legacy cache entries; the actual generation path
+    v11/v10/v9/v8/v7/v6 and unversioned legacy cache entries; the actual generation path
     must regenerate instead of serving either old draft, and the recorded
-    story cache reference must be the v11 key.
+    story cache reference must be the v12 key.
     """
     cases = (
         (
@@ -2025,7 +2025,7 @@ def test_legacy_v9_plan_rule_translated_at_assembly_not_in_snapshot() -> None:
         story_kind=StoryKind.IDIOM,
         narrative_style=NarrativeStyle.BEDTIME,
     )
-    block = plan_prompt_block(plan)
+    block = plan_prompt_block(plan, StoryKind.IDIOM, NarrativeStyle.BEDTIME)
     assert "一至兩句" not in block
     assert "一兩句" not in block
     assert "從日常入場" in block and "長度依情節" in block
@@ -2063,14 +2063,19 @@ def test_legacy_translation_exact_sentences_only_no_bare_word_damage() -> None:
     normal = "農夫只說了一兩句話，門牌上寫著 15/45/25/15 這串數字。"
     plan = parse_story_plan(
         bedtime_plan_payload(
-            must_not_do=[legacy_ratio],
+            must_not_do=[
+                legacy_ratio,
+                "四階段時間比例約 15/45/25/15",
+                "開頭是否先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體；寓意是否由情節演出",
+            ],
             must_preserve=[normal],
-            bedtime_adaptation="四階段時間比例約 15/45/25/15，僅為節奏參考，不是驗收門檻，可依題材自然調整。",
+            bedtime_adaptation="慢慢安頓下來。",
         ),
         story_kind=StoryKind.ORIGINAL,
         narrative_style=NarrativeStyle.BEDTIME,
     )
-    block = plan_prompt_block(plan)
+    block = plan_prompt_block(plan, StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)
+    assert "一至兩句" not in block  # 是否 variant covered too
     # Known ratio rule sentences are gone (qualitative replacement instead);
     # the same digit string inside ordinary content is not a rule and stays.
     assert block.count("15/45/25/15") == 1
@@ -2080,6 +2085,34 @@ def test_legacy_translation_exact_sentences_only_no_bare_word_damage() -> None:
     assert "農夫只說了一兩句話" in block
     assert normal in plan.must_preserve
     assert legacy_ratio in plan.must_not_do
+
+
+def test_legacy_translation_scoped_to_bedtime_rule_field_only() -> None:
+    """R3: STANDARD/content fields/quotes/negations render verbatim."""
+    legacy = "開頭先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體"
+    quoted = f"老師唸道：「{legacy}」，大家都笑了。"
+    negated = f"不要{legacy}，那樣太生硬。"
+    plan = parse_story_plan(
+        bedtime_plan_payload(
+            must_not_do=[legacy, quoted, negated],
+            must_preserve=[legacy],
+            interpretation=legacy,
+        ),
+        story_kind=StoryKind.ORIGINAL,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    bedtime_block = plan_prompt_block(plan, StoryKind.ORIGINAL, NarrativeStyle.BEDTIME)
+    # Rule field: bare legacy rule translated; quoted/negated untouched.
+    assert quoted in bedtime_block and negated in bedtime_block
+    assert bedtime_block.count(legacy) == 4  # preserve + interpretation + quoted + negated
+    assert "從日常入場" in bedtime_block
+    # Non-bedtime mode and no-mode render everything verbatim.
+    for block in (
+        plan_prompt_block(plan, StoryKind.IDIOM, NarrativeStyle.STANDARD),
+        plan_prompt_block(plan),
+    ):
+        assert block.count(legacy) == 5
+        assert quoted in block and negated in block
 
 
 def test_standard_assembly_has_no_bedtime_phrasing_but_keeps_pass_principle() -> None:

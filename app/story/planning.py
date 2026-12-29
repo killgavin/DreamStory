@@ -45,7 +45,7 @@ from app.story.validation import _research_evidence_block
 
 #: Identifies the plan -> write -> review generation flow in cache keys.
 #: ``prompt_version="v3"`` keeps its pacing meaning; this is separate.
-GENERATION_FLOW_VERSION = "plan-review-v11"
+GENERATION_FLOW_VERSION = "plan-review-v12"
 PLAN_PROMPT_FILE = "story_plan_v1.txt"
 WRITING_PROMPT_FILE = "story_writing_v1.txt"
 STRUCTURE_REVIEW_PROMPT_FILE = "story_structure_review_v1.txt"
@@ -464,6 +464,10 @@ _LEGACY_PLAN_RULE_REWRITES = (
         "開頭是否有日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開；寓意是否由情節演出",
     ),
     (
+        "開頭是否先用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進入故事主體；寓意是否由情節演出",
+        "開頭是否有日常入場（先安頓故事前提：時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開；寓意是否由情節演出",
+    ),
+    (
         "改用一至兩句交代故事前提（時間、地點、主角與日常狀態）再進故事主體",
         "改從日常入場安頓故事前提（時間、地點、主角與日常狀態，長度依情節）再讓情境自然展開",
     ),
@@ -497,47 +501,104 @@ _LEGACY_PLAN_RULE_REWRITES = (
         "四階段比例與 15/45/25/15 不同；比例不同本身不是退件理由。",
         "四階段長度比例與任何預設不同；比例、句數、密度與創意偏好都不是退件理由。",
     ),
+    # Short retired ratio clause (no trailing guidance); longer entries
+    # above win first because translation tries longest matches first.
+    (
+        "四階段時間比例約 15/45/25/15",
+        "四階段是定性功能，不設比例，長度依情節",
+    ),
 )
 
 
+_QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"))
+_NEGATION_MARKERS = ("不要", "不得", "禁止", "不是", "並非", "勿", "避免")
+
+
+def _is_quoted_or_negated(text: str, start: int) -> bool:
+    """True when the match is quoted content or under a negation.
+
+    A legacy sentence quoted as story content, or mentioned only to
+    forbid/deny it, keeps its original wording and meaning.
+    """
+    prefix = text[:start]
+    for open_q, close_q in _QUOTE_PAIRS:
+        if prefix.rfind(open_q) > prefix.rfind(close_q):
+            return True
+    window = prefix[-16:]
+    return any(marker in window for marker in _NEGATION_MARKERS)
+
+
 def _translate_legacy_plan_text(text: str) -> str:
-    for legacy, current in _LEGACY_PLAN_RULE_REWRITES:
-        text = text.replace(legacy, current)
+    """Translate known legacy rule sentences, longest match first.
+
+    Callers restrict this to bedtime mode and rule fields only; quoted
+    or negated occurrences are left untouched.
+    """
+    for legacy, current in sorted(
+        _LEGACY_PLAN_RULE_REWRITES, key=lambda pair: len(pair[0]), reverse=True
+    ):
+        out: list[str] = []
+        pos = 0
+        while True:
+            idx = text.find(legacy, pos)
+            if idx < 0:
+                out.append(text[pos:])
+                break
+            out.append(text[pos:idx])
+            out.append(legacy if _is_quoted_or_negated(text, idx) else current)
+            pos = idx + len(legacy)
+        text = "".join(out)
     return text
 
 
-def plan_prompt_block(plan: StoryPlan) -> str:
+def plan_prompt_block(
+    plan: StoryPlan,
+    story_kind: StoryKind | str | None = None,
+    narrative_style: NarrativeStyle | str | None = None,
+) -> str:
     """Render the plan as read-only writing/review context.
 
-    Saved plan text passes through legacy-rule translation so a v9
-    snapshot cannot re-inject retired limits; the snapshot itself and
-    the plan digest are untouched.
+    Legacy-rule translation is narrowly scoped: bedtime modes only,
+    and only the rule field (must_not_do, where guardrails land).
+    Content fields (interpretation, must_preserve, adaptation, ...)
+    and non-bedtime modes render verbatim, so quoted or negated
+    legacy wording in story content is never rewritten. The snapshot
+    itself and the plan digest are untouched. Without a mode, no
+    translation happens.
     """
+    bedtime = (
+        narrative_style is not None
+        and NarrativeStyle(narrative_style) is NarrativeStyle.BEDTIME
+    )
+
+    def rule_text(item: str) -> str:
+        return _translate_legacy_plan_text(item) if bedtime else item
+
     lines = [
         "\n【故事規劃】",
         f"主題判讀：{plan.topic_type.value}",
-        f"理解方式：{_translate_legacy_plan_text(plan.interpretation)}",
+        f"理解方式：{plan.interpretation}",
     ]
     if plan.must_preserve:
         lines.append("必須保留：")
-        lines.extend(f"- {_translate_legacy_plan_text(item)}" for item in plan.must_preserve)
+        lines.extend(f"- {item}" for item in plan.must_preserve)
     if plan.must_not_do:
         lines.append("不能做的事：")
-        lines.extend(f"- {_translate_legacy_plan_text(item)}" for item in plan.must_not_do)
+        lines.extend(f"- {rule_text(item)}" for item in plan.must_not_do)
     if plan.bedtime_adaptation:
-        lines.append(f"睡前調整：{_translate_legacy_plan_text(plan.bedtime_adaptation)}")
+        lines.append(f"睡前調整：{plan.bedtime_adaptation}")
     if plan.small_problem:
-        lines.append(f"小問題方向（可自然發展、合併或延伸，不必只寫這一項）：{_translate_legacy_plan_text(plan.small_problem)}")
+        lines.append(f"小問題方向（可自然發展、合併或延伸，不必只寫這一項）：{plan.small_problem}")
     if plan.refrain:
-        lines.append(f"可選回返意象（refrain，適合時自然出現、不強制）：{_translate_legacy_plan_text(plan.refrain)}")
+        lines.append(f"可選回返意象（refrain，適合時自然出現、不強制）：{plan.refrain}")
     if plan.landing_image:
-        lines.append(f"降落畫面：{_translate_legacy_plan_text(plan.landing_image)}")
+        lines.append(f"降落畫面：{plan.landing_image}")
     if plan.sensory_dimming:
-        lines.append(f"感官漸弱：{_translate_legacy_plan_text(plan.sensory_dimming)}")
+        lines.append(f"感官漸弱：{plan.sensory_dimming}")
     if plan.bridge_note:
-        lines.append(f"寓意橋接：{_translate_legacy_plan_text(plan.bridge_note)}")
+        lines.append(f"寓意橋接：{plan.bridge_note}")
     if plan.modern_usage_example:
-        lines.append(f"現代用法例子方向：{_translate_legacy_plan_text(plan.modern_usage_example)}")
+        lines.append(f"現代用法例子方向：{plan.modern_usage_example}")
     if plan.idiom_handling:
         lines.append(f"成語處理方式（程式判定）：{plan.idiom_handling}")
         if plan.idiom_handling == "unverified_fictional_fallback":
@@ -559,7 +620,7 @@ def structure_review_user_prompt(
     kind = StoryKind(story_kind)
     lines = [
         f"【模式】{mode_key(kind, narrative_style)}",
-        plan_prompt_block(plan),
+        plan_prompt_block(plan, kind, narrative_style),
     ]
     if kind is StoryKind.IDIOM and not is_idiom_bedtime(kind, narrative_style):
         lines.append(_research_evidence_block(research))

@@ -327,7 +327,7 @@ def story_generation_prompt(request: StoryRequest, duplicate_hints: Iterable[str
     if request.plan is not None:
         from app.story.planning import plan_prompt_block, writing_guidance_prompt
 
-        plan_block = f"\n{writing_guidance_prompt(request.story_kind, request.effective_narrative_style)}{plan_prompt_block(request.plan)}"
+        plan_block = f"\n{writing_guidance_prompt(request.story_kind, request.effective_narrative_style)}{plan_prompt_block(request.plan, request.story_kind, request.effective_narrative_style)}"
     schema = json.dumps(story_json_schema(), ensure_ascii=False, separators=(",", ":"))
     return (
         f"{base}\n\n故事主題：{request.topic}\n目標時長（參考值）：約 {request.duration_min} 分鐘"
@@ -426,7 +426,7 @@ def idiom_story_generation_prompt(request: StoryRequest, duplicate_hints: Iterab
     if request.plan is not None:
         from app.story.planning import plan_prompt_block, writing_guidance_prompt
 
-        plan_block = f"\n{writing_guidance_prompt(request.story_kind, request.effective_narrative_style)}{plan_prompt_block(request.plan)}"
+        plan_block = f"\n{writing_guidance_prompt(request.story_kind, request.effective_narrative_style)}{plan_prompt_block(request.plan, request.story_kind, request.effective_narrative_style)}"
     schema = json.dumps(idiom_json_schema(require_phases=bedtime), ensure_ascii=False, separators=(",", ":"))
     return (
         f"{base}\n\n成語：{request.topic}\n目標時長（參考值）：約 {request.duration_min} 分鐘"
