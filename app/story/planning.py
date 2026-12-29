@@ -185,12 +185,87 @@ def planning_system_prompt() -> str:
     return load_prompt(PLAN_PROMPT_FILE)
 
 
-def writing_guidance_prompt() -> str:
-    return load_prompt(WRITING_PROMPT_FILE)
+def _filter_prompt_sections(
+    text: str,
+    *,
+    drop_headers: frozenset[str],
+    mode_bullets: tuple[str, ...] | None = None,
+) -> str:
+    """Drop whole 【…】 sections (and non-matching mode bullets) by mode.
+
+    Core logic: bedtime-only and idiom-only guidance lives in labelled
+    sections so a standard-mode assembly never carries bedtime rules
+    (daily-life entry, stimulus dimming) next to "do not apply bedtime
+    atmosphere". Filtering is section-based, never keyword-based, so
+    rewording a bullet cannot silently leak it into the wrong mode.
+    """
+    kept: list[str] = []
+    dropping = False
+    in_mode_section = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("【") and stripped.endswith("】"):
+            dropping = stripped in drop_headers
+            in_mode_section = stripped == "【各模式的重點】"
+            if dropping:
+                continue
+        elif dropping:
+            continue
+        elif in_mode_section and mode_bullets is not None and stripped.startswith("- "):
+            if not any(stripped.startswith(f"- {prefix}") for prefix in mode_bullets):
+                continue
+        kept.append(line)
+    return "\n".join(kept).strip() + "\n"
 
 
-def structure_review_system_prompt() -> str:
-    return load_prompt(STRUCTURE_REVIEW_PROMPT_FILE)
+def _mode_drop_headers(
+    story_kind: StoryKind | str | None,
+    narrative_style: NarrativeStyle | str | None,
+) -> frozenset[str] | None:
+    """Sections to drop for a mode; None keeps the full shared prompt."""
+    if story_kind is None or narrative_style is None:
+        return None
+    kind = StoryKind(story_kind)
+    bedtime = NarrativeStyle(narrative_style) is NarrativeStyle.BEDTIME
+    drop: set[str] = set()
+    if not bedtime:
+        drop |= {"【睡前入場（僅睡前模式）】", "【睡前節奏（僅睡前模式）】",
+                 "【睡前整體判斷（僅睡前模式）】", "【成語睡前】"}
+    if not (kind is StoryKind.IDIOM and bedtime):
+        drop.add("【成語睡前】")
+    if not (kind is StoryKind.IDIOM and not bedtime):
+        drop.add("【成語一般】")
+    return frozenset(drop)
+
+
+def writing_guidance_prompt(
+    story_kind: StoryKind | str | None = None,
+    narrative_style: NarrativeStyle | str | None = None,
+) -> str:
+    text = load_prompt(WRITING_PROMPT_FILE)
+    drop = _mode_drop_headers(story_kind, narrative_style)
+    return text if drop is None else _filter_prompt_sections(text, drop_headers=drop)
+
+
+def structure_review_system_prompt(
+    story_kind: StoryKind | str | None = None,
+    narrative_style: NarrativeStyle | str | None = None,
+) -> str:
+    text = load_prompt(STRUCTURE_REVIEW_PROMPT_FILE)
+    drop = _mode_drop_headers(story_kind, narrative_style)
+    if drop is None:
+        return text
+    kind = StoryKind(story_kind)  # type: ignore[arg-type]
+    bedtime = NarrativeStyle(narrative_style) is NarrativeStyle.BEDTIME  # type: ignore[arg-type]
+    if kind is StoryKind.IDIOM:
+        mode_bullet = "成語睡前" if bedtime else "成語一般"
+    else:
+        mode_bullet = "原創睡前" if bedtime else "知識主題"
+    return _filter_prompt_sections(
+        text,
+        drop_headers=drop,
+        mode_bullets=(mode_bullet, "知識主題", "段落格式"),
+    )
 
 
 def planning_user_prompt(
@@ -366,33 +441,58 @@ def parse_story_plan(
         raise StoryPlanError(f"STORY_PLAN_INVALID: {exc}") from exc
 
 
+# Legacy (pre-v10) system rules that may sit inside a saved plan snapshot.
+# A reused v9 plan must not re-inject the retired sentence-count opening
+# into writing/review; translate at assembly time only, never rewrite the
+# stored snapshot or re-plan.
+_LEGACY_PLAN_RULE_REWRITES = (
+    ("開頭先用一至兩句交代故事前提", "每篇從日常入場，先安頓故事前提（長度依情節）"),
+    ("用一至兩句交代故事前提", "從日常入場安頓故事前提（長度依情節）"),
+    ("一至兩句交代故事前提", "從日常入場安頓故事前提（長度依情節）"),
+    ("一兩句交代故事前提", "從日常入場安頓故事前提（長度依情節）"),
+    ("一至兩句", "依情節的長度"),
+    ("一兩句", "依情節的長度"),
+)
+
+
+def _translate_legacy_plan_text(text: str) -> str:
+    for legacy, current in _LEGACY_PLAN_RULE_REWRITES:
+        text = text.replace(legacy, current)
+    return text
+
+
 def plan_prompt_block(plan: StoryPlan) -> str:
-    """Render the plan as read-only writing/review context."""
+    """Render the plan as read-only writing/review context.
+
+    Saved plan text passes through legacy-rule translation so a v9
+    snapshot cannot re-inject retired limits; the snapshot itself and
+    the plan digest are untouched.
+    """
     lines = [
         "\n【故事規劃】",
         f"主題判讀：{plan.topic_type.value}",
-        f"理解方式：{plan.interpretation}",
+        f"理解方式：{_translate_legacy_plan_text(plan.interpretation)}",
     ]
     if plan.must_preserve:
         lines.append("必須保留：")
-        lines.extend(f"- {item}" for item in plan.must_preserve)
+        lines.extend(f"- {_translate_legacy_plan_text(item)}" for item in plan.must_preserve)
     if plan.must_not_do:
         lines.append("不能做的事：")
-        lines.extend(f"- {item}" for item in plan.must_not_do)
+        lines.extend(f"- {_translate_legacy_plan_text(item)}" for item in plan.must_not_do)
     if plan.bedtime_adaptation:
-        lines.append(f"睡前調整：{plan.bedtime_adaptation}")
+        lines.append(f"睡前調整：{_translate_legacy_plan_text(plan.bedtime_adaptation)}")
     if plan.small_problem:
-        lines.append(f"小問題：{plan.small_problem}")
+        lines.append(f"小問題：{_translate_legacy_plan_text(plan.small_problem)}")
     if plan.refrain:
-        lines.append(f"可選回返意象（refrain，適合時自然出現、不強制）：{plan.refrain}")
+        lines.append(f"可選回返意象（refrain，適合時自然出現、不強制）：{_translate_legacy_plan_text(plan.refrain)}")
     if plan.landing_image:
-        lines.append(f"降落畫面：{plan.landing_image}")
+        lines.append(f"降落畫面：{_translate_legacy_plan_text(plan.landing_image)}")
     if plan.sensory_dimming:
-        lines.append(f"感官漸弱：{plan.sensory_dimming}")
+        lines.append(f"感官漸弱：{_translate_legacy_plan_text(plan.sensory_dimming)}")
     if plan.bridge_note:
-        lines.append(f"寓意橋接：{plan.bridge_note}")
+        lines.append(f"寓意橋接：{_translate_legacy_plan_text(plan.bridge_note)}")
     if plan.modern_usage_example:
-        lines.append(f"現代用法例子方向：{plan.modern_usage_example}")
+        lines.append(f"現代用法例子方向：{_translate_legacy_plan_text(plan.modern_usage_example)}")
     if plan.idiom_handling:
         lines.append(f"成語處理方式（程式判定）：{plan.idiom_handling}")
         if plan.idiom_handling == "unverified_fictional_fallback":
@@ -423,8 +523,8 @@ def structure_review_user_prompt(
         lines.append("\n【本機查核提示（HINT，僅供判斷）】")
         lines.append(
             "以下為程式偵測到的可疑位置，不是缺陷判定：請自行判斷是否真的影響"
-            "朗讀或理解，不得僅因提示存在或出現數量就退件；聽感理由仍合計最多 3 點、"
-            "同類合併，輕微問題不單獨觸發 NEEDS_REVISION。"
+            "朗讀或理解，不得僅因提示存在或出現數量就退件；同類問題合併指出，"
+            "輕微問題不單獨觸發 NEEDS_REVISION。"
         )
         lines.extend(f"- {hint}" for hint in hints)
     lines.append("\n【故事草稿】")

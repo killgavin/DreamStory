@@ -50,6 +50,9 @@ from app.story.planning import (
     max_remote_llm_calls,
     parse_story_plan,
     parse_structure_review,
+    plan_prompt_block,
+    structure_review_system_prompt,
+    writing_guidance_prompt,
     remote_call_breakdown,
     sentence_prosody_applies,
     text_statistics_reasons,
@@ -1720,7 +1723,7 @@ def _story_cached(runner: JobRunner, key: str) -> bool:
 
 
 def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, processor_version: str) -> str:
-    """Seed v8/v7/v6 and unversioned legacy entries; return the expected v10 key."""
+    """Seed v9/v8/v7/v6 and unversioned legacy entries; return the expected v10 key."""
     from app.core.cache import canonical_hash
 
     plan = manifest.plan
@@ -1737,7 +1740,7 @@ def _seed_old_generation_keys(runner: JobRunner, manifest: JobManifest, *, proce
         "research_digest": research_digest,
     }
     plan_digest = canonical_hash(plan.to_dict()) if plan is not None else None
-    for old_version in ("plan-review-v8", "plan-review-v7", "plan-review-v6"):
+    for old_version in ("plan-review-v9", "plan-review-v8", "plan-review-v7", "plan-review-v6"):
         runner.cache._put(
             "story",
             CrossJobCache.story_key_for_manifest(
@@ -1761,7 +1764,7 @@ def test_actual_generation_paths_use_v10_and_miss_old_cache(tmp_path: Path) -> N
     """P1: original/idiom-bedtime/idiom-standard resume paths carry v10.
 
     Each job has a saved plan (and research for standard idiom) plus seeded
-    v7/v6 and unversioned legacy cache entries; the actual generation path
+    v9/v8/v7/v6 and unversioned legacy cache entries; the actual generation path
     must regenerate instead of serving either old draft, and the recorded
     story cache reference must be the v10 key.
     """
@@ -2006,3 +2009,44 @@ def test_sentence_prosody_skips_gemini_and_duration_is_reference() -> None:
         story_kind=StoryKind.ORIGINAL, narrative_style=NarrativeStyle.BEDTIME,
     )
     assert "參考值" in prompt and "不要灌水" in prompt and "虎頭蛇尾" in prompt
+
+
+def test_legacy_v9_plan_rule_translated_at_assembly_not_in_snapshot() -> None:
+    """P1-01: a reused v9 plan must not re-inject the retired opening limit."""
+    legacy_rule = (
+        "成語寓意只作虛構發想：開頭先用一至兩句交代故事前提"
+        "（時間、地點、主角與日常狀態）再進入故事主體，"
+        "不要一開頭就跳進動作事件。"
+    )
+    plan = parse_story_plan(
+        bedtime_plan_payload(must_not_do=[legacy_rule]),
+        story_kind=StoryKind.IDIOM,
+        narrative_style=NarrativeStyle.BEDTIME,
+    )
+    block = plan_prompt_block(plan)
+    assert "一至兩句" not in block
+    assert "一兩句" not in block
+    assert "從日常入場" in block and "長度依情節" in block
+    # Snapshot untouched: stored plan still carries the original text.
+    assert legacy_rule in plan.must_not_do
+
+
+def test_standard_idiom_assembly_excludes_bedtime_only_rules() -> None:
+    """P1-02: standard idiom writing/review prompts carry no bedtime rules."""
+    bedtime_only = ("每篇都從日常入場", "刺激與理解負擔整體漸降", "【成語睡前】")
+    standard_writing = writing_guidance_prompt(StoryKind.IDIOM, NarrativeStyle.STANDARD)
+    bedtime_writing = writing_guidance_prompt(StoryKind.IDIOM, NarrativeStyle.BEDTIME)
+    for phrase in bedtime_only:
+        assert phrase not in standard_writing
+        assert phrase in bedtime_writing
+    assert "【成語一般】" in standard_writing
+    assert "【成語一般】" not in bedtime_writing
+
+    standard_review = structure_review_system_prompt(StoryKind.IDIOM, NarrativeStyle.STANDARD)
+    bedtime_review = structure_review_system_prompt(StoryKind.IDIOM, NarrativeStyle.BEDTIME)
+    for phrase in ("【睡前整體判斷（僅睡前模式）】", "- 成語睡前：", "- 原創睡前："):
+        assert phrase not in standard_review
+    assert "- 成語一般：" in standard_review
+    assert "【睡前整體判斷（僅睡前模式）】" in bedtime_review
+    assert "- 成語睡前：" in bedtime_review
+    assert "- 成語一般：" not in bedtime_review

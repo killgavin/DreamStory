@@ -1372,7 +1372,10 @@ class JobRunner:
             if cancel_event.is_set():
                 raise JobCancelled("cancel requested")
             raw = story_service.complete_json(
-                structure_review_system_prompt(),
+                structure_review_system_prompt(
+                    manifest.request.story_kind,
+                    manifest.request.effective_narrative_style,
+                ),
                 structure_review_user_prompt(
                     story,
                     plan=plan,
