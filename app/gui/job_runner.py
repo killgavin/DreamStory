@@ -1943,10 +1943,17 @@ class JobRunner:
                     expected_duration_sec=expected_duration,
                     duration_tolerance=0.15,
                     background_music=bgm_enabled,
-                    background_music_seed=job_id,
+                    # Seed binds to story content, not job_id, so the
+                    # same story keeps the same theme motif on re-mix.
+                    background_music_seed=hashlib.sha256(
+                        bgm_story_text.encode("utf-8")
+                    ).hexdigest(),
                     background_music_volume_db=bgm_volume_db,
                     background_music_cue=bgm_cue,
                     background_music_phase_fractions=bgm_phase_fractions,
+                    background_music_small_problem=bool(
+                        manifest.plan is not None and manifest.plan.small_problem
+                    ),
                     bedtime_profile=bedtime_profile,
                     segment_gains_db=segment_gains_db,
                 )

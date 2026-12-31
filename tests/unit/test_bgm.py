@@ -7,13 +7,12 @@ from pathlib import Path
 
 from app.audio.bgm import (
     BGM_VERSION,
-    PHASE_RHYTHM_DEPTH,
-    PHASE_RHYTHM_HZ,
     cue_from_text,
+    motif_for_seed,
     normalize_phase_fractions,
+    phase_arrangement,
     phase_music_params,
     resolve_music_cue,
-    rhythm_at,
     synthesize_bgm_wav,
 )
 from app.audio.processor import BGM_LEVEL_DB, bgm_volume_for_db
@@ -84,7 +83,7 @@ def test_manifest_background_music_fields_legacy_compat() -> None:
 def test_bgm_version_is_pinned() -> None:
     # Exact pin: the version joins cache/manifest identity, so a silent
     # change would orphan previously synthesized beds.
-    assert BGM_VERSION == "local-bgm-content-v2"
+    assert BGM_VERSION == "local-bgm-chord-piano-v4"
 
 
 def test_bgm_mix_level_defaults_to_minus_12_db() -> None:
@@ -106,16 +105,7 @@ def test_bgm_volume_for_db_rejects_out_of_range() -> None:
             bgm_volume_for_db(invalid)  # type: ignore[arg-type]
 
 
-def test_rhythm_slows_across_phases_with_shallower_depth() -> None:
-    assert PHASE_RHYTHM_HZ == (10.0, 8.0, 6.0, 4.0)
-    assert list(PHASE_RHYTHM_DEPTH) == sorted(PHASE_RHYTHM_DEPTH, reverse=True)
-    centers = [rhythm_at(fraction) for fraction in (0.10, 0.425, 0.775, 0.95)]
-    assert all(abs(hz - expected) < 0.1 for (hz, _), expected in zip(centers, PHASE_RHYTHM_HZ))
-    assert all(abs(depth - expected) < 0.005 for (_, depth), expected in zip(centers, PHASE_RHYTHM_DEPTH))
-    # Between centers the frequency eases down instead of jumping.
-    midway_hz, midway_depth = rhythm_at(0.25)
-    assert 8.0 < midway_hz < 10.0
-    assert PHASE_RHYTHM_DEPTH[1] < midway_depth < PHASE_RHYTHM_DEPTH[0]
+def test_phase_fractions_normalize_and_default() -> None:
     assert normalize_phase_fractions((2, 4.5, 2.5, 1.0)) == (0.2, 0.45, 0.25, 0.10)
     # Stored legacy fractions are preserved as-is, not rewritten.
     assert normalize_phase_fractions((2, 4, 2.5, 1.5)) == (0.2, 0.4, 0.25, 0.15)
@@ -194,10 +184,10 @@ def test_bgm_streaming_failure_cleans_temps_and_preserves_target(tmp_path, monke
 
     # Failure while assembling (float temp already created) also cleans.
     monkeypatch.undo()
-    def failing_rhythm(_samples, _fractions):
+    def failing_assemble(_samples, _boundaries, _regions):
         raise OSError("write failed (injected)")
 
-    monkeypatch.setattr(bgm_module, "_apply_rhythm_stream", failing_rhythm)
+    monkeypatch.setattr(bgm_module, "_assemble_regions", failing_assemble)
     try:
         synthesize_bgm_wav(target, 5.0, seed="job-1")
     except OSError:
@@ -215,3 +205,82 @@ def test_bgm_long_bed_streams_without_temp_residue(tmp_path):
     with wave.open(str(target), "rb") as audio:
         assert abs(audio.getnframes() / 44_100 - 600.0) < 0.01
     assert sorted(p.name for p in tmp_path.iterdir()) == ["long.wav"]
+
+
+def _read_pcm(path):
+    from array import array
+
+    with wave.open(str(path), "rb") as audio:
+        data = array("h")
+        data.frombytes(audio.readframes(audio.getnframes()))
+    return data
+
+
+def _rms(data) -> float:
+    import math
+
+    return math.sqrt(sum(x * x for x in data) / len(data)) / 32767 if data else 0.0
+
+
+def test_motif_is_deterministic_per_story_seed() -> None:
+    assert motif_for_seed("kite-story") == motif_for_seed("kite-story")
+    assert 3 <= len(motif_for_seed("kite-story")) <= 5
+    motifs = {motif_for_seed(f"story-{i}") for i in range(20)}
+    assert len(motifs) > 1  # different stories get different themes
+
+
+def test_arrangement_ladder_and_small_problem() -> None:
+    cue = MusicCue(mood="warm", melody_density=0.4, source="plan")
+    opening = phase_arrangement(cue, 0)
+    exploration = phase_arrangement(cue, 1, small_problem=True)
+    ending = phase_arrangement(cue, 3)
+    # Chord rhythm carries the contrast: exploration changes chord
+    # twice per bar with a garnish; opening/ending one chord per bar,
+    # ending restrikes softest (single long-sustain chords).
+    assert exploration.chords_per_bar == 2
+    assert opening.chords_per_bar == ending.chords_per_bar == 1
+    assert exploration.garnish and not opening.garnish and not ending.garnish
+    assert ending.restrike_scale < opening.restrike_scale
+    assert exploration.velocity > opening.velocity > ending.velocity
+    # Small problem darkens exploration (borrowed minor iv).
+    assert exploration.progression[1] == (5, 3)
+    assert phase_arrangement(cue, 1).progression[1] == (5, 4)
+    assert opening.motif_mode == ending.motif_mode == "full"
+
+
+def test_bed_has_no_silent_gaps_and_rms_is_aligned(tmp_path: Path) -> None:
+    cue = MusicCue(mood="warm", texture="forest_breeze", source="plan")
+    path = synthesize_bgm_wav(
+        tmp_path / "bed.wav", 60.0, seed="kite-story", cue=cue,
+        intro_seconds=6.0, outro_seconds=15.0, small_problem=True,
+    )
+    data = _read_pcm(path)
+    assert abs(len(data) / 44_100 - 60.0) < 0.01
+    # RMS-aligned bed: consistent loudness regardless of crest factor.
+    assert 0.09 < _rms(data) < 0.17
+    assert max(max(data), -min(data)) / 32767 <= 0.89
+    # Every half-second window carries energy: narration pauses fill.
+    window = 22_050
+    for start in range(window, len(data) - window, window):
+        assert _rms(data[start:start + window]) > 0.008
+
+
+def test_phase_energy_curve(tmp_path: Path) -> None:
+    cue = MusicCue(mood="warm", texture="forest_breeze", source="plan")
+    plain = synthesize_bgm_wav(
+        tmp_path / "plain.wav", 60.0, seed="kite-story", cue=cue,
+        intro_seconds=6.0, outro_seconds=15.0, small_problem=True,
+    )
+    data = _read_pcm(plain)
+    # Narration span 6..45s, fractions 20/45/25/10: exploration is
+    # denser/louder than the sparse ending.
+    exploration = data[int(13.8 * 44_100):int(31.35 * 44_100)]
+    ending = data[int(41.1 * 44_100):int(45 * 44_100)]
+    assert _rms(exploration) > _rms(ending) * 1.3
+
+
+def test_keyword_fallback_renders_through_new_engine(tmp_path: Path) -> None:
+    cue = resolve_music_cue(None, "森林裡微風吹過樹葉，阿禾放起橘色風箏。")
+    assert cue.texture is MusicTexture.FOREST_BREEZE
+    path = synthesize_bgm_wav(tmp_path / "kw.wav", 12.0, seed="kw", cue=cue)
+    assert _rms(_read_pcm(path)) > 0.05

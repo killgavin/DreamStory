@@ -393,9 +393,7 @@ class MusicCue:
     (no extra LLM call), and ``app.audio.bgm`` maps it onto local synthesis:
     mood/texture pick the colour, tempo/brightness/melody_density shape the
     bed, and ``phase_intensity`` (opening/exploration/winding_down/ending)
-    drives the emotional curve. The rhythm modulation itself always slows
-    across phases (about 10/8/6/4 Hz, depth shrinking with it) as a musical
-    pacing design only; no sleep-aid or therapeutic effect is claimed.
+    drives the emotional curve.
     Key risk: values come from untrusted model output, so construction
     clamps every numeric field into its safe range instead of trusting it.
     """

@@ -125,6 +125,7 @@ class AudioProcessor:
         background_music_volume_db: float = BGM_LEVEL_DB,
         background_music_cue: MusicCue | None = None,
         background_music_phase_fractions: Sequence[float] | None = None,
+        background_music_small_problem: bool = False,
         bedtime_profile: bool = False,
         segment_gains_db: Sequence[float] | None = None,
     ) -> AudioOutput:
@@ -191,6 +192,9 @@ class AudioProcessor:
                             seed=background_music_seed,
                             cue=background_music_cue,
                             phase_fractions=background_music_phase_fractions,
+                            intro_seconds=intro,
+                            outro_seconds=outro,
+                            small_problem=background_music_small_problem,
                         )
                     except Exception:
                         # Music must never break narration output.
