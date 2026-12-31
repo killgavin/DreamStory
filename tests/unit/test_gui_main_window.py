@@ -1103,8 +1103,7 @@ def test_p2_defaults_txt_clear_voice_keep_and_history_import(tmp_path: Path) -> 
         assert window.input_text.get("1.0", "end-1c") == ""
         assert str(window.input_text.cget("state")) == "disabled"
 
-        # Completed paste history: title from text, type label, content
-        # shown, new-version entry enabled and loads an editable copy.
+        # Completed paste history: title from text, type label, content shown.
         window._settings_saved(
             replace(settings, tts=replace(settings.tts, provider="mock"))
         )
@@ -1123,24 +1122,6 @@ def test_p2_defaults_txt_clear_voice_keep_and_history_import(tmp_path: Path) -> 
         window._history_selected(); root.update()
         assert "月亮升起來了" in window.input_text.get("1.0", "end-1c")
         assert window.rights_var.get() is False  # viewing != rights consent
-        assert str(window.new_version_button.cget("state")) == "normal"
-        import hashlib
-
-        parent_manifest = window.runner.jobs.manifest_path(outcome.job_id)
-        parent_hashes = (
-            hashlib.sha256(parent_manifest.read_bytes()).hexdigest(),
-            hashlib.sha256(outcome.output_path.read_bytes()).hexdigest(),
-        )
-        window._new_version_selected(); root.update()
-        assert window.source_var.get() == "貼上故事"
-        assert "月亮升起來了" in window.input_text.get("1.0", "end-1c")
-        assert window.rights_var.get() is False
-        # Imported new version is an independent paste job, not a
-        # revision child; the parent manifest/MP3 stay byte-identical.
-        assert (
-            hashlib.sha256(parent_manifest.read_bytes()).hexdigest(),
-            hashlib.sha256(outcome.output_path.read_bytes()).hexdigest(),
-        ) == parent_hashes
     finally:
         window._close()
 

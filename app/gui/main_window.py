@@ -486,10 +486,6 @@ class MainWindow:
             buttons, text="校正發音／建立修正版", command=self._open_pronunciation_after, state="disabled"
         )
         self.pronunciation_history_button.grid(row=2, column=0, columnspan=3, sticky="w")
-        self.new_version_button = ttk.Button(
-            buttons, text="建立新版本（載入文字重產）", command=self._new_version_selected, state="disabled"
-        )
-        self.new_version_button.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.history_status_var = StringVar(value="")
         history_status_label = ttk.Label(panel, textvariable=self.history_status_var, wraplength=400)
         history_status_label.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
@@ -1973,7 +1969,7 @@ class MainWindow:
                 text, editable=manifest.request.source_type is not SourceType.TXT
             )
             if manifest.request.source_type is SourceType.TXT:
-                self.file_label.set("歷史匯入 TXT（唯讀顯示；建立新版本可載入為貼上故事）")
+                self.file_label.set("歷史匯入 TXT（唯讀顯示）")
             self.rights_var.set(False)
         elif self.source_var.get() == "主題生成":
             self._current_draft_job_id = None
@@ -1988,10 +1984,6 @@ class MainWindow:
         self.resume_button.configure(state="normal" if can_resume else "disabled")
         can_review = bool(manifest and manifest.state is JobState.COMPLETED)
         self.pronunciation_history_button.configure(state="normal" if can_review else "disabled")
-        if getattr(self, "new_version_button", None) is not None:
-            self.new_version_button.configure(
-                state="normal" if can_review and not (self._worker and self._worker.is_alive()) else "disabled"
-            )
         if self._worker and self._worker.is_alive():
             self.resume_button.configure(state="disabled")
         if manifest:
@@ -2000,48 +1992,6 @@ class MainWindow:
                 self.history_status_var.set(f"可離線播放：{output}")
             else:
                 self.history_status_var.set(f"工作狀態：{manifest.state.value}；目前沒有已驗證的輸出 MP3。")
-        self._refresh_tts_mode_text()
-
-    def _new_version_selected(self) -> None:
-        """Load a completed job's text for re-synthesis as a new version.
-
-        Prompt drafts re-synthesize in place as a linked revision child
-        via「產生語音」; imported text loads as an editable paste copy
-        (rights must be re-confirmed) and starts a fresh job, so the
-        completed original is never overwritten.
-        """
-        manifest = self._selected_manifest()
-        if manifest is None or manifest.state is not JobState.COMPLETED:
-            self.history_status_var.set("請先選取已完成的工作，再建立新版本。")
-            return
-        if manifest.request.source_type is SourceType.PROMPT:
-            self._history_selected()
-            self.status_var.set(
-                "已載入完成版文字；可改聲線／語速／文字後按「產生語音」，"
-                "會建立修正版子工作，原版保留。"
-            )
-            return
-        if getattr(self, "_paste_dirty", False) and not self._confirm_discard_paste():
-            self.history_status_var.set("已保留編輯中的貼上文字，未載入新版本。")
-            return
-        try:
-            text, _digest = self.runner.jobs.pronunciation_snapshot(manifest.job_id)
-        except Exception:
-            self.history_status_var.set("無法讀取此工作的文字，不能建立新版本。")
-            return
-        if self.source_var.get() != "貼上故事":
-            self.source_var.set("貼上故事")
-            self._source_changed()
-        self.mode_var.set(manifest.request.processing_mode.value)
-        self.duration_var.set(str(manifest.request.duration_min))
-        self._apply_history_voice(manifest)
-        self._set_history_rate(manifest.request.rate)
-        self._set_story_editor_text(text, focus=True)
-        self.rights_var.set(False)
-        self.status_var.set(
-            "已載入歷史文字為新版本草稿；確認使用權後按「開始工作」重新產生，"
-            "原完成版保留不覆寫。"
-        )
         self._refresh_tts_mode_text()
 
     def _selected_job_id(self) -> str | None:
