@@ -21,16 +21,17 @@
 
 ## 3. 本機背景音樂（可開關、依內容配樂）
 
-- 配樂提示：規劃階段同一次呼叫順便產出 `music` 物件（不新增 LLM 呼叫、不影響故事文字）：`mood`（warm 溫暖／calm 寧靜／curious 好奇／gentle_tension 微微緊張）、`texture`（none／ocean_breath 海浪呼吸／rain_soft 細雨沙沙／forest_breeze 森林微風／night_crickets 夜晚蟲鳴，皆為程式可合成質地）、`tempo_bpm` 32–52、`brightness`／`melody_density` 0–1、`phase_intensity` 四個 0–1（opening／exploration／winding_down／ending）。`StoryPlan.music`（`MusicCue`）由程式正規化：中文標籤對應、數值 clamp、壞值退預設不使規劃失敗；舊 plan／manifest 缺欄位用預設 cue。
-- `app/audio/bgm.py`（`BGM_VERSION=local-bgm-content-v2`）：Python 標準函式庫確定性合成。不再是單一 24 秒循環平鋪：四階段各渲染一段床（exploration 48 秒、其餘 24 秒，短故事依階段長度截短），依實際階段比例（estimated_sec 或字數，預設 20/45/25/10，僅為 BGM 相位鋪放預設，與故事品質驗收無關）鋪放並在邊界 8 秒 smoothstep 交叉淡化，無接縫爆音。參數隨情節：開場較明亮、小問題（exploration）段和弦轉暗（強度高時小三度）且密度提高、解決（winding_down）回暖、降落（ending）旋律稀疏且速度放慢（tempo factor 1.0／1.05／0.92／0.80）。場景質地以濾波噪聲／門控高音合成（海浪慢湧、細雨沙沙、微風起伏、蟲鳴脈衝），音量克制不蓋旁白。
-- 律動漸慢（睡前節奏設計）：振幅調變頻率隨階段由開場約 10 Hz（alpha）→探索約 8 Hz→降落約 6 Hz→結尾約 4 Hz（theta 下緣），在階段中心之間線性漸變；深度同步變淺（0.06→0.045→0.03→0.018），避免低頻脈動感。僅為風格／節奏設計，不宣稱助眠或醫療療效。維持 mono，不做需耳機的雙耳節拍，種子為 job id，同故事同音樂；無網路、無費用、無新元件。
-- 備援：舊故事／匯入文字無 plan cue 時，以文字關鍵字判斷場景與氛圍（如海／雨／森林／夜、緊張／好奇／安靜），判斷不到維持原 alpha 版預設 cue。
-- `AudioProcessor` 以 FFmpeg 混音：音樂依設定音量（預設 -12 dB，可調 -24～-6 dB）墊在旁白下方、淡入淡出，再走既有 loudnorm（-19 LUFS、TP -2）與 mono 44.1 kHz 128 kbps；音樂失敗時自動退回無音樂輸出並附警告，不破壞原輸出。
-- 設定 `audio.background_music_enabled` 預設開，`audio.background_music_volume_db` 預設 -12 dB（Gavin 試聽覺得 -15 dB 仍太小而提高一階），可調範圍 -24～-6 dB，超出範圍或非數值在設定驗證時擋下。設定頁（主畫面右下「設定…」）「故事輸出設定」區有勾選框與其下方的音量滑桿（整數 dB、顯示「-12 dB（旁白下方，數字越大背景音越明顯）」），關閉背景音樂時滑桿停用。舊設定檔無此欄位時預設開、-12 dB。改音量後重按「產生語音」走既有 revision 新版本（-rN）不覆寫舊檔，TTS 快取不受影響、只重新混音。
-- manifest 新增可選欄位 `background_music_enabled`／`background_music_version`／`background_music_volume_db`／`background_music_cue`（記錄實際混音音量與配樂參數摘要含來源 plan／keyword／default，關閉時為 null），舊 manifest 可載入；開啟時輸出檔名加 `-bgm` 後綴區分輸出身分。
+> 2027-01-01 重新設計（Gavin 拍板、三方圓桌討論與複審）：放棄 Alpha 波／律動調變概念；音樂與內容有關聯（像編曲跟歌詞）、對白空檔不留無聲、不使用震音與金屬泛音。現行版本 `local-bgm-chord-piano-v5`。
+
+- 配樂提示：規劃階段同一次呼叫順便產出 `music` 物件（不新增 LLM 呼叫、不影響故事文字）：`mood`（warm／calm／curious／gentle_tension）、`texture`（none／ocean_breath／rain_soft／forest_breeze／night_crickets）、`tempo_bpm` 32–52、`brightness`／`melody_density` 0–1、`phase_intensity` 四個 0–1。`StoryPlan.music`（`MusicCue`）由程式正規化；舊 plan／manifest 缺欄位用預設 cue。
+- `app/audio/bgm.py`：標準函式庫確定性合成，一首主題曲——每篇由故事內容雜湊種子生成 3–5 音五聲音階主旋律動機與相對節奏（同篇重混音主題不變、不同故事不撞同；無可讀文字時改用既存內容雜湊或修訂根工作識別，不用空字串種子），開頭陳述、結尾回返落主音。伴奏為無震音柔和鋼琴和弦塊（低音根音＋三和弦同時下鍵、延音重疊、低音續奏填補，對白停頓不留空檔），四階段編曲（開場簡單溫暖、探索半小節換和弦且小問題段借用小調轉暗、緩降回暖、結尾稀疏放慢但不中斷）；段落落差收斂，避免探索段蓋旁白、結尾段消失。場景質地以濾波噪聲／門控音合成墊底。
+- 時間軸：前奏 6 秒／尾奏 15 秒在旁白時段之外，四階段比例只算旁白段；段界一次性互補 smoothstep 交叉淡化（權重和為 1），前後奏一次性播放不回捲。
+- 備援：舊故事／匯入文字無 plan cue 時，以文字關鍵字判斷場景與氛圍，判斷不到用預設 cue，走同一引擎。
+- `AudioProcessor` 以 FFmpeg 混音：音樂依設定音量（預設 -15 dB、可調 -24～-6 dB）墊在旁白下方，混音前量測已處理旁白／音樂雙軌，以單一全篇靜態補償衰減（只降不升、非 ducking）保證音樂不蓋旁白（整段至少低 8 dB、p95 秒窗至少低 6 dB、最差秒窗不高于旁白）；量測失敗或旁白無聲時退回無音樂輸出並附警告。成品走既有響度鏈（睡前 -24 LUFS、TP ≤ -3 dBTP）。
+- 設定 `audio.background_music_enabled` 預設開，`audio.background_music_volume_db` 預設 -15 dB、可調 -24～-6 dB。manifest 記錄 `background_music_enabled`／`background_music_version`／`background_music_volume_db`／`background_music_cue`，舊 manifest 可載入；開啟時輸出檔名加 `-bgm` 後綴。
 
 ## 4. 驗收
 
 - `tests/unit/test_story_planning.py`：直接寓意規劃／呼叫次數／「的」密度檢查／成語睡前跳過查證可 PASS。
-- `tests/unit/test_bgm.py`：合成確定性（同 cue 同種子一致、不同 cue 不同）、WAV 格式、律動漸變（10→8→6→4 Hz、深度遞減、中心間漸變）、階段參數曲線（轉暗／回暖／降落稀疏放慢）、關鍵字備援與 plan 優先、設定與 manifest 相容。`tests/unit/test_story_planning.py`：music 解析／clamp／舊 plan 預設。
+- `tests/unit/test_bgm.py`：合成確定性、主題多樣性（100 則故事事件簽名）、段界拼接不變量與尾奏不回捲、600 秒無低能量空檔、階段參數曲線、關鍵字備援與 plan 優先、設定與 manifest 相容；`bgm_compensation_db` 靜態電平保護門檻。`tests/unit/test_story_planning.py`：music 解析／clamp／舊 plan 預設。
 - 既有成語／音訊／GUI 測試維持通過；真實 LLM 品質、Windows GUI 與打包待實機驗證。

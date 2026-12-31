@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import wave
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -61,6 +63,71 @@ def bgm_volume_for_db(level_db: float) -> float:
     return 10 ** (float(level_db) / 20.0)
 
 
+#: Static narration-protection ceilings (P1-04 roundtable): after the
+#: configured slider, music active RMS must sit at least 8 dB under the
+#: narration overall, 6 dB under at the p95 one-second window, and
+#: never above the narration in the worst qualifying window.
+BGM_PROTECT_ALL_DB = -8.0
+BGM_PROTECT_P95_DB = -6.0
+BGM_PROTECT_MAX_DB = 0.0
+
+
+def bgm_compensation_db(
+    voice_windows: Sequence[tuple[float, int]],
+    music_windows: Sequence[tuple[float, int]],
+) -> float:
+    """One static whole-story music attenuation (<= 0 dB), not ducking.
+
+    Windows are (mean-square, frame count) per 100 ms over the
+    narration span, measured on the processed voice/music stems with
+    the slider already applied.  Active voice windows (above -70 dBFS
+    and within 25 dB of the P90 active level) form the shared mask;
+    compensation only ever lowers the music so the slider can saturate
+    early but never reverses.  Raises ValueError when there is no
+    usable voice, so the caller degrades to narration-only.
+    """
+    if not voice_windows or len(voice_windows) != len(music_windows):
+        raise ValueError("no usable narration windows for music protection")
+    voice_rms = [math.sqrt(ms) for ms, _ in voice_windows]
+    audible = sorted(r for r in voice_rms if r > 10 ** (-70 / 20))
+    if not audible:
+        raise ValueError("narration has no audible windows")
+    p90 = audible[min(len(audible) - 1, int(0.9 * len(audible)))]
+    threshold = max(10 ** (-70 / 20), p90 * 10 ** (-25 / 20))
+    active = [i for i, r in enumerate(voice_rms) if r >= threshold]
+    if not active:
+        raise ValueError("narration has no active windows")
+
+    def ratio_db(indices: Sequence[int]) -> float:
+        voice_sq = sum(voice_windows[i][0] * voice_windows[i][1] for i in indices)
+        music_sq = sum(music_windows[i][0] * music_windows[i][1] for i in indices)
+        if voice_sq <= 0:
+            raise ValueError("narration energy is zero")
+        if music_sq <= 0:
+            return -120.0
+        return 10 * math.log10(music_sq / voice_sq)
+
+    d_all = ratio_db(active)
+    # One-second windows (10 x 100 ms) needing >= 0.5 s active voice;
+    # a short narration forms a single window from all active frames.
+    groups: list[list[int]] = []
+    for start in range(0, len(voice_windows), 10):
+        group = [i for i in active if start <= i < start + 10]
+        if sum(voice_windows[i][1] for i in group) >= 0.5 * SAMPLE_RATE:
+            groups.append(group)
+    if not groups:
+        groups = [active]
+    window_db = sorted(ratio_db(group) for group in groups)
+    d_p95 = window_db[min(len(window_db) - 1, int(0.95 * len(window_db)))]
+    d_max = window_db[-1]
+    return min(
+        0.0,
+        BGM_PROTECT_ALL_DB - d_all,
+        BGM_PROTECT_P95_DB - d_p95,
+        BGM_PROTECT_MAX_DB - d_max,
+    )
+
+
 LONG_SILENCE_SECONDS = 8.0
 MERGE_BATCH_SIZE = 100
 
@@ -97,6 +164,50 @@ class AudioOutput:
     path: str
     duration_sec: float
     warnings: tuple[str, ...] = ()
+
+
+def _window_mean_squares(
+    path: Path, start_frame: int, frames: int
+) -> list[tuple[float, int]]:
+    """100 ms (mean-square, frames) windows of a mono float WAV span.
+
+    The stdlib wave module cannot read IEEE-float WAVs, so the RIFF
+    data chunk is located directly; samples stream in window chunks.
+    """
+    window = SAMPLE_RATE // 10
+    windows: list[tuple[float, int]] = []
+    with path.open("rb") as stream:
+        header = stream.read(12)
+        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            raise ValueError("stem is not a WAV file")
+        data_size = None
+        while True:
+            chunk_header = stream.read(8)
+            if len(chunk_header) < 8:
+                break
+            chunk_id = chunk_header[:4]
+            chunk_size = int.from_bytes(chunk_header[4:], "little")
+            if chunk_id == b"data":
+                data_size = chunk_size
+                break
+            stream.seek(chunk_size + (chunk_size % 2), 1)
+        if data_size is None:
+            raise ValueError("stem WAV has no data chunk")
+        available = data_size // 4
+        start = min(start_frame, available)
+        stream.seek(start * 4, 1)
+        remaining = min(frames, available - start)
+        while remaining > 0:
+            take = min(window, remaining)
+            data = array("f")
+            data.frombytes(stream.read(take * 4))
+            if not data:
+                break
+            windows.append((sum(v * v for v in data) / len(data), len(data)))
+            remaining -= len(data)
+    if not windows:
+        raise ValueError("stem has no narration-span frames")
+    return windows
 
 
 class AudioProcessor:
@@ -424,35 +535,49 @@ class AudioProcessor:
                     "-filter_complex", graph, "-map", "[out]"]
         else:
             bed = bgm_volume_for_db(volume_db)
-            if bedtime_profile:
-                intro_level = bgm_volume_for_db(min(volume_db + INTRO_BGM_BOOST_DB, -6.0))
-                ratio = intro_level / bed
-                settle = INTRO_SETTLE_SECONDS
-                narr_end = intro + narration_duration
-                envelope = (
-                    f"if(lt(t,{intro - settle:.3f}),{ratio:.4f},"
-                    f"if(lt(t,{intro:.3f}),{ratio:.4f}+(1-{ratio:.4f})*(t-{intro - settle:.3f})/{settle:.3f},"
-                    f"if(lt(t,{narr_end:.3f}),1,"
-                    f"if(lt(t,{narr_end + settle:.3f}),1+({ratio:.4f}-1)*(t-{narr_end:.3f})/{settle:.3f},"
-                    f"{ratio:.4f}))))"
-                )
-                fade_out_start = max(0.0, total - OUTRO_FADE_SECONDS)
-                bgm_chain = (
-                    f"volume='{bed:.6f}*({envelope})':eval=frame,"
-                    f"afade=t=in:st=0:d={INTRO_FADE_IN_SECONDS}:curve=hsin,"
-                    f"afade=t=out:st={fade_out_start:.3f}:d={OUTRO_FADE_SECONDS}:curve=hsin,"
-                    f"atrim=0:{total:.3f}"
-                )
-            else:
+
+            def bgm_chain(level: float) -> str:
+                if bedtime_profile:
+                    intro_level = bgm_volume_for_db(
+                        min(volume_db + INTRO_BGM_BOOST_DB, -6.0))
+                    ratio = intro_level / bed
+                    settle = INTRO_SETTLE_SECONDS
+                    narr_end = intro + narration_duration
+                    envelope = (
+                        f"if(lt(t,{intro - settle:.3f}),{ratio:.4f},"
+                        f"if(lt(t,{intro:.3f}),{ratio:.4f}+(1-{ratio:.4f})*(t-{intro - settle:.3f})/{settle:.3f},"
+                        f"if(lt(t,{narr_end:.3f}),1,"
+                        f"if(lt(t,{narr_end + settle:.3f}),1+({ratio:.4f}-1)*(t-{narr_end:.3f})/{settle:.3f},"
+                        f"{ratio:.4f}))))"
+                    )
+                    fade_out_start = max(0.0, total - OUTRO_FADE_SECONDS)
+                    return (
+                        f"volume='{level:.6f}*({envelope})':eval=frame,"
+                        f"afade=t=in:st=0:d={INTRO_FADE_IN_SECONDS}:curve=hsin,"
+                        f"afade=t=out:st={fade_out_start:.3f}:d={OUTRO_FADE_SECONDS}:curve=hsin,"
+                        f"atrim=0:{total:.3f}"
+                    )
                 fade_duration = min(FADE_SECONDS, total)
                 fade_start = max(0.0, total - fade_duration)
-                bgm_chain = (
-                    f"volume={bed:.6f},afade=t=in:st=0:d=3:curve=hsin,"
+                return (
+                    f"volume={level:.6f},afade=t=in:st=0:d=3:curve=hsin,"
                     f"afade=t=out:st={fade_start:.3f}:d={fade_duration:.3f}:curve=hsin,atrim=0:{total:.3f}"
                 )
+
+            # P1-04: measure the processed voice/music stems (slider and
+            # envelopes applied) and derive one static compensation so
+            # the music never covers the narration.  Failure or silent
+            # narration raises, degrading to narration-only upstream.
+            compensation_db = self._measure_bgm_compensation(
+                narration_wav, bgm_wav, mix_wav.parent,
+                narration_graph=narration_graph,
+                bgm_chain=bgm_chain(bed),
+                intro=intro, narration_duration=narration_duration,
+            )
+            level = bed * 10 ** (compensation_db / 20.0)
             graph = (
                 f"{narration_graph};"
-                f"[1:a]{bgm_chain}[bgm];"
+                f"[1:a]{bgm_chain(level)}[bgm];"
                 f"[narr][bgm]amix=inputs=2:duration=first:normalize=0[out]"
             )
             argv = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(narration_wav),
@@ -462,6 +587,40 @@ class AudioProcessor:
         argv += ["-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_f32le", str(mix_wav)]
         self._run(argv)
         return total
+
+    def _measure_bgm_compensation(
+        self, narration_wav: Path, bgm_wav: Path, work_dir: Path, *,
+        narration_graph: str, bgm_chain: str,
+        intro: float, narration_duration: float,
+    ) -> float:
+        """Render processed stems once and compute static compensation.
+
+        Both stems come from the exact graphs used for the final mix
+        (EQ, ending voice fade, slider, intro/outro envelope), so the
+        relative-level ceilings are measured on what will be heard.
+        Only 100 ms window statistics are kept; stems are deleted.
+        """
+        voice_stem = work_dir / "stem-voice.wav"
+        music_stem = work_dir / "stem-bgm.wav"
+        graph = f"{narration_graph};[1:a]{bgm_chain}[bgm]"
+        try:
+            self._run([
+                self.ffmpeg, "-hide_banner", "-nostdin", "-y",
+                "-i", str(narration_wav), "-i", str(bgm_wav),
+                "-filter_complex", graph,
+                "-map", "[narr]", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                "-c:a", "pcm_f32le", str(voice_stem),
+                "-map", "[bgm]", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                "-c:a", "pcm_f32le", str(music_stem),
+            ])
+            start_frame = int(intro * SAMPLE_RATE)
+            frames = int(narration_duration * SAMPLE_RATE)
+            voice = _window_mean_squares(voice_stem, start_frame, frames)
+            music = _window_mean_squares(music_stem, start_frame, frames)
+            return bgm_compensation_db(voice, music)
+        finally:
+            voice_stem.unlink(missing_ok=True)
+            music_stem.unlink(missing_ok=True)
 
     def _measure_loudness(self, path: Path) -> tuple[float, float] | None:
         """Integrated LUFS and true peak via loudnorm analysis, or None."""

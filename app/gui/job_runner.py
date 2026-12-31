@@ -1925,6 +1925,28 @@ class JobRunner:
                     )
                 except Exception:
                     bgm_story_text = ""
+            if bgm_story_text:
+                bgm_seed = hashlib.sha256(bgm_story_text.encode("utf-8")).hexdigest()
+            else:
+                # No readable text: never fall back to the shared
+                # empty-string hash (every such story would get the
+                # same theme).  Use the stored content hash, else the
+                # revision root job id, else this job id.
+                bgm_seed = manifest.source_text_sha256 or ""
+                if not bgm_seed:
+                    root_id = job_id
+                    seen = {job_id}
+                    parent_id = manifest.parent_job_id
+                    while parent_id and parent_id not in seen:
+                        seen.add(parent_id)
+                        root_id = parent_id
+                        try:
+                            parent_id = self.jobs.load(parent_id).parent_job_id
+                        except Exception:
+                            break
+                    bgm_seed = root_id
+                emit({"job_id": job_id, "state": JobState.POSTPROCESSING.value,
+                      "message": "背景音樂種子改用內容雜湊／根工作識別（無可讀文字）"})
             bgm_cue = resolve_music_cue(
                 manifest.plan.music if manifest.plan is not None else None,
                 bgm_story_text,
@@ -1945,9 +1967,7 @@ class JobRunner:
                     background_music=bgm_enabled,
                     # Seed binds to story content, not job_id, so the
                     # same story keeps the same theme motif on re-mix.
-                    background_music_seed=hashlib.sha256(
-                        bgm_story_text.encode("utf-8")
-                    ).hexdigest(),
+background_music_seed=bgm_seed,
                     background_music_volume_db=bgm_volume_db,
                     background_music_cue=bgm_cue,
                     background_music_phase_fractions=bgm_phase_fractions,

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from app.audio.bgm import (
     BGM_VERSION,
+    theme_for_seed,
     cue_from_text,
     motif_for_seed,
     normalize_phase_fractions,
@@ -83,7 +84,7 @@ def test_manifest_background_music_fields_legacy_compat() -> None:
 def test_bgm_version_is_pinned() -> None:
     # Exact pin: the version joins cache/manifest identity, so a silent
     # change would orphan previously synthesized beds.
-    assert BGM_VERSION == "local-bgm-chord-piano-v4"
+    assert BGM_VERSION == "local-bgm-chord-piano-v5"
 
 
 def test_bgm_mix_level_defaults_to_minus_12_db() -> None:
@@ -184,7 +185,7 @@ def test_bgm_streaming_failure_cleans_temps_and_preserves_target(tmp_path, monke
 
     # Failure while assembling (float temp already created) also cleans.
     monkeypatch.undo()
-    def failing_assemble(_samples, _boundaries, _regions):
+    def failing_assemble(*_args):
         raise OSError("write failed (injected)")
 
     monkeypatch.setattr(bgm_module, "_assemble_regions", failing_assemble)
@@ -284,3 +285,107 @@ def test_keyword_fallback_renders_through_new_engine(tmp_path: Path) -> None:
     assert cue.texture is MusicTexture.FOREST_BREEZE
     path = synthesize_bgm_wav(tmp_path / "kw.wav", 12.0, seed="kw", cue=cue)
     assert _rms(_read_pcm(path)) > 0.05
+
+
+def test_theme_diversity_across_stories() -> None:
+    import hashlib
+
+    signatures = set()
+    first_three = set()
+    for i in range(100):
+        seed = hashlib.sha256(f"小安把第{i}個布包送到管理室。".encode()).hexdigest()
+        pitches, rhythm = theme_for_seed(seed)
+        assert 3 <= len(pitches) <= 5
+        assert len(set(pitches)) >= 2
+        assert max(pitches) - min(pitches) <= 12
+        assert all(abs(b - a) <= 7 for a, b in zip(pitches, pitches[1:]))
+        signatures.add((pitches, rhythm))
+        first_three.add((pitches[:3], rhythm[:2]))
+    assert len(signatures) >= 90
+    assert len(first_three) >= 25
+    # The named collision pair from review now differs.
+    pair = [
+        theme_for_seed(hashlib.sha256(t.encode()).hexdigest())
+        for t in ("小安把第0個布包送到管理室。", "小安把第3個布包送到管理室。")
+    ]
+    assert pair[0] != pair[1]
+
+
+def test_assemble_complementary_weights_and_outro_no_wrap(tmp_path: Path) -> None:
+    from array import array
+
+    from app.audio.bgm import SAMPLE_RATE, _FloatFile, _assemble_regions
+
+    def assemble(boundaries, regions, kinds):
+        total = boundaries[-1]
+        handle = _FloatFile(tmp_path / "assemble.float", total)
+        try:
+            _assemble_regions(handle, boundaries, regions, kinds)
+            return handle.read(0, total)
+        finally:
+            handle.close()
+
+    second = SAMPLE_RATE
+    constant = assemble(
+        [0, 3 * second, 6 * second],
+        [array("f", [1.0] * second), array("f", [1.0] * second)],
+        ["phase", "phase"],
+    )
+    assert min(constant) == max(constant) == 1.0
+    outro = array("f", [i / second for i in range(15 * second)])
+    placed = assemble(
+        [0, 6 * second, 21 * second],
+        [array("f", [0.5] * second), outro],
+        ["phase", "outro"],
+    )
+    assert list(placed[-second:]) == list(outro[-second:])
+    assert list(placed[-second:]) != list(outro[:second])
+    tiny = assemble(
+        [0, second // 4, second // 2, 3 * second // 4, second],
+        [array("f", [v] * (second // 10)) for v in (0.2, 0.8, 0.2, 0.8)],
+        ["phase"] * 4,
+    )
+    assert len(tiny) == second
+    assert 0.2 - 1e-6 <= min(tiny) and max(tiny) <= 0.8 + 1e-6
+
+
+def test_long_bed_has_no_low_energy_gap(tmp_path: Path) -> None:
+    import hashlib
+    import math
+
+    seed = hashlib.sha256("小安把布包送到管理室。".encode()).hexdigest()
+    path = synthesize_bgm_wav(
+        tmp_path / "long600.wav", 600.0, seed=seed,
+        intro_seconds=6.0, outro_seconds=15.0,
+    )
+    data = _read_pcm(path)
+    window = 4410  # 100 ms
+    longest = current = 0
+    for index in range(60, 5850):  # narration span 6..585 s
+        seg = data[index * window:(index + 1) * window]
+        rms = math.sqrt(sum(x * x for x in seg) / len(seg)) / 32767
+        current = current + 1 if rms < 0.008 else 0
+        longest = max(longest, current)
+    assert longest <= 8  # <= 0.8 s continuous low energy
+    exploration = _rms(data[int(121.8 * 44_100):int(382.35 * 44_100)])
+    ending = _rms(data[int(527.1 * 44_100):int(585 * 44_100)])
+    assert exploration > ending * 1.3
+    assert exploration < ending * 2.6  # gap converged, not ~12 dB
+
+
+def test_bgm_compensation_db_ceilings() -> None:
+    import pytest
+
+    from app.audio.processor import bgm_compensation_db
+
+    def windows(db: float, count: int = 100):
+        return [(10 ** (db / 10), 4410)] * count
+
+    # Music as loud as voice: pulled to the -8 dB overall ceiling.
+    assert bgm_compensation_db(windows(-30), windows(-30)) == pytest.approx(-8.0)
+    # Already quiet music: no compensation, slider untouched.
+    assert bgm_compensation_db(windows(-20), windows(-38)) == 0.0
+    # Mid case: only enough to reach the ceiling.
+    assert bgm_compensation_db(windows(-24), windows(-30)) == pytest.approx(-2.0)
+    with pytest.raises(ValueError):
+        bgm_compensation_db(windows(-90), windows(-30))

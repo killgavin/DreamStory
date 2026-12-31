@@ -57,24 +57,18 @@ from typing import Sequence
 from app.models import MusicCue, MusicMood, MusicTexture
 
 SAMPLE_RATE = 44_100
-BGM_VERSION = "local-bgm-chord-piano-v4"
+BGM_VERSION = "local-bgm-chord-piano-v5"
 DEFAULT_PHASE_FRACTIONS = (0.20, 0.45, 0.25, 0.10)
 _PHASE_LOOP_SECONDS = (24.0, 48.0, 24.0, 24.0)
-_CROSSFADE_SECONDS = 2.0
+_CROSSFADE_HALF_SECONDS = 1.0  # per-side blend half-width cap
 #: RMS target for the rendered bed before the configured mix level.
 _TARGET_RMS = 0.14
 _PEAK_CAP = 0.88
-#: Motif templates: pentatonic semitone offsets from the tonic, 3-5 notes.
-_MOTIF_TEMPLATES = (
-    (4, 7, 9, 7),
-    (7, 9, 12, 9, 7),
-    (4, 7, 12, 9),
-    (9, 7, 4, 7),
-    (4, 9, 7),
-    (12, 9, 7, 9),
-    (7, 4, 7, 9, 7),
-    (9, 12, 9, 7, 4),
-)
+#: Pentatonic scale degrees the generated motif walks on.
+_PENTATONIC = (0, 2, 4, 7, 9, 12)
+#: Relative onset-interval ratios for the motif rhythm.
+_RHYTHM_RATIOS = (0.75, 1.0, 1.0, 1.25, 1.5)
+
 #: Chord progressions per phase: (root offset, third) per bar.
 #: Opening I-vi-IV-V, exploration vi-IV-I-V (borrowed iv when dark),
 #: winding IV-I-vi-V, ending I-vi-IV-I.
@@ -132,14 +126,44 @@ def _seed_int(seed: str) -> int:
     return int.from_bytes(hashlib.sha256(seed.encode("utf-8")).digest()[:8], "big")
 
 
-def motif_for_seed(seed: str) -> tuple[int, ...]:
-    """The story's 3-5 note theme motif (pentatonic offsets from tonic).
+def theme_for_seed(seed: str) -> tuple[tuple[int, ...], tuple[float, ...]]:
+    """The story's theme: (motif pitches, relative onset intervals).
 
-    Deterministic per seed; callers seed with a story-content hash so
-    the same story always gets the same theme across re-mixes.
+    Generated from the seed (callers pass a story-content hash), not
+    picked from a small template set, so different stories do not
+    collide onto the same theme while the same story keeps its theme
+    across re-mixes.  Pitches walk the major pentatonic scale with
+    bounded leaps (<=7 semitones), bounded span (<=12), no three
+    identical notes in a row and never all-identical; rhythm intervals
+    are relative ratios scaled by each statement's spacing.
     """
-    rng = random.Random(_seed_int("motif:" + (seed or "dreamstory")))
-    return rng.choice(_MOTIF_TEMPLATES)
+    rng = random.Random(_seed_int("theme:" + (seed or "dreamstory")))
+    for _attempt in range(200):
+        length = rng.choice((3, 4, 4, 5))
+        degree = rng.randrange(1, 5)
+        degrees = [degree]
+        for _ in range(length - 1):
+            step = rng.choice((-2, -1, -1, 0, 1, 1, 2))
+            degree = min(5, max(0, degree + step))
+            degrees.append(degree)
+        pitches = tuple(_PENTATONIC[d] for d in degrees)
+        if len(set(pitches)) < 2:
+            continue
+        if any(abs(b - a) > 7 for a, b in zip(pitches, pitches[1:])):
+            continue
+        if max(pitches) - min(pitches) > 12:
+            continue
+        if any(pitches[i] == pitches[i + 1] == pitches[i + 2]
+               for i in range(len(pitches) - 2)):
+            continue
+        rhythm = tuple(rng.choice(_RHYTHM_RATIOS) for _ in range(length - 1))
+        return pitches, rhythm
+    return (4, 7, 9, 7), (1.0, 1.0, 1.0)  # pragma: no cover - unreachable
+
+
+def motif_for_seed(seed: str) -> tuple[int, ...]:
+    """The story's 3-5 note theme motif (pentatonic offsets from tonic)."""
+    return theme_for_seed(seed)[0]
 
 
 def normalize_phase_fractions(fractions: Sequence[float] | None) -> tuple[float, float, float, float]:
@@ -202,13 +226,13 @@ def phase_arrangement(
     progression = _PROGRESSIONS[index]
     if index == 1 and (small_problem or cue.mood is MusicMood.GENTLE_TENSION):
         progression = _DARK_EXPLORATION
-    velocity = (0.55, 0.7, 0.5, 0.38)[index] * (0.7 + 0.6 * params.intensity)
+    velocity = (0.52, 0.58, 0.50, 0.46)[index] * (0.7 + 0.6 * params.intensity)
     texture_gain = (0.7, 1.0, 0.7, 0.4)[index]
     motif_mode = ("full", "fragment", "soft", "full")[index]
     return PhaseArrangement(
         progression=progression,
         chords_per_bar=2 if index == 1 else 1,
-        restrike_scale=(0.45, 0.35, 0.40, 0.20)[index]
+        restrike_scale=(0.45, 0.35, 0.42, 0.34)[index]
         * (0.7 + 0.6 * params.melody_density),
         garnish=index == 1 and params.melody_density >= 0.3,
         top_voice=index in (0, 1),
@@ -313,7 +337,6 @@ _NOTE_SECONDS = 5.0  # pedal-length ring so chord tails overlap
 _BASE_MIDI = 57
 _note_cache: dict[tuple[int, int], array] = {}
 _base_note_cache: dict[int, array] = {}
-_tail_fade: list[float] | None = None
 
 
 def _freq(midi: float) -> float:
@@ -360,23 +383,20 @@ def _piano_note(midi: int, brightness: float) -> array:
     cached = _note_cache.get(key)
     if cached is not None:
         return cached
-    global _tail_fade
     base = _base_note(bucket)
     frames = len(base)
-    if _tail_fade is None:
-        fade_start = frames - int(0.35 * SAMPLE_RATE)
-        _tail_fade = [
-            1.0 if i < fade_start else (frames - i) / (frames - fade_start)
-            for i in range(frames)
-        ]
     ratio = 2.0 ** ((int(midi) - _BASE_MIDI) / 12.0)
-    if ratio == 1.0:
-        result = base
-    else:
-        out_frames = min(frames, int((len(base) - 1) / ratio) + 1)
-        result = array("f", [
-            base[int(i * ratio)] * _tail_fade[i] for i in range(out_frames)
-        ])
+    out_frames = frames if ratio == 1.0 else min(
+        frames, int((frames - 1) / ratio) + 1)
+    # Fade anchored to the actual output length so high notes (shorter
+    # after resampling) and the base pitch alike end smoothly at zero.
+    fade_frames = min(out_frames, int(0.35 * SAMPLE_RATE))
+    fade_start = out_frames - fade_frames
+    result = array("f", [
+        base[min(frames - 1, int(i * ratio))]
+        * (1.0 if i < fade_start else (out_frames - i) / fade_frames)
+        for i in range(out_frames)
+    ])
     _note_cache[key] = result
     return result
 
@@ -508,13 +528,24 @@ def _render_accompaniment(
             root_offset=root_offset, third=third, velocity=vel,
             brightness=brightness, top_voice=top_voice, wrap=wrap,
         )
-        if restrike_scale > 0 and t + slot / 2 < duration:
-            _render_chord(
-                samples, start_sec=t + slot / 2, base_midi=base_midi,
-                root_offset=root_offset, third=third,
-                velocity=vel * restrike_scale,
-                brightness=brightness, top_voice=False, wrap=wrap,
-            )
+        if restrike_scale > 0:
+            # Pedal sustain: soft bass+fifth refreshes evenly spaced so
+            # the gap between strikes never exceeds ~2.5 s even in the
+            # slowest ending bars (no low-energy holes in long beds).
+            subdiv = max(1, round(slot / 2.25))
+            for k in range(1, subdiv):
+                at = t + slot * k / subdiv
+                if at >= duration:
+                    break
+                for offset, coefficient in ((-12, 0.15), (7, 0.095)):
+                    _mix_note(
+                        samples,
+                        int(at * SAMPLE_RATE),
+                        base_midi + root_offset + offset,
+                        coefficient * vel * restrike_scale * 1.6,
+                        brightness,
+                        wrap=wrap,
+                    )
         if garnish and t + slot * 0.75 < duration:
             _mix_note(
                 samples,
@@ -533,6 +564,7 @@ def _render_motif(
     *,
     base_midi: int,
     motif: tuple[int, ...],
+    rhythm: tuple[float, ...] = (),
     start_sec: float,
     spacing: float,
     velocity: float,
@@ -542,10 +574,14 @@ def _render_motif(
 ) -> None:
     """State the theme motif; optionally resolve onto the tonic."""
     notes = motif + ((0,) if resolve else ())
+    at = start_sec
     for index, offset in enumerate(notes):
+        if index:
+            ratio = rhythm[index - 1] if index - 1 < len(rhythm) else 1.0
+            at += spacing * ratio
         _mix_note(
             samples,
-            int((start_sec + index * spacing) * SAMPLE_RATE),
+            int(at * SAMPLE_RATE),
             base_midi + 12 + offset,
             0.20 * velocity,
             brightness,
@@ -558,6 +594,7 @@ def _render_phase_loop(
     phase_index: int,
     base_midi: int,
     motif: tuple[int, ...],
+    rhythm: tuple[float, ...],
     rng: random.Random,
     *,
     small_problem: bool = False,
@@ -595,7 +632,7 @@ def _render_phase_loop(
         _render_motif(
             samples,
             base_midi=base_midi,
-            motif=motif,
+            motif=motif, rhythm=rhythm,
             start_sec=0.3,
             spacing=1.15 if phase_index == 0 else 1.5,
             velocity=arrangement.velocity,
@@ -604,12 +641,12 @@ def _render_phase_loop(
             resolve=phase_index == 3,
         )
     elif arrangement.motif_mode == "fragment":
-        for start in (bar_seconds, 3 * bar_seconds):
+        for start in (0.3, 2 * bar_seconds + 0.3):
             if start < frames / SAMPLE_RATE - 2:
                 _render_motif(
                     samples,
                     base_midi=base_midi,
-                    motif=motif[:3],
+                    motif=motif[:3], rhythm=rhythm[:2],
                     start_sec=start,
                     spacing=0.95,
                     velocity=arrangement.velocity * 0.8,
@@ -620,7 +657,7 @@ def _render_phase_loop(
         _render_motif(
             samples,
             base_midi=base_midi,
-            motif=motif[:3],
+            motif=motif[:3], rhythm=rhythm[:2],
             start_sec=0.3,
             spacing=1.4,
             velocity=arrangement.velocity * 0.75,
@@ -638,7 +675,8 @@ def _render_bookend(
     *,
     base_midi: int,
     motif: tuple[int, ...],
-    seconds: float,
+    rhythm: tuple[float, ...],
+    frames: int,
     outro: bool,
     rng: random.Random,
 ) -> array:
@@ -648,7 +686,7 @@ def _render_bookend(
     resolves onto the tonic, and lets velocity settle down. Neither
     squeezes the narration phases, which are timed separately.
     """
-    frames = int(seconds * SAMPLE_RATE)
+    seconds = frames / SAMPLE_RATE
     samples = [0.0] * frames
     params = phase_music_params(cue, 3 if outro else 0)
     progression = _PROGRESSIONS[3 if outro else 0]
@@ -659,7 +697,7 @@ def _render_bookend(
         progression=progression,
         bar_seconds=bar_seconds,
         chords_per_bar=1,
-        restrike_scale=0.20 if outro else 0.45,
+        restrike_scale=0.30 if outro else 0.45,
         garnish=False,
         top_voice=not outro,
         velocity=0.42 if outro else 0.55,
@@ -673,7 +711,7 @@ def _render_bookend(
     _render_motif(
         samples,
         base_midi=base_midi,
-        motif=motif,
+        motif=motif, rhythm=rhythm,
         start_sec=start,
         spacing=spacing,
         velocity=0.5 if outro else 0.6,
@@ -707,8 +745,11 @@ def synthesize_bgm_wav(
     conversion all stream through a temporary float file in
     one-second chunks (see ``_FloatFile``).
     """
-    if duration_sec <= 0:
+    if not math.isfinite(duration_sec) or duration_sec <= 0:
         raise ValueError("background music duration must be positive")
+    total_frames = int(duration_sec * SAMPLE_RATE)
+    if total_frames < 1:
+        raise ValueError("background music duration is below one frame")
     cue = cue or MusicCue()
     fractions = normalize_phase_fractions(phase_fractions)
     intro = max(0.0, float(intro_seconds))
@@ -718,10 +759,9 @@ def synthesize_bgm_wav(
         intro, outro = intro * scale, outro * scale
     narration = duration_sec - intro - outro
     rng = random.Random(_seed_int(seed or "dreamstory"))
-    base_midi = rng.choice((53, 55, 57)) + round((cue.brightness - 0.5) * 4)
+    base_midi = rng.choice((52, 53, 55, 57, 58)) + round((cue.brightness - 0.5) * 4)
     base_midi = min(60, max(50, base_midi))
-    motif = motif_for_seed(seed)
-    total_frames = int(duration_sec * SAMPLE_RATE)
+    motif, rhythm = theme_for_seed(seed)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temp_path = target.with_name(target.name + ".float-tmp")
@@ -731,8 +771,10 @@ def synthesize_bgm_wav(
         samples = _FloatFile(temp_path, total_frames)
         # Region boundaries in frames: [intro] phase0..3 [outro].
         boundaries = [0]
+        kinds: list[str] = []
         if intro > 0:
             boundaries.append(int(intro * SAMPLE_RATE))
+            kinds.append("intro")
         narration_start = boundaries[-1]
         cumulative = 0.0
         for fraction in fractions:
@@ -740,30 +782,39 @@ def synthesize_bgm_wav(
             boundaries.append(
                 narration_start + int(cumulative * narration * SAMPLE_RATE)
             )
+            kinds.append("phase")
         boundaries[-1] = int((intro + narration) * SAMPLE_RATE)
         if outro > 0:
             boundaries.append(total_frames)
+            kinds.append("outro")
         boundaries[-1] = total_frames
+        # Drop zero-frame regions so boundaries stay strictly increasing.
+        kept_boundaries = [boundaries[0]]
+        kept_kinds: list[str] = []
+        for kind, end in zip(kinds, boundaries[1:]):
+            if end > kept_boundaries[-1]:
+                kept_boundaries.append(end)
+                kept_kinds.append(kind)
+        if kept_boundaries[-1] < total_frames:
+            kept_boundaries[-1] = total_frames
+        boundaries, kinds = kept_boundaries, kept_kinds
         regions: list[array] = []
-        if intro > 0:
-            regions.append(_render_bookend(
-                cue, base_midi=base_midi, motif=motif,
-                seconds=intro, outro=False, rng=rng,
-            ))
-        for index in range(4):
-            region = 1 + index if intro > 0 else index
-            span = (boundaries[region + 1] - boundaries[region]) / SAMPLE_RATE
-            regions.append(_render_phase_loop(
-                cue, index, base_midi, motif, rng,
-                small_problem=small_problem,
-                max_seconds=span + _CROSSFADE_SECONDS,
-            ))
-        if outro > 0:
-            regions.append(_render_bookend(
-                cue, base_midi=base_midi, motif=motif,
-                seconds=outro, outro=True, rng=rng,
-            ))
-        _assemble_regions(samples, boundaries, regions)
+        phase_index = 0
+        for index, kind in enumerate(kinds):
+            span_frames = boundaries[index + 1] - boundaries[index]
+            if kind in ("intro", "outro"):
+                regions.append(_render_bookend(
+                    cue, base_midi=base_midi, motif=motif, rhythm=rhythm,
+                    frames=span_frames, outro=kind == "outro", rng=rng,
+                ))
+            else:
+                regions.append(_render_phase_loop(
+                    cue, phase_index, base_midi, motif, rhythm, rng,
+                    small_problem=small_problem,
+                    max_seconds=span_frames / SAMPLE_RATE + 2 * _CROSSFADE_HALF_SECONDS,
+                ))
+                phase_index += 1
+        _assemble_regions(samples, boundaries, regions, kinds)
         scale = _rms_scale(samples)
         _write_pcm_wav(samples, wav_temp_path, scale)
         os.replace(wav_temp_path, target)
@@ -776,54 +827,99 @@ def synthesize_bgm_wav(
 
 
 def _assemble_regions(
-    samples: _FloatFile, boundaries: list[int], regions: list[array]
+    samples: _FloatFile,
+    boundaries: list[int],
+    regions: list[array],
+    kinds: list[str] | None = None,
 ) -> None:
-    """Tile each region across its span, crossfading at boundaries."""
-    total_frames = samples.frames
-    crossfade = int(_CROSSFADE_SECONDS * SAMPLE_RATE)
-    for index, loop in enumerate(regions):
+    """Tile phase loops / place bookends, blending boundaries once.
+
+    Each boundary is blended exactly once with complementary smoothstep
+    weights (old*(1-w) + new*w, weights summing to 1), so a constant
+    signal passes through unchanged -- equal-power curves would bump
+    correlated same-key piano by +3 dB.  The blend half-width is
+    capped by both neighbouring region lengths, never crosses a third
+    region, and bookends are one-shot: intro blends only in its last
+    frames (the next loop starts early), outro only in its first
+    frames and then plays to its true final frame, never wrapping.
+    """
+    kinds = kinds or ["phase"] * len(regions)
+    # Anchors: frame at which each region's sample index 0 sits.  A
+    # phase loop following another region starts one half-width early
+    # so the blend window has real samples from both sides.
+    anchors: list[int] = []
+    half_widths: list[int] = []  # per boundary between region i-1 and i
+    for index in range(len(regions)):
         start, end = boundaries[index], boundaries[index + 1]
-        if end <= start or not len(loop):
+        if index == 0:
+            anchors.append(start)
             continue
-        loop_frames = len(loop)
-        region_start = max(0, start - crossfade // 2) if index else 0
-        region_end = min(total_frames, end + crossfade // 2) if index < len(regions) - 1 else total_frames
-        core_start = start + crossfade // 2 if index else 0
-        core_end = end - crossfade // 2 if index < len(regions) - 1 else total_frames
-        if core_end < core_start:  # very short region: blend whole span
-            core_start = core_end = (start + end) // 2
-        frame = core_start
-        while frame < core_end:
-            chunk_end = min(core_end, frame + _STREAM_CHUNK_FRAMES)
-            offset = (frame - region_start) % loop_frames
-            piece = array("f")
-            remaining = chunk_end - frame
-            while remaining > 0:
-                take = min(remaining, loop_frames - offset)
-                piece.extend(loop[offset:offset + take])
-                remaining -= take
-                offset = 0
+        prev_len = boundaries[index] - boundaries[index - 1]
+        half = min(
+            int(_CROSSFADE_HALF_SECONDS * SAMPLE_RATE),
+            prev_len // 2,
+            (end - start) // 2,
+        )
+        half_widths.append(max(0, half))
+        if kinds[index] == "outro":
+            anchors.append(start)  # outro index 0 at its boundary
+        else:
+            anchors.append(start - half)
+    def source(index: int, frame: int) -> float:
+        region = regions[index]
+        if not len(region):
+            return 0.0
+        offset = frame - anchors[index]
+        if kinds[index] == "phase":
+            return region[offset % len(region)]
+        if 0 <= offset < len(region):
+            return region[offset]
+        return 0.0
+    # Write each region's own span first (streaming chunks).
+    for index, region in enumerate(regions):
+        start, end = boundaries[index], boundaries[index + 1]
+        frame = start
+        while frame < end:
+            chunk_end = min(end, frame + _STREAM_CHUNK_FRAMES)
+            if kinds[index] == "phase" and len(region):
+                piece = array("f")
+                offset = (frame - anchors[index]) % len(region)
+                remaining = chunk_end - frame
+                while remaining > 0:
+                    take = min(remaining, len(region) - offset)
+                    piece.extend(region[offset:offset + take])
+                    remaining -= take
+                    offset = 0
+            else:
+                piece = array("f", [source(index, f) for f in range(frame, chunk_end)])
             samples.write(frame, piece)
             frame = chunk_end
-        for blend_start, blend_end, fade_in in (
-            (region_start, min(core_start, region_end), True),
-            (max(core_end, region_start), region_end, False),
-        ):
-            frame = blend_start
-            while frame < blend_end:
-                chunk_end = min(blend_end, frame + _STREAM_CHUNK_FRAMES)
-                current = samples.read(frame, chunk_end)
-                for pos in range(frame, chunk_end):
-                    if fade_in:
-                        weight = (pos - region_start) / crossfade
-                    else:
-                        weight = 1.0 - (pos - core_end) / crossfade
-                        weight = min(1.0, max(0.0, weight))
-                    weight = weight * weight * (3 - 2 * weight)
-                    value = loop[(pos - region_start) % loop_frames]
-                    current[pos - frame] = current[pos - frame] * (1 - weight) + value * weight
-                samples.write(frame, current)
-                frame = chunk_end
+    # Blend each boundary once with complementary weights.
+    for index in range(1, len(regions)):
+        half = half_widths[index - 1]
+        if half <= 0:
+            continue
+        boundary = boundaries[index]
+        if kinds[index - 1] == "intro":
+            window = (boundary - half, boundary)
+        elif kinds[index] == "outro":
+            window = (boundary, boundary + half)
+        else:
+            window = (boundary - half, boundary + half)
+        win_start, win_end = window
+        span = win_end - win_start
+        frame = win_start
+        while frame < win_end:
+            chunk_end = min(win_end, frame + _STREAM_CHUNK_FRAMES)
+            piece = array("f")
+            for pos in range(frame, chunk_end):
+                w = (pos - win_start) / span if span else 1.0
+                w = w * w * (3 - 2 * w)  # smoothstep
+                piece.append(
+                    source(index - 1, pos) * (1 - w) + source(index, pos) * w
+                )
+            samples.write(frame, piece)
+            frame = chunk_end
 
 
 def _rms_scale(samples: _FloatFile) -> float:
@@ -868,7 +964,7 @@ def _write_pcm_wav(samples: _FloatFile, wav_temp_path: Path, scale: float) -> No
             # RMS alignment holds without int16 overflow.
             pcm = array("h", [
                 int((value if -0.7 <= value <= 0.7 else
-                     math.copysign(0.7 + 0.18 * math.tanh((abs(value) - 0.7) / 0.18), value))
+                     math.copysign(0.7 + (_PEAK_CAP - 0.7) * math.tanh((abs(value) - 0.7) / (_PEAK_CAP - 0.7)), value))
                     * 32767)
                 for value in (sample * scale for sample in chunk)
             ])
