@@ -2254,7 +2254,29 @@ class MainWindow:
         self._refresh_voice_options(settings, from_settings=voice_changed_in_dialog)
         self._refresh_tts_mode_text()
 
+    def _refresh_pronunciation_buttons(self) -> None:
+        """Pronunciation correction is Azure-only; hide its entries on Gemini.
+
+        The underlying feature and its Gemini blocking message stay in
+        place -- only the two entry buttons follow the provider, and
+        switching provider in settings updates them immediately via
+        _settings_saved -> _refresh_tts_mode_text.
+        """
+        provider = getattr(getattr(self, "settings", None), "tts", None)
+        provider_name = provider.provider if provider is not None else "azure"
+        for button in (
+            getattr(self, "pronunciation_button", None),
+            getattr(self, "pronunciation_history_button", None),
+        ):
+            if button is None:
+                continue
+            if provider_name == "gemini":
+                button.grid_remove()
+            else:
+                button.grid()
+
     def _refresh_tts_mode_text(self) -> None:
+        self._refresh_pronunciation_buttons()
         self._refresh_editor_state()
         provider = getattr(getattr(self, "settings", None), "tts", None)
         provider_name = provider.provider if provider is not None else "azure"

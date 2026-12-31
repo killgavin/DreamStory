@@ -789,6 +789,7 @@ def test_completed_story_keeps_synthesize_button_enabled_for_repress() -> None:
         _draft_dirty=True,
         _refresh_idiom_labels=lambda: None,
         _refresh_editor_state=lambda: None,
+        _refresh_pronunciation_buttons=lambda: None,
     )
     MainWindow._refresh_tts_mode_text(window)
     assert window.start_button.kwargs["state"] == "normal"
@@ -1239,5 +1240,39 @@ def test_paste_dirty_guard_txt_snapshot_prepared_reuse_and_voice_fallback(
         window._start_new()
         assert launched[-1]["action"] == "run"
         assert launched[-1]["request"].content == "改過的檔案內容。"
+    finally:
+        window._close()
+
+
+def test_pronunciation_buttons_follow_provider(tmp_path: Path) -> None:
+    """Gemini hides pronunciation entries; Azure shows them, live on switch."""
+    tkinter = pytest.importorskip("tkinter")
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk desktop session is unavailable: {exc}")
+    paths = DreamStoryPaths(
+        local_root=tmp_path / "state",
+        jobs_dir=tmp_path / "state" / "data" / "jobs",
+        story_cache_dir=tmp_path / "state" / "data" / "cache" / "story",
+        tts_cache_dir=tmp_path / "state" / "data" / "cache" / "tts",
+        default_output_dir=tmp_path / "audio",
+    )
+    base = AppSettings()
+    gemini_settings = replace(base, tts=replace(base.tts, provider="gemini"))
+    azure_settings = replace(base, tts=replace(base.tts, provider="azure"))
+    window = MainWindow(root, paths=paths, settings=gemini_settings)
+    try:
+        root.update()
+        assert not window.pronunciation_button.winfo_ismapped()
+        assert not window.pronunciation_history_button.winfo_ismapped()
+        window._settings_saved(azure_settings)
+        root.update()
+        assert window.pronunciation_button.winfo_ismapped()
+        assert window.pronunciation_history_button.winfo_ismapped()
+        window._settings_saved(gemini_settings)
+        root.update()
+        assert not window.pronunciation_button.winfo_ismapped()
+        assert not window.pronunciation_history_button.winfo_ismapped()
     finally:
         window._close()
