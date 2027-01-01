@@ -502,3 +502,59 @@ def test_bgm_compensation_db_catches_quiet_tail() -> None:
     # Short narration (< 1 s) keeps the whole-span fallback.
     voice = [(10 ** (-30 / 10), 4410)] * 5
     assert bgm_compensation_db(voice, voice) == -8.0
+
+
+def _drift_windows(levels_db, block_windows=450):
+    """Speech-like 100 ms windows: 80% active at the block level,
+    20% pauses, so the active mask has something to exclude."""
+    windows = []
+    for level in levels_db:
+        mean_square = 10 ** (level / 10)
+        for i in range(block_windows):
+            windows.append((mean_square if i % 5 else 1e-6, 4410))
+    return windows
+
+
+def _leveled_block_levels(windows, gains, block_windows=450):
+    import math
+
+    levels = []
+    for start in range(0, len(windows), block_windows):
+        energy = [
+            windows[i][0] * 10 ** (gains[i] / 10)
+            for i in range(start, start + block_windows)
+            if i % 5
+        ]
+        levels.append(10 * math.log10(sum(energy) / len(energy)))
+    return levels
+
+
+def test_narration_leveling_flattens_segment_drift():
+    from app.audio.processor import narration_leveling_gains_db
+
+    # Whole-piece TTS drift like the 2027-01-02 report: minutes 5-6
+    # ran 4-5 dB hot.  Two hot blocks among even ones must come back
+    # within 1 dB of the rest.
+    windows = _drift_windows([-20, -20, -15, -15, -20, -20])
+    gains = narration_leveling_gains_db(windows)
+    levels = _leveled_block_levels(windows, gains)
+    assert max(levels) - min(levels) <= 1.0
+    # Gain cap and smoothness: no staircase, no pumping-rate moves.
+    assert max(abs(gain) for gain in gains) <= 6.0
+    assert max(
+        abs(gains[i] - gains[i - 1]) for i in range(1, len(gains))
+    ) <= 0.021
+
+
+def test_narration_leveling_leaves_even_silent_and_short_alone():
+    from app.audio.processor import narration_leveling_gains_db
+
+    even = _drift_windows([-20] * 6)
+    assert narration_leveling_gains_db(even) == [0.0] * len(even)
+    silent = [(0.0, 4410)] * 2000
+    assert narration_leveling_gains_db(silent) == [0.0] * 2000
+    short = _drift_windows([-15, -25], block_windows=200)  # 40 s
+    assert narration_leveling_gains_db(short) == [0.0] * len(short)
+    # Mostly pauses with a little voice: no measurable blocks, no gain.
+    sparse = [(1e-6, 4410)] * 3000
+    assert narration_leveling_gains_db(sparse) == [0.0] * 3000

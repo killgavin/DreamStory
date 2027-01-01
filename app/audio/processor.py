@@ -154,6 +154,170 @@ def bgm_compensation_db(
     )
 
 
+#: Narration segment leveling (2027-01-02): whole-piece TTS (Gemini)
+#: drifts in loudness across minutes -- one measured story ran 4-5 dB
+#: hot at minutes 5-6, exactly what a bedtime story must not do.
+#: Active-narration level is measured in 30 s blocks stepped every
+#: 10 s, and a slowly varying gain (capped at +/-6 dB, slew-limited
+#: to 0.2 dB/s) pulls every block toward the whole-story median.
+#: Sentence-level dynamics inside a block are untouched, and the
+#: gain moves far too slowly to pump.  Applied to the merged
+#: narration before mixing, so the BGM compensation above measures
+#: the leveled voice.  Azure's per-segment synthesis benefits the
+#: same way (segment-to-segment level steps smooth out); its small
+#: intentional stage gains (-0.6/-1.2 dB) are partially offset,
+#: which is acceptable next to multi-dB drift, and the ending voice
+#: fade is applied later in the narration graph and stays intact.
+LEVEL_BLOCK_WINDOWS = 300  # 30 s of 100 ms windows
+LEVEL_HOP_WINDOWS = 100  # measure every 10 s
+LEVEL_MAX_GAIN_DB = 6.0
+LEVEL_SLEW_DB_PER_WINDOW = 0.02  # 0.2 dB per second
+LEVEL_MIN_WINDOWS = 900  # under 90 s there is nothing to level
+LEVEL_MIN_ACTIVE_WINDOWS = 50  # a block needs >= 5 s of active voice
+LEVEL_SKIP_BELOW_DB = 0.3  # already even: leave the audio untouched
+
+
+def narration_leveling_gains_db(
+    voice_windows: Sequence[tuple[float, int]],
+) -> list[float]:
+    """Per-100 ms leveling gain (dB) for merged narration windows.
+
+    Windows are (mean-square, frames) as in ``bgm_compensation_db``;
+    the same active-voice mask (above -70 dBFS, within 25 dB of the
+    P90 active level) keeps pauses and room tone out of the block
+    levels.  Block measurement overlaps neighbouring minutes, which
+    dilutes a step drift, so the correction is iterated: measure,
+    apply virtually, measure again.  Returns all zeros for short,
+    silent, or already-even narration -- leveling must never make
+    things worse.
+    """
+    count = len(voice_windows)
+    zeros = [0.0] * count
+    if count < LEVEL_MIN_WINDOWS:
+        return zeros
+    voice_rms = [math.sqrt(ms) for ms, _ in voice_windows]
+    audible = sorted(r for r in voice_rms if r > 10 ** (-70 / 20))
+    if not audible:
+        return zeros
+    p90 = audible[min(len(audible) - 1, int(0.9 * len(audible)))]
+    threshold = max(10 ** (-70 / 20), p90 * 10 ** (-25 / 20))
+    active = [r >= threshold for r in voice_rms]
+
+    # Block starts every 10 s; the final block anchors to the end so
+    # the tail is measured even when it is not hop-aligned.
+    starts = list(range(0, count - LEVEL_BLOCK_WINDOWS + 1, LEVEL_HOP_WINDOWS))
+    if starts[-1] != count - LEVEL_BLOCK_WINDOWS:
+        starts.append(count - LEVEL_BLOCK_WINDOWS)
+    centers = [(start + start + LEVEL_BLOCK_WINDOWS - 1) / 2 for start in starts]
+
+    def block_levels(mean_squares: Sequence[float]) -> list[float | None]:
+        levels: list[float | None] = []
+        for start in starts:
+            energy = 0.0
+            frames = 0
+            active_windows = 0
+            for i in range(start, start + LEVEL_BLOCK_WINDOWS):
+                if active[i]:
+                    energy += mean_squares[i] * voice_windows[i][1]
+                    frames += voice_windows[i][1]
+                    active_windows += 1
+            if active_windows >= LEVEL_MIN_ACTIVE_WINDOWS and energy > 0:
+                levels.append(10 * math.log10(energy / frames))
+            else:
+                levels.append(None)
+        return levels
+
+    def interpolate(block_gains: Sequence[float]) -> list[float]:
+        gains: list[float] = []
+        block_index = 0
+        for i in range(count):
+            while block_index + 1 < len(centers) and centers[block_index + 1] < i:
+                block_index += 1
+            if i <= centers[0]:
+                gains.append(block_gains[0])
+            elif i >= centers[-1]:
+                gains.append(block_gains[-1])
+            else:
+                span = centers[block_index + 1] - centers[block_index]
+                frac = (i - centers[block_index]) / span
+                gains.append(
+                    block_gains[block_index] * (1 - frac)
+                    + block_gains[block_index + 1] * frac
+                )
+        return gains
+
+    def smooth(gains: list[float]) -> list[float]:
+        radius = 50  # 10 s moving average
+        prefix = [0.0]
+        for gain in gains:
+            prefix.append(prefix[-1] + gain)
+        return [
+            (prefix[min(count, i + radius + 1)] - prefix[max(0, i - radius)])
+            / (min(count, i + radius + 1) - max(0, i - radius))
+            for i in range(count)
+        ]
+
+    gains = [0.0] * count
+    for _ in range(3):
+        adjusted = [
+            voice_windows[i][0] * 10 ** (gains[i] / 10) for i in range(count)
+        ]
+        levels = block_levels(adjusted)
+        valid = [level for level in levels if level is not None]
+        if len(valid) < 3:
+            return zeros
+        ordered = sorted(valid)
+        target = ordered[len(ordered) // 2] if len(ordered) % 2 else (
+            ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]
+        ) / 2
+        desired: list[float | None] = [
+            None if level is None else target - level for level in levels
+        ]
+        if max(abs(d) for d in desired if d is not None) < 0.1:
+            break
+        # Fill unmeasurable blocks (long pauses) by interpolation so
+        # the gain holds steady through them instead of jumping.
+        known = [i for i, d in enumerate(desired) if d is not None]
+        block_deltas: list[float] = []
+        for i in range(len(desired)):
+            delta = desired[i]
+            if delta is not None:
+                block_deltas.append(delta)
+            elif i < known[0]:
+                block_deltas.append(desired[known[0]] or 0.0)
+            elif i > known[-1]:
+                block_deltas.append(desired[known[-1]] or 0.0)
+            else:
+                before = max(k for k in known if k < i)
+                after = min(k for k in known if k > i)
+                frac = (i - before) / (after - before)
+                block_deltas.append(
+                    (desired[before] or 0.0) * (1 - frac)
+                    + (desired[after] or 0.0) * frac
+                )
+        deltas = smooth(interpolate(block_deltas))
+        gains = [
+            max(-LEVEL_MAX_GAIN_DB, min(LEVEL_MAX_GAIN_DB, gains[i] + deltas[i]))
+            for i in range(count)
+        ]
+    if max(abs(gain) for gain in gains) < LEVEL_SKIP_BELOW_DB:
+        return zeros
+    # Slew-limit both ways so no step or pumping can appear.
+    for i in range(1, count):
+        delta = gains[i] - gains[i - 1]
+        if delta > LEVEL_SLEW_DB_PER_WINDOW:
+            gains[i] = gains[i - 1] + LEVEL_SLEW_DB_PER_WINDOW
+        elif delta < -LEVEL_SLEW_DB_PER_WINDOW:
+            gains[i] = gains[i - 1] - LEVEL_SLEW_DB_PER_WINDOW
+    for i in range(count - 2, -1, -1):
+        delta = gains[i] - gains[i + 1]
+        if delta > LEVEL_SLEW_DB_PER_WINDOW:
+            gains[i] = gains[i + 1] + LEVEL_SLEW_DB_PER_WINDOW
+        elif delta < -LEVEL_SLEW_DB_PER_WINDOW:
+            gains[i] = gains[i + 1] - LEVEL_SLEW_DB_PER_WINDOW
+    return gains
+
+
 LONG_SILENCE_SECONDS = 8.0
 MERGE_BATCH_SIZE = 100
 
@@ -318,8 +482,19 @@ class AudioProcessor:
                     merged_wav = self._merge_with_gains(inputs, gains, durations, work_dir)
                 else:
                     merged_wav = self._merge_in_batches(inputs, durations, work_dir)
+                # Level narration drift before mixing (and before the
+                # BGM compensation measures the voice).  A leveling
+                # failure keeps the unleveled narration: this step
+                # must never break output.
+                leveling_warnings: tuple[str, ...] = ()
+                try:
+                    merged_wav = self._level_narration(
+                        merged_wav, work_dir, narration_duration
+                    )
+                except Exception:
+                    leveling_warnings = ("旁白響度拉平失敗，已使用未拉平版本。",)
                 staged_mp3 = work_dir / "verified-output.mp3"
-                bgm_warnings: tuple[str, ...] = ()
+                bgm_warnings: tuple[str, ...] = leveling_warnings
                 bgm_wav: Path | None = None
                 if background_music:
                     try:
@@ -335,7 +510,7 @@ class AudioProcessor:
                         )
                     except Exception:
                         # Music must never break narration output.
-                        bgm_warnings = ("背景音樂產生失敗，已輸出無音樂版本。",)
+                        bgm_warnings = (*leveling_warnings, "背景音樂產生失敗，已輸出無音樂版本。")
                         bgm_wav = None
                         if bedtime_profile:
                             intro, outro = 1.0, 2.5
@@ -353,7 +528,7 @@ class AudioProcessor:
                         raise
                     # A failed music mix degrades to narration-only; only a
                     # narration render failure fails the whole job.
-                    bgm_warnings = ("背景音樂混音失敗，已輸出無音樂版本。",)
+                    bgm_warnings = (*leveling_warnings, "背景音樂混音失敗，已輸出無音樂版本。")
                     bgm_wav = None
                     if bedtime_profile:
                         intro, outro = 1.0, 2.5
@@ -472,6 +647,55 @@ class AudioProcessor:
         return self._merge_in_batches(
             batch_files, batch_durations, work_dir, codec="pcm_f32le"
         )
+
+    def _level_narration(
+        self, narration_wav: Path, work_dir: Path, narration_duration: float
+    ) -> Path:
+        """Apply the slow leveling gain curve; return the wav to mix.
+
+        The merged narration is converted to float PCM (it may be
+        s16), measured in 100 ms windows, and -- only when the drift
+        is worth correcting -- rendered through an FFmpeg volume
+        expression whose breakpoints every 5 s reproduce the smoothed
+        gain curve.  Even narration returns the original path.
+        """
+        if narration_duration * 10 < LEVEL_MIN_WINDOWS:
+            return narration_wav
+        float_wav = work_dir / "narration-float.wav"
+        self._run(
+            [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(narration_wav),
+             "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+             "-c:a", "pcm_f32le", str(float_wav)]
+        )
+        windows = _window_mean_squares(
+            float_wav, 0, int(narration_duration * SAMPLE_RATE)
+        )
+        gains = narration_leveling_gains_db(windows)
+        if max(abs(gain) for gain in gains) < LEVEL_SKIP_BELOW_DB:
+            return narration_wav
+        # Piecewise-linear dB curve as g0 + sum(slope * clip(t-ti,0,dt)),
+        # converted to a linear factor by pow(10, db/20).
+        step = 50  # breakpoint every 5 s
+        points = list(range(0, len(gains), step))
+        if points[-1] != len(gains) - 1:
+            points.append(len(gains) - 1)
+        terms = [f"{gains[points[0]]:.4f}"]
+        for before, after in zip(points, points[1:]):
+            seconds = (after - before) / 10.0
+            slope = (gains[after] - gains[before]) / seconds
+            if abs(slope) > 1e-6:
+                terms.append(
+                    f"{slope:.5f}*clip(t-{before / 10.0:.1f},0,{seconds:.1f})"
+                )
+        expression = "pow(10,(" + "+".join(terms) + ")/20)"
+        leveled = work_dir / "narration-leveled.wav"
+        self._run(
+            [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(float_wav),
+             "-vn", "-af", f"volume='{expression}':eval=frame",
+             "-ac", "1", "-ar", str(SAMPLE_RATE),
+             "-c:a", "pcm_f32le", str(leveled)]
+        )
+        return leveled
 
     @staticmethod
     def _bedtime_narration_graph(
