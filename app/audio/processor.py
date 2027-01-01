@@ -131,11 +131,14 @@ def bgm_compensation_db(
     # missed quiet phrases straddling a whole-second boundary: the
     # louder halves on both sides averaged the weak second away, so
     # the music could sit above the narration there (P1-04 round 2).
+    # Windows starting in the last second shrink to the narration end
+    # instead of being dropped, so a quiet final phrase shorter than
+    # one second is still measured on its own (P1-04 round 3).
     # A short narration forms a single window from all active frames.
     window_db: list[float] = []
     if len(voice_windows) >= 10:
-        for start in range(0, len(voice_windows) - 9):
-            end = start + 10
+        for start in range(len(voice_windows)):
+            end = min(start + 10, len(voice_windows))
             if frames_prefix[end] - frames_prefix[start] >= 0.5 * SAMPLE_RATE:
                 window_db.append(ratio_db(start, end))
     if not window_db:

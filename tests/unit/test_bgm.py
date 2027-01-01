@@ -429,3 +429,76 @@ def test_bgm_compensation_db_catches_cross_second_quiet_phrase() -> None:
         compensation = bgm_compensation_db(voice, music)
         assert compensation < 0
         assert worst_sliding_db(voice, music) + compensation <= 0.01
+
+
+def test_bgm_compensation_db_catches_quiet_tail() -> None:
+    """P1-04 round 3: a weak final phrase shorter than one second.
+
+    The sliding windows originally stopped at the last full 1 s
+    window, so a quiet tail of 0.5-0.9 s was averaged with the
+    louder narration before it and the music could sit several dB
+    above the closing words.  Windows starting in the last second
+    now shrink to the narration end (still needing >= 0.5 s active
+    voice), pulling the worst qualifying window to <= 0 dB.
+    """
+    import math
+
+    from app.audio.processor import bgm_compensation_db
+
+    def build(total_bins: int, tail_bins: int, drop_db: float,
+              music_db: float, last_frames: int = 4410):
+        voice, music = [], []
+        for i in range(total_bins):
+            frames = last_frames if i == total_bins - 1 else 4410
+            db = -20 - drop_db if i >= total_bins - tail_bins else -20
+            voice.append((10 ** (db / 10), frames))
+            music.append((10 ** (music_db / 10), frames))
+        return voice, music
+
+    def worst_window_db(voice, music) -> float:
+        worst = -120.0
+        for start in range(len(voice)):
+            end = min(start + 10, len(voice))
+            if sum(f for _, f in voice[start:end]) < 0.5 * 44_100:
+                continue
+            voice_sq = sum(ms * f for ms, f in voice[start:end])
+            music_sq = sum(ms * f for ms, f in music[start:end])
+            worst = max(worst, 10 * math.log10(music_sq / voice_sq))
+        return worst
+
+    # Reviewer counterexamples: 2.9 s tail 0.8 s, 12.65 s tail
+    # 0.65 s (last bin a partial 50 ms), whole-second 12.0 s tail
+    # 0.6 s; music levels stand in for slider -15 / -6.
+    cases = [
+        build(29, 8, 20, -29),
+        build(29, 8, 15, -20),
+        build(127, 7, 20, -29, last_frames=2205),
+        build(127, 7, 20, -20, last_frames=2205),
+        build(120, 6, 20, -20),
+        build(120, 5, 20, -29),   # tail exactly 0.5 s
+        build(120, 9, 20, -29),   # tail 0.9 s
+        build(120, 10, 20, -29),  # tail a full 1.0 s
+    ]
+    for voice, music in cases:
+        assert worst_window_db(voice, music) > 0
+        compensation = bgm_compensation_db(voice, music)
+        assert compensation < 0
+        assert worst_window_db(voice, music) + compensation <= 0.01
+
+    # Boundary: a 22049-frame tail (< 0.5 s) is not forced into its
+    # own window; one frame more (22050) qualifies and is protected.
+    loud = [(10 ** (-20 / 10), 4410)] * 120
+    music = [(10 ** (-29 / 10), 4410)] * 120
+    short_tail = loud + [(10 ** (-40 / 10), 22_049)]
+    assert bgm_compensation_db(
+        short_tail, music + [(10 ** (-29 / 10), 22_049)]) == 0.0
+    exact_tail = loud + [(10 ** (-40 / 10), 22_050)]
+    compensation = bgm_compensation_db(
+        exact_tail, music + [(10 ** (-29 / 10), 22_050)])
+    assert worst_window_db(
+        exact_tail, music + [(10 ** (-29 / 10), 22_050)]
+    ) + compensation <= 0.01
+
+    # Short narration (< 1 s) keeps the whole-span fallback.
+    voice = [(10 ** (-30 / 10), 4410)] * 5
+    assert bgm_compensation_db(voice, voice) == -8.0
