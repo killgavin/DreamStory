@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import wave
@@ -175,6 +176,12 @@ LEVEL_SLEW_DB_PER_WINDOW = 0.02  # 0.2 dB per second
 LEVEL_MIN_WINDOWS = 900  # under 90 s there is nothing to level
 LEVEL_MIN_ACTIVE_WINDOWS = 50  # a block needs >= 5 s of active voice
 LEVEL_SKIP_BELOW_DB = 0.3  # already even: leave the audio untouched
+#: Leveling's active-voice mask is tighter than BGM protection's
+#: P90-25 dB: that wider mask rightly protects quiet phrases from
+#: music, but here it let -42 dBFS pause noise into the block
+#: levels and manufactured up to 5.8 dB of drift in even narration
+#: (roundtable P1-01).  BGM compensation keeps P90-25 dB unchanged.
+LEVEL_ACTIVE_BELOW_P90_DB = 18.0
 
 
 def narration_leveling_gains_db(
@@ -183,8 +190,9 @@ def narration_leveling_gains_db(
     """Per-100 ms leveling gain (dB) for merged narration windows.
 
     Windows are (mean-square, frames) as in ``bgm_compensation_db``;
-    the same active-voice mask (above -70 dBFS, within 25 dB of the
-    P90 active level) keeps pauses and room tone out of the block
+    a tighter active-voice mask (above -70 dBFS, within
+    ``LEVEL_ACTIVE_BELOW_P90_DB`` of the P90 active level) keeps
+    pauses and their noise floor out of the block
     levels.  Block measurement overlaps neighbouring minutes, which
     dilutes a step drift, so the correction is iterated: measure,
     apply virtually, measure again.  Returns all zeros for short,
@@ -200,7 +208,9 @@ def narration_leveling_gains_db(
     if not audible:
         return zeros
     p90 = audible[min(len(audible) - 1, int(0.9 * len(audible)))]
-    threshold = max(10 ** (-70 / 20), p90 * 10 ** (-25 / 20))
+    threshold = max(
+        10 ** (-70 / 20), p90 * 10 ** (-LEVEL_ACTIVE_BELOW_P90_DB / 20)
+    )
     active = [r >= threshold for r in voice_rms]
 
     # Block starts every 10 s; the final block anchors to the end so
@@ -356,34 +366,35 @@ class AudioOutput:
     warnings: tuple[str, ...] = ()
 
 
+def _wav_data_size(stream) -> int:
+    """Locate a WAV data chunk; leave the stream at its first sample.
+
+    The stdlib wave module cannot read IEEE-float WAVs, so the RIFF
+    chunks are walked directly.
+    """
+    header = stream.read(12)
+    if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+        raise ValueError("stem is not a WAV file")
+    while True:
+        chunk_header = stream.read(8)
+        if len(chunk_header) < 8:
+            break
+        chunk_id = chunk_header[:4]
+        chunk_size = int.from_bytes(chunk_header[4:], "little")
+        if chunk_id == b"data":
+            return chunk_size
+        stream.seek(chunk_size + (chunk_size % 2), 1)
+    raise ValueError("stem WAV has no data chunk")
+
+
 def _window_mean_squares(
     path: Path, start_frame: int, frames: int
 ) -> list[tuple[float, int]]:
-    """100 ms (mean-square, frames) windows of a mono float WAV span.
-
-    The stdlib wave module cannot read IEEE-float WAVs, so the RIFF
-    data chunk is located directly; samples stream in window chunks.
-    """
+    """100 ms (mean-square, frames) windows of a mono float WAV span."""
     window = SAMPLE_RATE // 10
     windows: list[tuple[float, int]] = []
     with path.open("rb") as stream:
-        header = stream.read(12)
-        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
-            raise ValueError("stem is not a WAV file")
-        data_size = None
-        while True:
-            chunk_header = stream.read(8)
-            if len(chunk_header) < 8:
-                break
-            chunk_id = chunk_header[:4]
-            chunk_size = int.from_bytes(chunk_header[4:], "little")
-            if chunk_id == b"data":
-                data_size = chunk_size
-                break
-            stream.seek(chunk_size + (chunk_size % 2), 1)
-        if data_size is None:
-            raise ValueError("stem WAV has no data chunk")
-        available = data_size // 4
+        available = _wav_data_size(stream) // 4
         start = min(start_frame, available)
         stream.seek(start * 4, 1)
         remaining = min(frames, available - start)
@@ -398,6 +409,58 @@ def _window_mean_squares(
     if not windows:
         raise ValueError("stem has no narration-span frames")
     return windows
+
+
+def _apply_leveling_gains(
+    float_wav: Path, leveled_wav: Path, gains_db: Sequence[float]
+) -> None:
+    """Stream a mono float WAV through the per-100 ms gain curve.
+
+    Done in Python rather than an FFmpeg ``volume`` expression: the
+    piecewise expression needed one term per 5 s, and FFmpeg's eval
+    recursion limit rejected it from ~97 terms (8.5-9 minutes of
+    continuous drift -- normal story length), silently falling back
+    to unleveled audio (roundtable P1-02).  Streaming also avoids
+    any command-line length limit.  The factor interpolates across
+    each 100 ms window toward the next window's gain.
+    """
+    window = SAMPLE_RATE // 10
+    factors = [10 ** (gain / 20) for gain in gains_db]
+    with float_wav.open("rb") as source, leveled_wav.open("wb") as sink:
+        frames = _wav_data_size(source) // 4
+        data_size = frames * 4
+        # IEEE-float (format 3) mono WAV header, fmt chunk with cbSize.
+        sink.write(
+            b"RIFF" + struct.pack("<I", 38 + data_size) + b"WAVE"
+            + b"fmt " + struct.pack(
+                "<IHHIIHHH", 18, 3, 1, SAMPLE_RATE, SAMPLE_RATE * 4, 4, 32, 0
+            )
+            + b"data" + struct.pack("<I", data_size)
+        )
+        remaining = frames
+        index = 0
+        while remaining > 0:
+            take = min(window, remaining)
+            data = array("f")
+            data.frombytes(source.read(take * 4))
+            if not data:
+                break
+            factor = factors[min(index, len(factors) - 1)]
+            next_factor = factors[min(index + 1, len(factors) - 1)]
+            if factor == next_factor:
+                scaled = array("f", (value * factor for value in data))
+            else:
+                step = (next_factor - factor) / len(data)
+                scaled = array(
+                    "f",
+                    (
+                        value * (factor + step * offset)
+                        for offset, value in enumerate(data)
+                    ),
+                )
+            sink.write(scaled.tobytes())
+            remaining -= len(data)
+            index += 1
 
 
 class AudioProcessor:
@@ -655,9 +718,9 @@ class AudioProcessor:
 
         The merged narration is converted to float PCM (it may be
         s16), measured in 100 ms windows, and -- only when the drift
-        is worth correcting -- rendered through an FFmpeg volume
-        expression whose breakpoints every 5 s reproduce the smoothed
-        gain curve.  Even narration returns the original path.
+        is worth correcting -- streamed through the smoothed gain
+        curve in Python (see ``_apply_leveling_gains``).  Even
+        narration returns the original path.
         """
         if narration_duration * 10 < LEVEL_MIN_WINDOWS:
             return narration_wav
@@ -672,29 +735,11 @@ class AudioProcessor:
         )
         gains = narration_leveling_gains_db(windows)
         if max(abs(gain) for gain in gains) < LEVEL_SKIP_BELOW_DB:
+            float_wav.unlink(missing_ok=True)
             return narration_wav
-        # Piecewise-linear dB curve as g0 + sum(slope * clip(t-ti,0,dt)),
-        # converted to a linear factor by pow(10, db/20).
-        step = 50  # breakpoint every 5 s
-        points = list(range(0, len(gains), step))
-        if points[-1] != len(gains) - 1:
-            points.append(len(gains) - 1)
-        terms = [f"{gains[points[0]]:.4f}"]
-        for before, after in zip(points, points[1:]):
-            seconds = (after - before) / 10.0
-            slope = (gains[after] - gains[before]) / seconds
-            if abs(slope) > 1e-6:
-                terms.append(
-                    f"{slope:.5f}*clip(t-{before / 10.0:.1f},0,{seconds:.1f})"
-                )
-        expression = "pow(10,(" + "+".join(terms) + ")/20)"
         leveled = work_dir / "narration-leveled.wav"
-        self._run(
-            [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(float_wav),
-             "-vn", "-af", f"volume='{expression}':eval=frame",
-             "-ac", "1", "-ar", str(SAMPLE_RATE),
-             "-c:a", "pcm_f32le", str(leveled)]
-        )
+        _apply_leveling_gains(float_wav, leveled, gains)
+        float_wav.unlink(missing_ok=True)
         return leveled
 
     @staticmethod

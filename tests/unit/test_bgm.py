@@ -558,3 +558,62 @@ def test_narration_leveling_leaves_even_silent_and_short_alone():
     # Mostly pauses with a little voice: no measurable blocks, no gain.
     sparse = [(1e-6, 4410)] * 3000
     assert narration_leveling_gains_db(sparse) == [0.0] * 3000
+
+
+def test_narration_leveling_ignores_pause_noise_floor():
+    from app.audio.processor import narration_leveling_gains_db
+
+    # Roundtable P1-01: even -20 dBFS narration whose middle minute
+    # pauses carry a -42 dBFS noise floor.  The old P90-25 dB mask
+    # counted that noise as voice and manufactured up to 5.8 dB of
+    # drift; the tighter leveling mask must leave it untouched at
+    # every pause ratio the reviewers probed (1/3/5/8 s per 10 s).
+    voice = (10 ** (-20 / 10), 4410)
+    noise = (10 ** (-42 / 10), 4410)
+    for pause_windows in (10, 30, 50, 80):
+        windows = []
+        for i in range(1800):  # 180 s
+            in_middle_minute = 600 <= i < 1200
+            in_pause = i % 100 < pause_windows
+            windows.append(noise if in_middle_minute and in_pause else voice)
+        assert narration_leveling_gains_db(windows) == [0.0] * len(windows)
+
+
+def test_narration_leveling_long_story_applies_gain(tmp_path: Path):
+    import math
+    import shutil
+    import struct
+
+    import pytest
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg must be supplied on PATH")
+    from app.audio.processor import AudioProcessor, _window_mean_squares
+
+    # Roundtable P1-02: 12 minutes of continuous drift.  The old
+    # FFmpeg volume expression died at ~97 slope terms (8.5-9 min)
+    # and silently fell back to unleveled audio; leveling must now
+    # actually apply and converge the minute levels.
+    narration = tmp_path / "narration.wav"
+    sample_rate = 8000  # processor converts to 44.1 kHz float PCM
+    with wave.open(str(narration), "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(sample_rate)
+        for second in range(720):
+            level_db = -23.0 + 5.0 * second / 719  # -23 -> -18 dBFS
+            amplitude = round(32767 * 10 ** (level_db / 20))
+            audio.writeframes(
+                struct.pack("<h", amplitude) * sample_rate
+            )
+    processor = AudioProcessor()
+    leveled = processor._level_narration(narration, tmp_path, 720.0)
+    assert leveled != narration
+    windows = _window_mean_squares(leveled, 0, 720 * 44_100)
+    minute_levels = []
+    for minute in range(12):
+        block = windows[minute * 600 : (minute + 1) * 600]
+        energy = sum(ms * frames for ms, frames in block)
+        frames = sum(frames for _, frames in block)
+        minute_levels.append(10 * math.log10(energy / frames))
+    assert max(minute_levels) - min(minute_levels) <= 1.0
