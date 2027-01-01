@@ -389,3 +389,43 @@ def test_bgm_compensation_db_ceilings() -> None:
     assert bgm_compensation_db(windows(-24), windows(-30)) == pytest.approx(-2.0)
     with pytest.raises(ValueError):
         bgm_compensation_db(windows(-90), windows(-30))
+
+
+def test_bgm_compensation_db_catches_cross_second_quiet_phrase() -> None:
+    """P1-04 round 2: a weak phrase straddling a whole-second boundary.
+
+    12 s narration at -20 dBFS with 5.5-6.5 s dropped 15/20 dB.
+    Fixed non-overlapping 1 s windows averaged the weak second with
+    the louder halves around it and let the music sit above the
+    narration (+3.56/+8.52 dB at the default -15 dB slider in the
+    reviewers' real-stem probe; +8.97 dB at -6 dB).  Sliding 1 s
+    windows stepped 100 ms must pull the worst window to <= 0 dB.
+    Music levels here stand in for the two slider positions.
+    """
+    import math
+
+    from app.audio.processor import bgm_compensation_db
+
+    def windows(voice_db: float, drop_db: float, music_db: float):
+        voice = []
+        for i in range(120):  # 12 s of 100 ms windows
+            db = voice_db - drop_db if 55 <= i < 65 else voice_db
+            voice.append((10 ** (db / 10), 4410))
+        return voice, [(10 ** (music_db / 10), 4410)] * 120
+
+    def worst_sliding_db(voice, music) -> float:
+        worst = -120.0
+        for start in range(0, len(voice) - 9):
+            voice_sq = sum(ms * f for ms, f in voice[start:start + 10])
+            music_sq = sum(ms * f for ms, f in music[start:start + 10])
+            worst = max(worst, 10 * math.log10(music_sq / voice_sq))
+        return worst
+
+    # (drop, music level for slider -15 / -6): before compensation the
+    # worst sliding window is above the narration; after, never.
+    for drop_db, music_db in [(15, -29), (20, -29), (15, -20), (20, -20)]:
+        voice, music = windows(-20, drop_db, music_db)
+        assert worst_sliding_db(voice, music) > 0
+        compensation = bgm_compensation_db(voice, music)
+        assert compensation < 0
+        assert worst_sliding_db(voice, music) + compensation <= 0.01

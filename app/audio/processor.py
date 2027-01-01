@@ -98,26 +98,49 @@ def bgm_compensation_db(
     if not active:
         raise ValueError("narration has no active windows")
 
-    def ratio_db(indices: Sequence[int]) -> float:
-        voice_sq = sum(voice_windows[i][0] * voice_windows[i][1] for i in indices)
-        music_sq = sum(music_windows[i][0] * music_windows[i][1] for i in indices)
+    # Prefix sums over active frames only, so every window ratio is
+    # O(1) and the whole measurement stays O(n) at any story length.
+    active_set = set(active)
+    voice_prefix = [0.0]
+    music_prefix = [0.0]
+    frames_prefix = [0]
+    for i, (voice_ms, frames) in enumerate(voice_windows):
+        if i in active_set:
+            voice_prefix.append(voice_prefix[-1] + voice_ms * frames)
+            music_prefix.append(
+                music_prefix[-1] + music_windows[i][0] * music_windows[i][1]
+            )
+            frames_prefix.append(frames_prefix[-1] + frames)
+        else:
+            voice_prefix.append(voice_prefix[-1])
+            music_prefix.append(music_prefix[-1])
+            frames_prefix.append(frames_prefix[-1])
+
+    def ratio_db(start: int, end: int) -> float:
+        voice_sq = voice_prefix[end] - voice_prefix[start]
+        music_sq = music_prefix[end] - music_prefix[start]
         if voice_sq <= 0:
             raise ValueError("narration energy is zero")
         if music_sq <= 0:
             return -120.0
         return 10 * math.log10(music_sq / voice_sq)
 
-    d_all = ratio_db(active)
-    # One-second windows (10 x 100 ms) needing >= 0.5 s active voice;
-    # a short narration forms a single window from all active frames.
-    groups: list[list[int]] = []
-    for start in range(0, len(voice_windows), 10):
-        group = [i for i in active if start <= i < start + 10]
-        if sum(voice_windows[i][1] for i in group) >= 0.5 * SAMPLE_RATE:
-            groups.append(group)
-    if not groups:
-        groups = [active]
-    window_db = sorted(ratio_db(group) for group in groups)
+    d_all = ratio_db(0, len(voice_windows))
+    # Sliding one-second windows (10 x 100 ms) stepped every 100 ms,
+    # needing >= 0.5 s active voice.  Fixed non-overlapping windows
+    # missed quiet phrases straddling a whole-second boundary: the
+    # louder halves on both sides averaged the weak second away, so
+    # the music could sit above the narration there (P1-04 round 2).
+    # A short narration forms a single window from all active frames.
+    window_db: list[float] = []
+    if len(voice_windows) >= 10:
+        for start in range(0, len(voice_windows) - 9):
+            end = start + 10
+            if frames_prefix[end] - frames_prefix[start] >= 0.5 * SAMPLE_RATE:
+                window_db.append(ratio_db(start, end))
+    if not window_db:
+        window_db = [d_all]
+    window_db.sort()
     d_p95 = window_db[min(len(window_db) - 1, int(0.95 * len(window_db)))]
     d_max = window_db[-1]
     return min(
